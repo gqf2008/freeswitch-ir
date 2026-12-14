@@ -1,0 +1,17 @@
+.{
+    .name = .freeswitch,
+    .version = "1.11.6",
+    .fingerprint = 0x7e88d034dce50f33,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "configure.ac",
+        "build/zig",
+        "src",
+        "libs",
+        "docs/zig-build.md",
+        "docs/zig-build-parity.md",
+    },
+}

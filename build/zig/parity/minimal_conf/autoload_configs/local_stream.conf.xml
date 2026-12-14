@@ -1,0 +1,7 @@
+<configuration name="local_stream.conf" description="local streams">
+  <directory name="parity" path="/tmp">
+    <param name="rate" value="8000"/>
+    <param name="channels" value="1"/>
+    <param name="interval" value="20"/>
+  </directory>
+</configuration>

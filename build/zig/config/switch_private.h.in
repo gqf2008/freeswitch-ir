@@ -1,0 +1,524 @@
+/* src/include/switch_private.h.in.  Generated from configure.ac by autoheader.  */
+
+/* Define if building universal (internal helper macro) */
+#undef AC_APPLE_UNIVERSAL_BUILD
+
+/* Major version of librabbitmq */
+#undef AMQP_MAJOR_VERSION
+
+/* Minor version of librabbitmq */
+#undef AMQP_MINOR_VERSION
+
+/* Version of librabbitmq */
+#undef AMQP_VERSION
+
+/* Enable extra debugging. */
+#undef DEBUG
+
+/* Define to 1 if you have the 'asprintf' function. */
+#undef HAVE_ASPRINTF
+
+/* Define if you have clock_getres() */
+#undef HAVE_CLOCK_GETRES
+
+/* Define if you have clock_gettime() */
+#undef HAVE_CLOCK_GETTIME
+
+/* Define if you have clock_nanosleep() */
+#undef HAVE_CLOCK_NANOSLEEP
+
+/* Define to 1 if you have the <codec2/codec2.h> header file. */
+#undef HAVE_CODEC2_CODEC2_H
+
+/* Define if CPU_SET and CPU_ZERO defined */
+#undef HAVE_CPU_SET_MACROS
+
+/* Define to 1 if you have the declaration of 'EL_PROMPT_ESC', and to 0 if you
+   don't. */
+#undef HAVE_DECL_EL_PROMPT_ESC
+
+/* Define to 1 if you have the declaration of 'EL_REFRESH', and to 0 if you
+   don't. */
+#undef HAVE_DECL_EL_REFRESH
+
+/* Define to 1 if you have the declaration of 'strerror_r', and to 0 if you
+   don't. */
+#undef HAVE_DECL_STRERROR_R
+
+/* Define if you have /dev/ptmx */
+#undef HAVE_DEV_PTMX
+
+/* Define to 1 if you have the <dirent.h> header file, and it defines 'DIR'.
+   */
+#undef HAVE_DIRENT_H
+
+/* Define to 1 if you have the <dlfcn.h> header file. */
+#undef HAVE_DLFCN_H
+
+/* Define to 1 if you have the <ei.h> header file. */
+#undef HAVE_EI_H
+
+/* Define to 1 if you have libedit el_cursor support */
+#undef HAVE_EL_CURSOR
+
+/* Define to 1 if you have the 'el_wset' function. */
+#undef HAVE_EL_WSET
+
+/* Define to 1 if you have the <flite/flite.h> header file. */
+#undef HAVE_FLITE_FLITE_H
+
+/* Define to 1 if you have the 'getdtablesize' function. */
+#undef HAVE_GETDTABLESIZE
+
+/* Define to 1 if you have the 'gethostname' function. */
+#undef HAVE_GETHOSTNAME
+
+/* Define to 1 if you have the 'getifaddrs' function. */
+#undef HAVE_GETIFADDRS
+
+/* Define to 1 if you have the 'getrusage' function. */
+#undef HAVE_GETRUSAGE
+
+/* Define to 1 if you have the 'gettimeofday' function. */
+#undef HAVE_GETTIMEOFDAY
+
+/* Define to 1 if you have the 'gmtime_r' function. */
+#undef HAVE_GMTIME_R
+
+/* Define to 1 if you have the 'initgroups' function. */
+#undef HAVE_INITGROUPS
+
+/* Define to 1 if you have the <inttypes.h> header file. */
+#undef HAVE_INTTYPES_H
+
+/* Define to 1 if you have the <jpeglib.h> header file. */
+#undef HAVE_JPEGLIB_H
+
+/* Define to 1 if you have the 'crypto' library (-lcrypto). */
+#undef HAVE_LIBCRYPTO
+
+/* Define to 1 if you have libedit is available */
+#undef HAVE_LIBEDIT
+
+/* Define to 1 if you have the 'jpeg' library (-ljpeg). */
+#undef HAVE_LIBJPEG
+
+/* Define to 1 if you have the 'md' library (-lmd). */
+#undef HAVE_LIBMD
+
+/* Define to 1 if you have the 'md5' library (-lmd5). */
+#undef HAVE_LIBMD5
+
+/* Define to 1 if you have the 'mtmalloc' library (-lmtmalloc). */
+#undef HAVE_LIBMTMALLOC
+
+/* Define to 1 if you have the 'socket' library (-lsocket). */
+#undef HAVE_LIBSOCKET
+
+/* Define to 1 if you have the 'ssl' library (-lssl). */
+#undef HAVE_LIBSSL
+
+/* Define to 1 if you have libtpl */
+#undef HAVE_LIBTPL
+
+/* Define to 1 if you have the 'localtime_r' function. */
+#undef HAVE_LOCALTIME_R
+
+/* Define to 1 if your system has a GNU libc compatible 'malloc' function, and
+   to 0 otherwise. */
+#undef HAVE_MALLOC
+
+/* Define to 1 if you have the 'MD5Init' function. */
+#undef HAVE_MD5INIT
+
+/* Define to 1 if the system has the type 'memcached_instance_st*'. */
+#undef HAVE_MEMCACHED_INSTANCE_STP
+
+/* Define to 1 if you have the 'memcached_server_name' function. */
+#undef HAVE_MEMCACHED_SERVER_NAME
+
+/* Define to 1 if you have the 'memcached_stat_execute' function. */
+#undef HAVE_MEMCACHED_STAT_EXECUTE
+
+/* Define to 1 if you have the 'mlock' function. */
+#undef HAVE_MLOCK
+
+/* Define to 1 if you have the 'mlockall' function. */
+#undef HAVE_MLOCKALL
+
+/* Define to 1 if you have the 'mmap' function. */
+#undef HAVE_MMAP
+
+/* Define to 1 if you have the <ndir.h> header file, and it defines 'DIR'. */
+#undef HAVE_NDIR_H
+
+/* Define to 1 if you have the <netdb.h> header file. */
+#undef HAVE_NETDB_H
+
+/* libodbc */
+#undef HAVE_ODBC
+
+/* Define if you have openpty() */
+#undef HAVE_OPENPTY
+
+/* Define to 1 if you have OpenSSL */
+#undef HAVE_OPENSSL
+
+/* HAVE_OPENSSL_DTLS */
+#undef HAVE_OPENSSL_DTLS
+
+/* HAVE_OPENSSL_DTLS_SRTP */
+#undef HAVE_OPENSSL_DTLS_SRTP
+
+/* DTLS version 1.2 is available */
+#undef HAVE_OPENSSL_DTLSv1_2_method
+
+/* Define to 1 if you have the <openssl/tls1.h> header file. */
+#undef HAVE_OPENSSL_TLS1_H
+
+/* Define to 1 if you have the 'poll' function. */
+#undef HAVE_POLL
+
+/* Define to 1 if you have the 'posix_openpt' function. */
+#undef HAVE_POSIX_OPENPT
+
+/* Define to 1 if you have the 'pselect' function. */
+#undef HAVE_PSELECT
+
+/* Define if you have pthread_setschedparam() */
+#undef HAVE_PTHREAD_SETSCHEDPARAM
+
+/* RLIMIT_MEMLOCK constant for setrlimit */
+#undef HAVE_RLIMIT_MEMLOCK
+
+/* SCHED_FIFO constant for sched_setscheduler */
+#undef HAVE_SCHED_FIFO
+
+/* Define to 1 if you have the 'sched_getaffinity' function. */
+#undef HAVE_SCHED_GETAFFINITY
+
+/* Define to 1 if you have the <sched.h> header file. */
+#undef HAVE_SCHED_H
+
+/* SCHED_RR constant for sched_setscheduler */
+#undef HAVE_SCHED_RR
+
+/* Define to 1 if you have the 'sched_setaffinity' function. */
+#undef HAVE_SCHED_SETAFFINITY
+
+/* Define to 1 if you have the 'sched_setscheduler' function. */
+#undef HAVE_SCHED_SETSCHEDULER
+
+/* Define to 1 if you have the 'setenv' function. */
+#undef HAVE_SETENV
+
+/* Define to 1 if you have the 'setgroups' function. */
+#undef HAVE_SETGROUPS
+
+/* Define to 1 if you have the 'setpriority' function. */
+#undef HAVE_SETPRIORITY
+
+/* Define to 1 if you have the 'setrlimit' function. */
+#undef HAVE_SETRLIMIT
+
+/* Define to 1 if you have the <stdint.h> header file. */
+#undef HAVE_STDINT_H
+
+/* Define to 1 if you have the <stdio.h> header file. */
+#undef HAVE_STDIO_H
+
+/* Define to 1 if you have the <stdlib.h> header file. */
+#undef HAVE_STDLIB_H
+
+/* Define to 1 if you have the 'strcasecmp' function. */
+#undef HAVE_STRCASECMP
+
+/* Define if you have 'strerror_r'. */
+#undef HAVE_STRERROR_R
+
+/* Define to 1 if you have the 'strftime' function. */
+#undef HAVE_STRFTIME
+
+/* Define to 1 if you have the 'stricmp' function. */
+#undef HAVE_STRICMP
+
+/* Define to 1 if you have the <strings.h> header file. */
+#undef HAVE_STRINGS_H
+
+/* Define to 1 if you have the <string.h> header file. */
+#undef HAVE_STRING_H
+
+/* Define to 1 if you have the 'strtoll' function. */
+#undef HAVE_STRTOLL
+
+/* Define to 1 if you have the 'strtoq' function. */
+#undef HAVE_STRTOQ
+
+/* Define to 1 if you have the 'strtoull' function. */
+#undef HAVE_STRTOULL
+
+/* Define to 1 if you have the 'strtouq' function. */
+#undef HAVE_STRTOUQ
+
+/* Define to 1 if 'tm_gmtoff' is a member of 'struct tm'. */
+#undef HAVE_STRUCT_TM_TM_GMTOFF
+
+/* Define to 1 if 'tm_zone' is a member of 'struct tm'. */
+#undef HAVE_STRUCT_TM_TM_ZONE
+
+/* Define to 1 if systemd is available */
+#undef HAVE_SYSTEMD
+
+/* Define to 1 if you have the <sys/dir.h> header file, and it defines 'DIR'.
+   */
+#undef HAVE_SYS_DIR_H
+
+/* Define to 1 if you have the <sys/filio.h> header file. */
+#undef HAVE_SYS_FILIO_H
+
+/* Define to 1 if you have the <sys/ioctl.h> header file. */
+#undef HAVE_SYS_IOCTL_H
+
+/* Define to 1 if you have the <sys/ndir.h> header file, and it defines 'DIR'.
+   */
+#undef HAVE_SYS_NDIR_H
+
+/* Define to 1 if you have the <sys/prctl.h> header file. */
+#undef HAVE_SYS_PRCTL_H
+
+/* Define to 1 if you have the <sys/resource.h> header file. */
+#undef HAVE_SYS_RESOURCE_H
+
+/* Define to 1 if you have the <sys/select.h> header file. */
+#undef HAVE_SYS_SELECT_H
+
+/* Define to 1 if you have the <sys/stat.h> header file. */
+#undef HAVE_SYS_STAT_H
+
+/* Define to 1 if you have the <sys/time.h> header file. */
+#undef HAVE_SYS_TIME_H
+
+/* Define to 1 if you have the <sys/types.h> header file. */
+#undef HAVE_SYS_TYPES_H
+
+/* Define to 1 if you have the 'timerfd_create' function. */
+#undef HAVE_TIMERFD_CREATE
+
+/* Define to 1 if you have TLS */
+#undef HAVE_TLS
+
+/* Define to 1 if you have the <unistd.h> header file. */
+#undef HAVE_UNISTD_H
+
+/* Define to 1 if you have the 'usleep' function. */
+#undef HAVE_USLEEP
+
+/* Define to 1 if you have the 'vasprintf' function. */
+#undef HAVE_VASPRINTF
+
+/* Define to 1 if you have the <wchar.h> header file. */
+#undef HAVE_WCHAR_H
+
+/* Define to 1 if you have the 'wcsncmp' function. */
+#undef HAVE_WCSNCMP
+
+/* Define to 1 if you have the '_stricmp' function. */
+#undef HAVE__STRICMP
+
+/* Define to 1 if you have the '__strtoll' function. */
+#undef HAVE___STRTOLL
+
+/* Define to 1 if you have the '__strtoull' function. */
+#undef HAVE___STRTOULL
+
+/* Define if you have Java */
+#undef HasJava
+
+/* Define to the sub-directory where libtool stores uninstalled libraries. */
+#undef LT_OBJDIR
+
+/* Enable Optimization. */
+#undef OPTIMZER
+
+/* Name of package */
+#undef PACKAGE
+
+/* Define to the address where bug reports for this package should be sent. */
+#undef PACKAGE_BUGREPORT
+
+/* Define to the full name of this package. */
+#undef PACKAGE_NAME
+
+/* Define to the full name and version of this package. */
+#undef PACKAGE_STRING
+
+/* Define to the one symbol short name of this package. */
+#undef PACKAGE_TARNAME
+
+/* Define to the home page for this package. */
+#undef PACKAGE_URL
+
+/* Define to the version of this package. */
+#undef PACKAGE_VERSION
+
+/* Major version of pocketsphinx */
+#undef POCKETSPHINX_MAJOR_VERSION
+
+/* Version of pocketsphinx */
+#undef POCKETSPHINX_VERSION
+
+/* Specifies the version of PostgreSQL we are linking against */
+#undef POSTGRESQL_MAJOR_VERSION
+
+/* Specifies the version of PostgreSQL we are linking against */
+#undef POSTGRESQL_MINOR_VERSION
+
+/* Specifies the version of PostgreSQL we are linking against */
+#undef POSTGRESQL_PATCH_VERSION
+
+/* Specifies the version of PostgreSQL we are linking against */
+#undef POSTGRESQL_VERSION
+
+/* Define as the return type of signal handlers ('int' or 'void'). */
+#undef RETSIGTYPE
+
+/* The size of 'char', as computed by sizeof. */
+#undef SIZEOF_CHAR
+
+/* The size of 'int', as computed by sizeof. */
+#undef SIZEOF_INT
+
+/* The size of 'long', as computed by sizeof. */
+#undef SIZEOF_LONG
+
+/* The size of 'long long', as computed by sizeof. */
+#undef SIZEOF_LONG_LONG
+
+/* The size of 'short', as computed by sizeof. */
+#undef SIZEOF_SHORT
+
+/* The size of size_t */
+#undef SIZEOF_SIZE_T
+
+/* The size of ssize_t */
+#undef SIZEOF_SSIZE_T
+
+/* The size of 'void*', as computed by sizeof. */
+#undef SIZEOF_VOIDP
+
+/* Solaris 11 privilege management */
+#undef SOLARIS_PRIVILEGES
+
+/* Define to 1 if all of the C89 standard headers exist (not just the ones
+   required in a freestanding environment). This macro is provided for
+   backward compatibility; new code need not use it. */
+#undef STDC_HEADERS
+
+/* Define to 1 if strerror_r returns char *. */
+#undef STRERROR_R_CHAR_P
+
+/* Little Endian */
+#undef SWITCH_BYTE_ORDER
+
+/* where to put cache files */
+#undef SWITCH_CACHE_DIR
+
+/* where to put certs files */
+#undef SWITCH_CERTS_DIR
+
+/* directory for configuration files */
+#undef SWITCH_CONF_DIR
+
+/* directory for data files */
+#undef SWITCH_DATA_DIR
+
+/* where to put db files */
+#undef SWITCH_DB_DIR
+
+/* Define to 1 to enable deprecated core db events */
+#undef SWITCH_DEPRECATED_CORE_DB
+
+/* where to put font files */
+#undef SWITCH_FONTS_DIR
+
+/* where to put grammar files */
+#undef SWITCH_GRAMMAR_DIR
+
+/* where to put htdocs files */
+#undef SWITCH_HTDOCS_DIR
+
+/* where to put image files */
+#undef SWITCH_IMAGES_DIR
+
+/* directory for local state files */
+#undef SWITCH_LOCALSTATE_DIR
+
+/* where to put log files */
+#undef SWITCH_LOG_DIR
+
+/* where to install the modules to */
+#undef SWITCH_MOD_DIR
+
+/* where to put recording files */
+#undef SWITCH_RECORDINGS_DIR
+
+/* where to put pidfile to */
+#undef SWITCH_RUN_DIR
+
+/* where to put script files */
+#undef SWITCH_SCRIPT_DIR
+
+/* where to put sounds files */
+#undef SWITCH_SOUNDS_DIR
+
+/* where to put storage files */
+#undef SWITCH_STORAGE_DIR
+
+/* Define to 1 if you can safely include both <sys/time.h> and <time.h>. This
+   macro is obsolete. */
+#undef TIME_WITH_SYS_TIME
+
+/* Define to 1 if your <sys/time.h> declares 'struct tm'. */
+#undef TM_IN_SYS_TIME
+
+/* Enable mlockall support */
+#undef USE_MLOCKALL
+
+/* Enable round-robin scheduler using sched_setscheduler */
+#undef USE_SCHED_SETSCHEDULER
+
+/* Use setrlimit to disable mlock limit for non-root users */
+#undef USE_SETRLIMIT
+
+/* Version number of package */
+#undef VERSION
+
+/* Define WORDS_BIGENDIAN to 1 if your processor stores words with the most
+   significant byte first (like Motorola and SPARC, unlike Intel). */
+#if defined AC_APPLE_UNIVERSAL_BUILD
+# if defined __BIG_ENDIAN__
+#  define WORDS_BIGENDIAN 1
+# endif
+#else
+# ifndef WORDS_BIGENDIAN
+#  undef WORDS_BIGENDIAN
+# endif
+#endif
+
+/* Define to empty if 'const' does not conform to ANSI C. */
+#undef const
+
+/* Define to '__inline__' or '__inline' if that's what the C compiler
+   calls it, or to nothing if 'inline' is not supported under any name.  */
+#ifndef __cplusplus
+#undef inline
+#endif
+
+/* Define to rpl_malloc if the replacement function should be used. */
+#undef malloc
+
+/* Define as 'unsigned int' if <stddef.h> doesn't define. */
+#undef size_t
+
+/* Define to 'int' if <sys/types.h> does not define. */
+#undef ssize_t
