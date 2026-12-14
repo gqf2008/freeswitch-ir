@@ -10,6 +10,7 @@ noinst_PROGRAMS += switch_core_media
 noinst_PROGRAMS += test_mod_verto
 noinst_PROGRAMS += test_mod_event_socket
 noinst_PROGRAMS += switch_timer
+noinst_PROGRAMS += switch_rtp_ice
 switch_rtp_pump_SOURCES = switch_rtp_pump.c $(top_srcdir)/src/switch_rtp_pump.c
 switch_rtp_pump_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/libs/apr/include -I$(top_srcdir)/libs/apr/include/arch/unix -I$(top_srcdir)/libs/libteletone/src -I$(top_srcdir)/libs/spandsp/src -I$(top_srcdir)
 
