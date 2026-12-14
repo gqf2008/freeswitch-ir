@@ -3292,10 +3292,24 @@ static switch_status_t enable_remote_rtcp_socket(switch_rtp_t *rtp_session, cons
 
 		if (rtp_session->rtcp_sock_input && switch_sockaddr_get_family(rtp_session->rtcp_remote_addr) ==
 			switch_sockaddr_get_family(rtp_session->rtcp_local_addr)) {
+			/* Alias to the RTCP input socket; detach if the cached output fd
+			 * changes (including NULL -> input) and close any old separate
+			 * RTCP output (never close a socket shared with RTP input). */
+			if (rtp_session->rtcp_sock_output != rtp_session->rtcp_sock_input) {
+				switch_rtp_pump_detach_session(rtp_session);
+				if (rtp_session->rtcp_sock_output && rtp_session->rtcp_sock_output != rtp_session->sock_input) {
+					switch_socket_close(rtp_session->rtcp_sock_output);
+				}
+			}
 			rtp_session->rtcp_sock_output = rtp_session->rtcp_sock_input;
 		} else {
 
-			if (rtp_session->rtcp_sock_output && rtp_session->rtcp_sock_output != rtp_session->rtcp_sock_input) {
+			/* The old RTCP output (if any) is closed and a new fd is created;
+			 * leave the pump first so a lane never sends through a stale fd. */
+			switch_rtp_pump_detach_session(rtp_session);
+
+			if (rtp_session->rtcp_sock_output && rtp_session->rtcp_sock_output != rtp_session->rtcp_sock_input &&
+				rtp_session->rtcp_sock_output != rtp_session->sock_input) {
 				switch_socket_close(rtp_session->rtcp_sock_output);
 			}
 
@@ -3304,6 +3318,11 @@ static switch_status_t enable_remote_rtcp_socket(switch_rtp_t *rtp_session, cons
 											   SOCK_DGRAM, 0, rtp_session->pool)) != SWITCH_STATUS_SUCCESS) {
 				*err = "RTCP Socket Error!";
 			}
+		}
+
+		if (rtp_session->rtcp_dtls) {
+			rtp_session->rtcp_dtls->remote_addr = rtp_session->rtcp_remote_addr;
+			rtp_session->rtcp_dtls->sock_output = rtp_session->rtcp_sock_output;
 		}
 
 	} else {
@@ -3743,6 +3762,16 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_set_remote_address(switch_rtp_t *rtp_
 
 	switch_mutex_lock(rtp_session->write_mutex);
 
+	/* Only detach when sock_output may actually change: a remote family change
+	 * creates or closes the output socket, and an existing separate output
+	 * socket is closed when the new remote shares the local family.  Same-family
+	 * updates keep the same output fd (e.g. ICE candidate switches). */
+	if (rtp_session->sock_input &&
+		(switch_sockaddr_get_family(remote_addr) != switch_sockaddr_get_family(rtp_session->local_addr) ||
+		 (rtp_session->sock_output && rtp_session->sock_output != rtp_session->sock_input))) {
+		switch_rtp_pump_detach_session(rtp_session);
+	}
+
 	rtp_session->remote_addr = remote_addr;
 
 	if (change_adv_addr) {
@@ -3754,6 +3783,9 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_set_remote_address(switch_rtp_t *rtp_
 	rtp_session->eff_remote_port = port;
 
 	if (rtp_session->sock_input && switch_sockaddr_get_family(rtp_session->remote_addr) == switch_sockaddr_get_family(rtp_session->local_addr)) {
+		if (rtp_session->sock_output && rtp_session->sock_output != rtp_session->sock_input) {
+			switch_socket_close(rtp_session->sock_output);
+		}
 		rtp_session->sock_output = rtp_session->sock_input;
 	} else {
 		if (rtp_session->sock_output && rtp_session->sock_output != rtp_session->sock_input) {
