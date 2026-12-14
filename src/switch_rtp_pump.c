@@ -252,6 +252,34 @@ static struct {
 	struct switch_rtp_pump_entry_s *entries;	/* registry, under lifecycle_lock */
 } PUMP_GLOBALS;
 
+/* running is read by session threads (attach/tx_push/enabled) while
+ * stop_lanes_locked() clears it under PUMP_GLOBALS.lock; take the same lock so
+ * those reads are synchronized with shutdown.  lock is NULL only before the
+ * first init (and is never cleared by shutdown). */
+static int switch_rtp_pump_is_running(void)
+{
+	int running = 0;
+
+	if (PUMP_GLOBALS.lock) {
+		switch_mutex_lock(PUMP_GLOBALS.lock);
+		running = PUMP_GLOBALS.running;
+		switch_mutex_unlock(PUMP_GLOBALS.lock);
+	}
+
+	return running;
+}
+
+static void switch_rtp_pump_set_running(int running)
+{
+	if (PUMP_GLOBALS.lock) {
+		switch_mutex_lock(PUMP_GLOBALS.lock);
+		PUMP_GLOBALS.running = running;
+		switch_mutex_unlock(PUMP_GLOBALS.lock);
+	} else {
+		PUMP_GLOBALS.running = running;
+	}
+}
+
 static void switch_rtp_pump_lane_wake(switch_rtp_pump_lane_t *lane)
 {
 	char c = 1;
@@ -499,18 +527,13 @@ static void *SWITCH_THREAD_FUNC switch_rtp_pump_lane_main(switch_thread_t *threa
 	const switch_pollfd_t *result = NULL;
 	int32_t num = 0;
 	int32_t i;
-	int running;
 
 	(void) thread;
 
 	for (;;) {
 		switch_status_t status;
 
-		switch_mutex_lock(PUMP_GLOBALS.lock);
-		running = PUMP_GLOBALS.running;
-		switch_mutex_unlock(PUMP_GLOBALS.lock);
-
-		if (!running) {
+		if (!switch_rtp_pump_is_running()) {
 			break;
 		}
 
@@ -588,6 +611,8 @@ static void switch_rtp_pump_free_pool(void)
 {
 	switch_memory_pool_t *pool = PUMP_GLOBALS.pool;
 
+	switch_rtp_pump_set_running(0);
+
 	PUMP_GLOBALS.pool = NULL;
 	PUMP_GLOBALS.lock = NULL;
 	PUMP_GLOBALS.lifecycle_lock = NULL;
@@ -595,7 +620,6 @@ static void switch_rtp_pump_free_pool(void)
 	PUMP_GLOBALS.lane_count = 0;
 	PUMP_GLOBALS.threads = 0;
 	PUMP_GLOBALS.slots = 0;
-	PUMP_GLOBALS.running = 0;
 
 	if (pool) {
 		switch_core_destroy_memory_pool(&pool);
@@ -708,7 +732,7 @@ switch_status_t switch_rtp_pump_global_init(switch_memory_pool_t *pool, int thre
 		return SWITCH_STATUS_SUCCESS;	/* disabled */
 	}
 
-	if (PUMP_GLOBALS.running) {
+	if (switch_rtp_pump_is_running()) {
 		return SWITCH_STATUS_SUCCESS;
 	}
 
@@ -806,7 +830,7 @@ switch_status_t switch_rtp_pump_global_init(switch_memory_pool_t *pool, int thre
 		lane->alive = 1;
 	}
 
-	PUMP_GLOBALS.running = 1;
+	switch_rtp_pump_set_running(1);
 
 	for (i = 0; i < threads; i++) {
 		if (switch_thread_create(&PUMP_GLOBALS.lanes[i].thread, thd_attr,
@@ -885,13 +909,13 @@ switch_status_t switch_rtp_pump_attach(switch_rtp_pump_entry_t **entry, int rtp_
 	}
 	*entry = NULL;
 
-	if (rtp_fd < 0 || !PUMP_GLOBALS.running || !PUMP_GLOBALS.lifecycle_lock || !PUMP_GLOBALS.lanes) {
+	if (rtp_fd < 0 || !switch_rtp_pump_is_running() || !PUMP_GLOBALS.lifecycle_lock || !PUMP_GLOBALS.lanes) {
 		return SWITCH_STATUS_FALSE;
 	}
 
 	switch_mutex_lock(PUMP_GLOBALS.lifecycle_lock);
 
-	if (!PUMP_GLOBALS.running || !PUMP_GLOBALS.lanes) {
+	if (!switch_rtp_pump_is_running() || !PUMP_GLOBALS.lanes) {
 		status = SWITCH_STATUS_FALSE;
 		goto done;
 	}
@@ -1177,7 +1201,7 @@ switch_status_t switch_rtp_pump_tx_push(switch_rtp_pump_entry_t *entry, const vo
 		return SWITCH_STATUS_FALSE;
 	}
 
-	if (!PUMP_GLOBALS.running || !PUMP_GLOBALS.lanes || entry->lane < 0 || entry->lane >= PUMP_GLOBALS.lane_count) {
+	if (!switch_rtp_pump_is_running() || !PUMP_GLOBALS.lanes || entry->lane < 0 || entry->lane >= PUMP_GLOBALS.lane_count) {
 		return SWITCH_STATUS_FALSE;
 	}
 
@@ -1288,7 +1312,7 @@ void switch_rtp_pump_get_stats(switch_rtp_pump_entry_t *entry, switch_rtp_pump_e
 
 int switch_rtp_pump_enabled(void)
 {
-	return PUMP_GLOBALS.running ? 1 : 0;
+	return switch_rtp_pump_is_running() ? 1 : 0;
 }
 
 #endif /* WIN32 */
