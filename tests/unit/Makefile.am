@@ -1,7 +1,7 @@
 include $(top_srcdir)/build/modmake.rulesam
 
 noinst_PROGRAMS = switch_event switch_hash switch_ivr_originate switch_utils switch_core switch_console switch_vpx switch_core_file \
-			   switch_ivr_play_say switch_core_codec switch_rtp switch_xml
+			   switch_ivr_play_say switch_core_codec switch_rtp switch_rtp_pump switch_xml
 noinst_PROGRAMS += switch_core_video switch_core_db switch_vad switch_packetizer switch_core_session test_sofia switch_ivr_async switch_core_asr switch_log
 noinst_PROGRAMS += switch_stun
 noinst_PROGRAMS += test_tts_format
@@ -10,6 +10,8 @@ noinst_PROGRAMS += switch_core_media
 noinst_PROGRAMS += test_mod_verto
 noinst_PROGRAMS += test_mod_event_socket
 noinst_PROGRAMS += switch_timer
+switch_rtp_pump_SOURCES = switch_rtp_pump.c $(top_srcdir)/src/switch_rtp_pump.c
+switch_rtp_pump_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/libs/apr/include -I$(top_srcdir)/libs/apr/include/arch/unix -I$(top_srcdir)/libs/libteletone/src -I$(top_srcdir)/libs/spandsp/src -I$(top_srcdir)
 
 if HAVE_PCAP
 noinst_PROGRAMS += switch_rtp_pcap

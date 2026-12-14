@@ -415,6 +415,7 @@ if not exist "$(OutDir)fonts" xcopy "$(SolutionDir)fonts\*.*" "$(OutDir)fonts\" 
     <ClCompile Include="..\..\src\switch_regex.c" />
     <ClCompile Include="..\..\src\switch_resample.c" />
     <ClCompile Include="..\..\src\switch_rtp.c" />
+    <ClCompile Include="..\..\src\switch_rtp_pump.c" />
     <ClCompile Include="..\..\src\switch_scheduler.c" />
     <ClCompile Include="..\..\src\switch_sdp.c" />
     <ClCompile Include="..\..\src\switch_spandsp.c" />

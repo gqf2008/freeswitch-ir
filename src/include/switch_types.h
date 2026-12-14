@@ -799,6 +799,7 @@ typedef enum {
 	SWITCH_RTP_FLAG_BUGGY_2833    - Emulate the bug in cisco equipment to allow interop
 	SWITCH_RTP_FLAG_PASS_RFC2833  - Pass 2833 (ignore it)
 	SWITCH_RTP_FLAG_AUTO_CNG      - Generate outbound CNG frames when idle
+	SWITCH_RTP_FLAG_PUMP          - This leg's RTP/RTCP sockets are drained by the receive pump
 </pre>
  */
 typedef enum {
@@ -852,6 +853,7 @@ typedef enum {
 	SWITCH_RTP_FLAG_SRTP_HANGUP_ON_ERROR,
 	SWITCH_RTP_FLAG_AUDIO_FIRE_SEND_RTCP_EVENT,
 	SWITCH_RTP_FLAG_VIDEO_FIRE_SEND_RTCP_EVENT,
+	SWITCH_RTP_FLAG_PUMP,
 	SWITCH_RTP_FLAG_INVALID
 } switch_rtp_flag_t;
 

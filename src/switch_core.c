@@ -43,6 +43,8 @@
 #include <switch_nat.h>
 #include "private/switch_apr_pvt.h"
 #include "private/switch_core_pvt.h"
+#include "private/switch_rtp_pump.h"
+#include "private/switch_rtp_pvt.h"
 #include <switch_curl.h>
 #include <switch_msrp.h>
 #ifndef WIN32
@@ -84,6 +86,24 @@ SWITCH_DECLARE_DATA switch_filenames SWITCH_GLOBAL_filenames = { 0 };
 /* The main runtime obj we keep this hidden for ourselves */
 struct switch_runtime runtime = { 0 };
 static void switch_load_core_config(const char *file);
+
+/* switch.conf: optional RTP receive pump, off unless rtp-pump-threads > 0 */
+typedef enum {
+	RTP_PUMP_MODE_OFF = 0,
+	RTP_PUMP_MODE_TIMER,
+	RTP_PUMP_MODE_RELAY
+} rtp_pump_mode_t;
+
+typedef enum {
+	RTP_PUMP_TX_OFF = 0,
+	RTP_PUMP_TX_PROXY,
+	RTP_PUMP_TX_ALL
+} rtp_pump_tx_t;
+
+static int rtp_pump_threads = 0;
+static int rtp_pump_slots = 16;
+static rtp_pump_mode_t rtp_pump_mode = RTP_PUMP_MODE_OFF;
+static rtp_pump_tx_t rtp_pump_tx = RTP_PUMP_TX_OFF;
 
 static void send_heartbeat(void)
 {
@@ -1980,6 +2000,23 @@ SWITCH_DECLARE(switch_status_t) switch_core_init(switch_core_flag_t flags, switc
 	switch_nat_late_init();
 
 	switch_rtp_init(runtime.memory_pool);
+	switch_rtp_set_pump_mode((int) rtp_pump_mode);
+	switch_rtp_set_pump_tx_mode((int) rtp_pump_tx);
+
+	if (switch_rtp_pump_global_init(runtime.memory_pool, rtp_pump_threads, rtp_pump_slots) != SWITCH_STATUS_SUCCESS &&
+		rtp_pump_threads > 0) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "RTP pump failed to start; using the legacy path\n");
+	}
+
+	if (rtp_pump_mode == RTP_PUMP_MODE_RELAY && rtp_pump_threads <= 0) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "rtp-pump-mode=relay has no effect without rtp-pump-threads > 0\n");
+	}
+
+	if (rtp_pump_tx != RTP_PUMP_TX_OFF && rtp_pump_threads <= 0) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "rtp-pump-tx has no effect without rtp-pump-threads > 0\n");
+	}
 
 	runtime.running = 1;
 	runtime.initiated = switch_mono_micro_time_now();
@@ -2319,6 +2356,26 @@ static void switch_load_core_config(const char *file)
 					switch_rtp_set_start_port((switch_port_t) atoi(val));
 				} else if (!strcasecmp(var, "rtp-end-port") && !zstr(val)) {
 					switch_rtp_set_end_port((switch_port_t) atoi(val));
+				} else if (!strcasecmp(var, "rtp-pump-threads") && !zstr(val)) {
+					rtp_pump_threads = atoi(val);
+				} else if (!strcasecmp(var, "rtp-pump-slots") && !zstr(val)) {
+					rtp_pump_slots = atoi(val);
+				} else if (!strcasecmp(var, "rtp-pump-mode") && !zstr(val)) {
+					if (!strcasecmp(val, "timer")) {
+						rtp_pump_mode = RTP_PUMP_MODE_TIMER;
+					} else if (!strcasecmp(val, "relay")) {
+						rtp_pump_mode = RTP_PUMP_MODE_RELAY;
+					} else {
+						rtp_pump_mode = RTP_PUMP_MODE_OFF;
+					}
+				} else if (!strcasecmp(var, "rtp-pump-tx") && !zstr(val)) {
+					if (!strcasecmp(val, "proxy")) {
+						rtp_pump_tx = RTP_PUMP_TX_PROXY;
+					} else if (!strcasecmp(val, "all")) {
+						rtp_pump_tx = RTP_PUMP_TX_ALL;
+					} else {
+						rtp_pump_tx = RTP_PUMP_TX_OFF;
+					}
 				} else if (!strcasecmp(var, "rtp-port-usage-robustness") && switch_true(val)) {
 					runtime.port_alloc_flags |= SPF_ROBUST_UDP;
 				} else if (!strcasecmp(var, "core-db-name") && !zstr(val)) {
@@ -3068,6 +3125,9 @@ SWITCH_DECLARE(switch_status_t) switch_core_destroy(void)
 	switch_log_shutdown();
 
 	switch_core_session_uninit();
+	/* Stop the pump after session threads are gone; its storage is kept for
+	 * process lifetime so a late caller cannot touch freed memory. */
+	switch_rtp_pump_global_shutdown();
 	switch_core_unset_variables();
 	switch_core_memory_stop();
 

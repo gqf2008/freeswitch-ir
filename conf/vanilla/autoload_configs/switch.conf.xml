@@ -150,6 +150,14 @@
     <!-- NEEDS DOCUMENTATION -->
 
     <!-- RTP port range -->
+    <!-- RTP receive pump (prototype). Off unless rtp-pump-threads > 0.
+         rtp-pump-mode: off | timer | relay
+         rtp-pump-tx:   off | proxy | all
+    <param name="rtp-pump-threads" value="2"/>
+    <param name="rtp-pump-slots" value="16"/>
+    <param name="rtp-pump-mode" value="timer"/>
+    <param name="rtp-pump-tx" value="proxy"/>
+    -->
     <!-- <param name="rtp-start-port" value="16384"/> -->
     <!-- <param name="rtp-end-port" value="32768"/> -->
 

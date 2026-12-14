@@ -389,6 +389,7 @@ libfreeswitch_la_SOURCES = \
 	src/switch_resample.c \
 	src/switch_regex.c \
 	src/switch_rtp.c \
+	src/switch_rtp_pump.c \
 	src/switch_jitterbuffer.c \
 	src/switch_estimators.c \
 	src/switch_image.c \

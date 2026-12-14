@@ -40,6 +40,8 @@
 #include <srtp2/srtp.h>
 #include <switch_ssl.h>
 #include <switch_jitterbuffer.h>
+#include <private/switch_rtp_pump.h>
+#include <private/switch_rtp_pvt.h>
 
 //#define DEBUG_TS_ROLLOVER
 #ifdef DEBUG_TS_ROLLOVER
@@ -72,6 +74,52 @@
 static const switch_payload_t INVALID_PT = 255;
 
 #define DTMF_SANITY (rtp_session->one_second * 30)
+
+/*
+ * switch.conf "rtp-pump-mode".
+ *
+ * OFF   - keep the M2 behaviour: the pump is drained non-blocking after each
+ *         timer tick (or by the timeout the legacy poll used).
+ * TIMER - timer driven: wait on the pump for at most the time left in the
+ *         current tick, then fall through to the normal timer handling.
+ * RELAY - packet driven: block in the pump until a datagram arrives, so a
+ *         pure relay call has no idle wakeup at all.
+ *
+ * RELAY only takes effect when the pump itself is enabled (rtp-pump-threads).
+ */
+typedef enum {
+	SWITCH_RTP_PUMP_MODE_OFF = 0,
+	SWITCH_RTP_PUMP_MODE_TIMER,
+	SWITCH_RTP_PUMP_MODE_RELAY
+} switch_rtp_pump_mode_t;
+
+static switch_rtp_pump_mode_t rtp_pump_mode = SWITCH_RTP_PUMP_MODE_OFF;
+
+typedef enum {
+	SWITCH_RTP_PUMP_TX_OFF = 0,
+	SWITCH_RTP_PUMP_TX_PROXY,
+	SWITCH_RTP_PUMP_TX_ALL
+} switch_rtp_pump_tx_mode_t;
+
+static switch_rtp_pump_tx_mode_t rtp_pump_tx_mode = SWITCH_RTP_PUMP_TX_OFF;
+
+void switch_rtp_set_pump_mode(int mode)
+{
+	rtp_pump_mode = (switch_rtp_pump_mode_t) mode;
+}
+
+void switch_rtp_set_pump_tx_mode(int mode)
+{
+	if (mode < SWITCH_RTP_PUMP_TX_OFF || mode > SWITCH_RTP_PUMP_TX_ALL) {
+		mode = SWITCH_RTP_PUMP_TX_OFF;
+	}
+	rtp_pump_tx_mode = (switch_rtp_pump_tx_mode_t) mode;
+}
+
+static switch_rtp_pump_mode_t switch_rtp_get_pump_mode(void)
+{
+	return rtp_pump_mode;
+}
 
 #define rtp_session_name(_rtp_session) _rtp_session->session ? switch_core_session_get_name(_rtp_session->session) : "-"
 
@@ -538,6 +586,15 @@ struct switch_rtp {
 	int skip_timer;
 	uint32_t prev_nacks_inflight;
 	switch_rtp_inject_dos_t inject_dos;
+
+	/* RTP receive pump (optional, switch.conf "rtp-pump-threads"); NULL = legacy poll/recvfrom path */
+	switch_rtp_pump_entry_t *pump;
+	switch_mutex_t *pump_lock;			/* serializes entry lifetime against pop()/detach */
+	int pump_disabled;					/* set before destroy so a racing read cannot re-attach */
+	int pump_pending;					/* a popped RTP datagram is staged in recv_msg (session thread only) */
+	int pump_pending_rtcp;				/* a popped RTCP datagram is staged in rtcp_recv_msg (session thread only) */
+	switch_size_t pump_pending_bytes;
+	switch_size_t pump_pending_rtcp_bytes;
 };
 
 struct switch_rtcp_report_block {
@@ -2142,6 +2199,462 @@ static int using_ice(switch_rtp_t *rtp_session)
 	return 0;
 }
 
+/* ------------------------------------------------------------------------- *
+ * RTP receive pump helpers
+ *
+ * The pump lane (see switch_rtp_pump.c) only moves datagrams and the raw
+ * source address across the thread boundary.  Everything below runs in the
+ * session thread: the datagram is copied into recv_msg/rtcp_recv_msg and the
+ * switch_sockaddr_t metadata is rebuilt exactly like fspr_sockaddr_vars_set()
+ * does after a real recvfrom(), without touching hostname pointers.
+ * ------------------------------------------------------------------------- */
+
+static void switch_rtp_pump_addr_from_raw(switch_sockaddr_t *addr, const struct sockaddr_storage *src)
+{
+	if (!addr || !src) {
+		return;
+	}
+
+	memset(&addr->sa, 0, sizeof(addr->sa));
+
+	if (src->ss_family == AF_INET6) {
+		const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *) src;
+
+		memcpy(&addr->sa, src, sizeof(*sin6));
+		addr->family = AF_INET6;
+		addr->sa.sin6.sin6_family = AF_INET6;
+		addr->sa.sin6.sin6_port = sin6->sin6_port;
+		addr->port = ntohs(sin6->sin6_port);
+		addr->salen = sizeof(*sin6);
+		addr->addr_str_len = 46;
+		addr->ipaddr_ptr = &addr->sa.sin6.sin6_addr;
+		addr->ipaddr_len = sizeof(struct in6_addr);
+	} else {
+		const struct sockaddr_in *sin = (const struct sockaddr_in *) src;
+
+		memcpy(&addr->sa, src, sizeof(*sin));
+		addr->family = AF_INET;
+		addr->sa.sin.sin_family = AF_INET;
+		addr->sa.sin.sin_port = sin->sin_port;
+		addr->port = ntohs(sin->sin_port);
+		addr->salen = sizeof(*sin);
+		addr->addr_str_len = 16;
+		addr->ipaddr_ptr = &addr->sa.sin.sin_addr;
+		addr->ipaddr_len = sizeof(struct in_addr);
+	}
+}
+
+/*
+ * Enqueue an already-built datagram into the pump lane's TX queue.  Timestamps,
+ * sequence numbers and SRTP protection are all done by the caller; the lane does
+ * nothing but sendto().  Returns non-zero when the datagram was queued (the
+ * caller must then skip its own sendto).
+ */
+static int switch_rtp_pump_tx_send(switch_rtp_t *rtp_session, const void *data, size_t len,
+								   switch_sockaddr_t *dst, int is_rtcp, int proxy)
+{
+	switch_rtp_pump_entry_t *entry = NULL;
+	struct sockaddr_storage ss;
+	switch_status_t status;
+
+	if (!rtp_session->pump_lock || !data || !len || !dst || !dst->family) {
+		return 0;
+	}
+
+	if (rtp_pump_tx_mode == SWITCH_RTP_PUMP_TX_OFF ||
+		(rtp_pump_tx_mode == SWITCH_RTP_PUMP_TX_PROXY && !proxy)) {
+		return 0;
+	}
+
+	memset(&ss, 0, sizeof(ss));
+
+	if (dst->salen && dst->salen <= sizeof(ss)) {
+		memcpy(&ss, &dst->sa, dst->salen);
+	} else {
+		return 0;
+	}
+
+	ss.ss_family = (unsigned short) dst->family;
+
+	switch_mutex_lock(rtp_session->pump_lock);
+	if (rtp_session->pump && switch_rtp_pump_hold(rtp_session->pump)) {
+		entry = rtp_session->pump;
+	}
+	switch_mutex_unlock(rtp_session->pump_lock);
+
+	if (!entry) {
+		return 0;
+	}
+
+	status = switch_rtp_pump_tx_push(entry, data, len, &ss, is_rtcp);
+	switch_rtp_pump_release(entry);
+
+	return status == SWITCH_STATUS_SUCCESS;
+}
+
+/*
+ * Pop one datagram from the pump entry and stage it in the receive buffers.
+ * want_rtcp == 0 waits for/stages RTP, want_rtcp == 1 waits for/stages RTCP;
+ * traffic of the other kind is staged on the way and never lost.
+ * Returns SWITCH_STATUS_SUCCESS when the wanted datagram was staged.
+ *
+ * A consumer reference is held across pop()/peek() so detach() can block until
+ * the last in-flight call returns; the entry pointer is fetched under
+ * pump_lock and swapped out by switch_rtp_pump_detach_session().
+ */
+static switch_status_t switch_rtp_pump_recv(switch_rtp_t *rtp_session, int want_rtcp, switch_interval_time_t timeout_us)
+{
+	unsigned char buf[8192];
+	switch_time_t deadline = 0;
+	switch_rtp_pump_entry_t *entry = NULL;
+	switch_status_t result = SWITCH_STATUS_FALSE;
+	int guard = 0;
+
+	if (timeout_us > 0) {
+		deadline = switch_time_now() + timeout_us;
+	}
+
+	if (!rtp_session->pump_lock) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	/* Hold a consumer reference across pop() so a concurrent detach() cannot
+	 * free the entry from under us.  The reference is dropped on every exit. */
+	switch_mutex_lock(rtp_session->pump_lock);
+
+	if (rtp_session->pump && switch_rtp_pump_hold(rtp_session->pump)) {
+		entry = rtp_session->pump;
+	}
+
+	switch_mutex_unlock(rtp_session->pump_lock);
+
+	if (!entry) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	for (;;) {
+		struct sockaddr_storage src;
+		switch_interval_time_t slice;
+		size_t len = sizeof(buf);
+		int is_rtcp = 0;
+		switch_status_t status;
+
+		if (!switch_rtp_pump_enabled()) {
+			result = SWITCH_STATUS_FALSE;	/* pump stopped underneath us */
+			goto done;
+		}
+
+		if (want_rtcp ? rtp_session->pump_pending_rtcp : rtp_session->pump_pending) {
+			result = SWITCH_STATUS_SUCCESS;
+			goto done;
+		}
+
+		/* switch_rtp_break() cannot always rely on ping_socket() reaching a full
+		 * ring, so honour the flag between wait slices. */
+		if (rtp_session->flags[SWITCH_RTP_FLAG_BREAK]) {
+			result = SWITCH_STATUS_BREAK;
+			goto done;
+		}
+
+		/* Never consume a datagram whose staging slot is already in use: leaving
+		 * it queued for the next call is what keeps RTCP probing from dropping
+		 * queued RTP media. */
+		if (switch_rtp_pump_peek(entry, &is_rtcp) == SWITCH_STATUS_SUCCESS &&
+			(is_rtcp ? rtp_session->pump_pending_rtcp : rtp_session->pump_pending)) {
+			result = SWITCH_STATUS_TIMEOUT;
+			goto done;
+		}
+
+		if (timeout_us > 0) {
+			switch_time_t now = switch_time_now();
+
+			if (now >= deadline) {
+				result = SWITCH_STATUS_TIMEOUT;
+				goto done;
+			}
+
+			slice = (switch_interval_time_t) (deadline - now);
+		} else {
+			slice = timeout_us;	/* 0 = non blocking, < 0 = block forever */
+		}
+
+		memset(&src, 0, sizeof(src));
+
+		status = switch_rtp_pump_pop(entry, buf, &len, &src, &is_rtcp, slice);
+
+		if (status == SWITCH_STATUS_BREAK) {
+			result = SWITCH_STATUS_BREAK;
+			goto done;
+		}
+
+		if (status == SWITCH_STATUS_TIMEOUT) {
+			if (timeout_us == 0) {
+				result = SWITCH_STATUS_TIMEOUT;
+				goto done;
+			}
+
+			if (timeout_us > 0 && switch_time_now() >= deadline) {
+				result = SWITCH_STATUS_TIMEOUT;
+				goto done;
+			}
+
+			continue;	/* sliced wait, keep waiting for the caller's deadline */
+		}
+
+		if (status != SWITCH_STATUS_SUCCESS) {
+			result = status;
+			goto done;
+		}
+
+		if (len > sizeof(buf)) {
+			len = sizeof(buf);
+		}
+
+		if (is_rtcp) {
+			if (rtp_session->rtcp_recv_msg_p && rtp_session->flags[SWITCH_RTP_FLAG_ENABLE_RTCP] &&
+				!rtp_session->pump_pending_rtcp) {
+				size_t n = len;
+
+				if (n > sizeof(rtcp_msg_t)) {
+					n = sizeof(rtcp_msg_t);
+				}
+
+				memcpy(rtp_session->rtcp_recv_msg_p, buf, n);
+				rtp_session->pump_pending_rtcp_bytes = n;
+				rtp_session->pump_pending_rtcp = 1;
+				switch_rtp_pump_addr_from_raw(rtp_session->rtcp_from_addr, &src);
+			}
+
+			if (want_rtcp) {
+				result = SWITCH_STATUS_SUCCESS;
+				goto done;
+			}
+		} else {
+			size_t n = len;
+
+			if (n > sizeof(rtp_session->recv_msg)) {
+				n = sizeof(rtp_session->recv_msg);
+			}
+
+			if (!rtp_session->pump_pending) {
+				memcpy(&rtp_session->recv_msg, buf, n);
+				rtp_session->pump_pending_bytes = n;
+				rtp_session->pump_pending = 1;
+				switch_rtp_pump_addr_from_raw(rtp_session->from_addr, &src);
+			}
+
+			if (!want_rtcp) {
+				result = SWITCH_STATUS_SUCCESS;
+				goto done;
+			}
+		}
+
+		/* the other traffic type was staged; do not block for the wanted one */
+		timeout_us = 0;
+		deadline = 0;
+
+		if (++guard > 16) {
+			result = SWITCH_STATUS_TIMEOUT;
+			goto done;
+		}
+	}
+
+ done:
+	switch_rtp_pump_release(entry);
+	return result;
+}
+
+/* A non-consuming-style readiness probe: with the pump it may pre-stage one datagram. */
+static switch_status_t switch_rtp_probe_read(switch_rtp_t *rtp_session)
+{
+	int fdr = 0;
+
+	if (rtp_session->flags[SWITCH_RTP_FLAG_PUMP]) {
+		return switch_rtp_pump_recv(rtp_session, 0, 0);
+	}
+
+	return switch_poll(rtp_session->read_pollfd, 1, &fdr, 0);
+}
+
+/*
+ * Relay mode means the session thread must block in the pump until a datagram
+ * arrives instead of sleeping for a timer tick.  It is requested globally by
+ * rtp-pump-mode=relay or per channel by rtp_notimer_during_bridge /
+ * CF_RTP_NOTIMER_DURING_BRIDGE (the same pair switch_core_media uses to clear
+ * SWITCH_RTP_FLAG_USE_TIMER while bridged).  The per-channel request only
+ * applies once switch_core_media has actually cleared the read timer, so a
+ * channel that merely carries the flag keeps timer mode until the bridge.
+ */
+static int switch_rtp_pump_relay_active(switch_rtp_t *rtp_session)
+{
+	switch_channel_t *channel;
+	const char *val;
+
+	if (switch_rtp_get_pump_mode() == SWITCH_RTP_PUMP_MODE_RELAY) {
+		return 1;
+	}
+
+	if (rtp_session->flags[SWITCH_RTP_FLAG_USE_TIMER]) {
+		return 0;
+	}
+
+	if (!rtp_session->session) {
+		return 0;
+	}
+
+	if (!(channel = switch_core_session_get_channel(rtp_session->session))) {
+		return 0;
+	}
+
+	if ((val = switch_channel_get_variable(channel, "rtp_notimer_during_bridge"))) {
+		return switch_true(val) ? 1 : 0;
+	}
+
+	return switch_channel_test_flag(channel, CF_RTP_NOTIMER_DURING_BRIDGE) ? 1 : 0;
+}
+
+/* A session may use the pump only when its read path has no other consumer. */
+static int switch_rtp_pump_eligible(switch_rtp_t *rtp_session)
+{
+	if (rtp_session->pump_disabled) {
+		return 0;
+	}
+
+	if (!switch_rtp_pump_enabled() || rtp_session->pump || !rtp_session->sock_input || !rtp_session->sock_output ||
+		!rtp_session->remote_addr || rtp_session->ready != 2) {
+		return 0;
+	}
+
+	if (rtp_session->flags[SWITCH_RTP_FLAG_VIDEO] || rtp_session->flags[SWITCH_RTP_FLAG_UDPTL] ||
+		rtp_session->flags[SWITCH_RTP_FLAG_RTCP_MUX]) {
+		return 0;
+	}
+
+	/* ICE and DTLS are supported: the pump only moves datagrams and the raw
+	 * source address; STUN/DTLS state machines still run in the session thread.
+	 * ICE never swaps sock_input (candidate pairs only change addresses), and
+	 * DTLS only adds handshake records on the same socket. */
+
+	return 1;
+}
+
+static void switch_rtp_pump_maybe_attach(switch_rtp_t *rtp_session)
+{
+	int rtp_fd, rtcp_fd = -1;
+	int rtp_out_fd = -1, rtcp_out_fd = -1;
+
+	if (!switch_rtp_pump_enabled() || !rtp_session->pump_lock) {
+		return;
+	}
+
+	switch_mutex_lock(rtp_session->pump_lock);
+
+	if (!switch_rtp_pump_eligible(rtp_session)) {
+		switch_mutex_unlock(rtp_session->pump_lock);
+		return;
+	}
+
+	if ((rtp_fd = switch_socket_fd_get(rtp_session->sock_input)) < 0) {
+		switch_mutex_unlock(rtp_session->pump_lock);
+		return;
+	}
+
+	if (rtp_session->sock_output) {
+		rtp_out_fd = switch_socket_fd_get(rtp_session->sock_output);
+	}
+
+	if (rtp_session->flags[SWITCH_RTP_FLAG_ENABLE_RTCP] && rtp_session->rtcp_sock_input &&
+		rtp_session->rtcp_sock_input != rtp_session->sock_input) {
+		int fd = switch_socket_fd_get(rtp_session->rtcp_sock_input);
+
+		if (fd >= 0 && fd != rtp_fd) {
+			rtcp_fd = fd;
+		}
+	}
+
+	if (rtp_session->flags[SWITCH_RTP_FLAG_ENABLE_RTCP] && rtp_session->rtcp_sock_output &&
+		rtp_session->rtcp_sock_output != rtp_session->sock_output) {
+		int fd = switch_socket_fd_get(rtp_session->rtcp_sock_output);
+
+		if (fd >= 0) {
+			rtcp_out_fd = fd;
+		}
+	}
+
+	/* The pump reads with MSG_DONTWAIT, so the caller's sockets keep their
+	 * original blocking mode and send semantics. */
+	if (switch_rtp_pump_attach(&rtp_session->pump, rtp_fd, rtcp_fd, rtp_out_fd, rtcp_out_fd) == SWITCH_STATUS_SUCCESS && rtp_session->pump) {
+		rtp_session->pump_pending = 0;
+		rtp_session->pump_pending_rtcp = 0;
+		rtp_session->flags[SWITCH_RTP_FLAG_PUMP] = 1;
+
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_DEBUG1,
+						  "%s RTP pump attached (rtp fd %d->%d, rtcp fd %d->%d)\n",
+						  rtp_session_name(rtp_session), rtp_fd, rtp_out_fd >= 0 ? rtp_out_fd : rtp_fd,
+						  rtcp_fd, rtcp_out_fd >= 0 ? rtcp_out_fd : rtcp_fd);
+	} else {
+		rtp_session->pump = NULL;
+	}
+
+	switch_mutex_unlock(rtp_session->pump_lock);
+}
+
+static void switch_rtp_pump_disable(switch_rtp_t *rtp_session)
+{
+	if (!rtp_session || !rtp_session->pump_lock) {
+		return;
+	}
+
+	switch_mutex_lock(rtp_session->pump_lock);
+	rtp_session->pump_disabled = 1;
+	switch_mutex_unlock(rtp_session->pump_lock);
+}
+
+static void switch_rtp_pump_detach_session(switch_rtp_t *rtp_session)
+{
+	switch_rtp_pump_entry_t *entry;
+
+	if (!rtp_session || !rtp_session->pump_lock) {
+		return;
+	}
+
+	if (!rtp_session->pump && !rtp_session->flags[SWITCH_RTP_FLAG_PUMP]) {
+		return;	/* default path: nothing was ever attached */
+	}
+
+	switch_mutex_lock(rtp_session->pump_lock);
+	entry = rtp_session->pump;
+	rtp_session->pump = NULL;
+	rtp_session->pump_pending = 0;
+	rtp_session->pump_pending_rtcp = 0;
+	rtp_session->flags[SWITCH_RTP_FLAG_PUMP] = 0;
+	switch_mutex_unlock(rtp_session->pump_lock);
+
+	if (entry) {
+		switch_rtp_pump_entry_stats_t stats;
+		uint64_t tx_packets = 0, tx_drops = 0;
+
+		switch_rtp_pump_get_stats(entry, &stats);
+		switch_rtp_pump_get_tx_stats(entry, &tx_packets, &tx_drops);
+
+		if (stats.drops) {
+			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_WARNING,
+							  "%s RTP pump dropped %lu oversized/truncated datagram(s)\n",
+							  rtp_session_name(rtp_session), (unsigned long) stats.drops);
+		}
+
+		if (tx_drops) {
+			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_WARNING,
+							  "%s RTP pump TX failures/fallbacks: %lu (sent %lu)\n",
+							  rtp_session_name(rtp_session), (unsigned long) tx_drops, (unsigned long) tx_packets);
+		}
+
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_DEBUG1,
+						  "%s RTP pump detached\n", rtp_session_name(rtp_session));
+		switch_rtp_pump_detach(&entry);
+	}
+}
+
 static void switch_send_rtcp_event(switch_rtp_t *rtp_session ,struct switch_rtcp_sender_report *sr,struct switch_rtcp_report_block *rtcp_report_block)
 {
 	if (sr && rtcp_report_block) {
@@ -2589,7 +3102,8 @@ static int check_rtcp_and_ice(switch_rtp_t *rtp_session)
 							  rtcp_bytes);
 		}
 #endif
-		if (switch_socket_sendto(rtp_session->rtcp_sock_output, rtp_session->rtcp_remote_addr, 0, (void *)&rtp_session->rtcp_send_msg, &rtcp_bytes ) != SWITCH_STATUS_SUCCESS) {
+		if (!switch_rtp_pump_tx_send(rtp_session, &rtp_session->rtcp_send_msg, rtcp_bytes, rtp_session->rtcp_remote_addr, 1, 0) &&
+			switch_socket_sendto(rtp_session->rtcp_sock_output, rtp_session->rtcp_remote_addr, 0, (void *)&rtp_session->rtcp_send_msg, &rtcp_bytes ) != SWITCH_STATUS_SUCCESS) {
 			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_DEBUG,"RTCP packet not written\n");
 		} else {
 			rtp_session->stats.inbound.period_packet_count = 0;
@@ -2874,6 +3388,9 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_set_local_address(switch_rtp_t *rtp_s
 	int x;
 #endif
 
+	/* The input socket is about to be replaced and the old one closed. */
+	switch_rtp_pump_detach_session(rtp_session);
+
 	if (rtp_session->ready != 1) {
 		if (!switch_rtp_ready(rtp_session)) {
 			return SWITCH_STATUS_FALSE;
@@ -3145,6 +3662,9 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_udptl_mode(switch_rtp_t *rtp_session)
 	if (!switch_rtp_ready(rtp_session)) {
 		return SWITCH_STATUS_FALSE;
 	}
+
+	/* T.38 closes the RTCP input and forces the input socket blocking. */
+	switch_rtp_pump_detach_session(rtp_session);
 
 	if (switch_rtp_test_flag(rtp_session, SWITCH_RTP_FLAG_PROXY_MEDIA)) {
 		ping_socket(rtp_session);
@@ -3929,6 +4449,8 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_add_dtls(switch_rtp_t *rtp_session, d
 		return SWITCH_STATUS_FALSE;
 	}
 
+	/* DTLS handshake is driven from the receive path; the pump only moves datagrams. */
+
 	switch_mutex_lock(rtp_session->ice_mutex);
 
 	if (!((type & DTLS_TYPE_RTP) || (type & DTLS_TYPE_RTCP)) || !((type & DTLS_TYPE_CLIENT) || (type & DTLS_TYPE_SERVER))) {
@@ -4621,6 +5143,7 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_create(switch_rtp_t **new_rtp_session
 	switch_mutex_init(&rtp_session->read_mutex, SWITCH_MUTEX_NESTED, pool);
 	switch_mutex_init(&rtp_session->write_mutex, SWITCH_MUTEX_NESTED, pool);
 	switch_mutex_init(&rtp_session->ice_mutex, SWITCH_MUTEX_NESTED, pool);
+	switch_mutex_init(&rtp_session->pump_lock, SWITCH_MUTEX_NESTED, pool);
 	switch_mutex_init(&rtp_session->dtmf_data.dtmf_mutex, SWITCH_MUTEX_NESTED, pool);
 	switch_queue_create(&rtp_session->dtmf_data.dtmf_queue, 100, rtp_session->pool);
 	switch_queue_create(&rtp_session->dtmf_data.dtmf_inqueue, 100, rtp_session->pool);
@@ -5037,6 +5560,10 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_activate_rtcp(switch_rtp_t *rtp_sessi
 		return SWITCH_STATUS_FALSE;
 	}
 
+	/* A real RTCP input socket is created (or aliased for mux) below; let the next
+	 * read re-attach with the final socket pair. */
+	switch_rtp_pump_detach_session(rtp_session);
+
 	rtp_session->flags[SWITCH_RTP_FLAG_ENABLE_RTCP] = 1;
 
 	if (!(rtp_session->remote_rtcp_port = remote_port)) {
@@ -5095,7 +5622,6 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_activate_ice(switch_rtp_t *rtp_sessio
 	char *host = NULL;
 	switch_port_t port = 0;
 	char bufc[50];
-
 
 	switch_mutex_lock(rtp_session->ice_mutex);
 
@@ -5267,6 +5793,14 @@ SWITCH_DECLARE(void) switch_rtp_break(switch_rtp_t *rtp_session)
 	switch_mutex_lock(rtp_session->flag_mutex);
 	rtp_session->flags[SWITCH_RTP_FLAG_BREAK] = 1;
 
+	if (rtp_session->pump_lock) {
+		switch_mutex_lock(rtp_session->pump_lock);
+		if (rtp_session->pump) {
+			switch_rtp_pump_wake(rtp_session->pump);
+		}
+		switch_mutex_unlock(rtp_session->pump_lock);
+	}
+
 	if (rtp_session->flags[SWITCH_RTP_FLAG_NOBLOCK]) {
 		switch_mutex_unlock(rtp_session->flag_mutex);
 		return;
@@ -5282,6 +5816,9 @@ SWITCH_DECLARE(void) switch_rtp_break(switch_rtp_t *rtp_session)
 SWITCH_DECLARE(void) switch_rtp_kill_socket(switch_rtp_t *rtp_session)
 {
 	switch_assert(rtp_session != NULL);
+	/* Remove the fds from the pump before shutting them down so the lane never
+	 * polls/reads a dead descriptor. */
+	switch_rtp_pump_detach_session(rtp_session);
 	switch_mutex_lock(rtp_session->flag_mutex);
 	if (rtp_session->flags[SWITCH_RTP_FLAG_IO]) {
 		rtp_session->flags[SWITCH_RTP_FLAG_IO] = 0;
@@ -5354,6 +5891,12 @@ SWITCH_DECLARE(void) switch_rtp_destroy(switch_rtp_t **rtp_session)
 	if (!rtp_session || !*rtp_session || !(*rtp_session)->ready) {
 		return;
 	}
+
+	/* Leave the pump before the sockets are shut down/closed underneath it.  detach()
+	 * also unblocks a reader parked in switch_rtp_pump_pop().  Disable attach first so
+	 * a reader that already passed switch_rtp_ready() cannot re-attach. */
+	switch_rtp_pump_disable(*rtp_session);
+	switch_rtp_pump_detach_session(*rtp_session);
 
 	if ((*rtp_session)->vb) {
 		/* retrieve counter for ALL received NACKed packets */
@@ -5586,6 +6129,13 @@ SWITCH_DECLARE(void) switch_rtp_set_flag(switch_rtp_t *rtp_session, switch_rtp_f
 		switch_socket_opt_set(rtp_session->sock_input, SWITCH_SO_NONBLOCK, TRUE);
 	}
 
+	if (rtp_session->flags[SWITCH_RTP_FLAG_PUMP] && (flag == SWITCH_RTP_FLAG_VIDEO ||
+							  flag == SWITCH_RTP_FLAG_UDPTL || flag == SWITCH_RTP_FLAG_RTCP_MUX)) {
+		/* these read paths own the socket themselves; proxy media reads through
+		 * the same poll/pump path and stays attached (M5). */
+		switch_rtp_pump_detach_session(rtp_session);
+	}
+
 }
 
 SWITCH_DECLARE(uint32_t) switch_rtp_test_flag(switch_rtp_t *rtp_session, switch_rtp_flag_t flags)
@@ -5609,7 +6159,7 @@ SWITCH_DECLARE(void) switch_rtp_clear_flag(switch_rtp_t *rtp_session, switch_rtp
 		rtp_session->stats.inbound.last_processed_seq = 0;
 	} else if (flag == SWITCH_RTP_FLAG_PAUSE) {
 		reset_jitter_seq(rtp_session);
-	} else if (flag == SWITCH_RTP_FLAG_NOBLOCK && rtp_session->sock_input) {
+	} else if (flag == SWITCH_RTP_FLAG_NOBLOCK && rtp_session->sock_input && !rtp_session->flags[SWITCH_RTP_FLAG_PUMP]) {
 		switch_socket_opt_set(rtp_session->sock_input, SWITCH_SO_NONBLOCK, FALSE);
 	}
 }
@@ -5889,7 +6439,7 @@ static switch_size_t do_flush(switch_rtp_t *rtp_session, int force, switch_size_
 							  );
 		}
 
-		if (!rtp_session->flags[SWITCH_RTP_FLAG_NOBLOCK]) {
+		if (!rtp_session->flags[SWITCH_RTP_FLAG_NOBLOCK] && !rtp_session->flags[SWITCH_RTP_FLAG_PUMP]) {
 			was_blocking = 1;
 			switch_rtp_set_flag(rtp_session, SWITCH_RTP_FLAG_NOBLOCK);
 			switch_socket_opt_set(rtp_session->sock_input, SWITCH_SO_NONBLOCK, TRUE);
@@ -5906,8 +6456,17 @@ static switch_size_t do_flush(switch_rtp_t *rtp_session, int force, switch_size_
 
 		do {
 			if (switch_rtp_ready(rtp_session)) {
-				bytes = sizeof(rtp_msg_t);
-				switch_socket_recvfrom(rtp_session->from_addr, rtp_session->sock_input, 0, (void *) &rtp_session->recv_msg, &bytes);
+				if (rtp_session->flags[SWITCH_RTP_FLAG_PUMP]) {
+					if (switch_rtp_pump_recv(rtp_session, 0, 0) == SWITCH_STATUS_SUCCESS) {
+						bytes = rtp_session->pump_pending_bytes;
+						rtp_session->pump_pending = 0;
+					} else {
+						bytes = 0;
+					}
+				} else {
+					bytes = sizeof(rtp_msg_t);
+					switch_socket_recvfrom(rtp_session->from_addr, rtp_session->sock_input, 0, (void *) &rtp_session->recv_msg, &bytes);
+				}
 
 				if (bytes) {
 					int do_cng = 0;
@@ -6276,6 +6835,7 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 	if (block) {
 		int to = 20000;
 		int fdr = 0;
+		int pump_relay = 0;
 
 		if (rtp_session->flags[SWITCH_RTP_FLAG_VIDEO]) {
 			to = 100000;
@@ -6285,10 +6845,37 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 			}
 		}
 
-		poll_status = switch_poll(rtp_session->read_pollfd, 1, &fdr, to);
+		if (rtp_session->flags[SWITCH_RTP_FLAG_PUMP]) {
+			switch_interval_time_t wait_us = (switch_interval_time_t) to;	/* to is already microseconds */
+			switch_status_t pstatus;
+
+			pump_relay = switch_rtp_pump_relay_active(rtp_session);
+
+			if (pump_relay) {
+				/* Keep the legacy 5 s housekeeping cadence: a silent peer must still
+				 * let media-timeout / RTCP / DTMF processing run. */
+				wait_us = 5 * 1000000;
+			}
+
+			pstatus = switch_rtp_pump_recv(rtp_session, 0, wait_us);
+
+			if (pstatus == SWITCH_STATUS_SUCCESS) {
+				poll_status = SWITCH_STATUS_SUCCESS;
+			} else if (pstatus == SWITCH_STATUS_TIMEOUT) {
+				poll_status = SWITCH_STATUS_TIMEOUT;
+			} else {
+				poll_status = SWITCH_STATUS_BREAK;
+			}
+		} else {
+			poll_status = switch_poll(rtp_session->read_pollfd, 1, &fdr, to);
+		}
 
 		if (rtp_session->flags[SWITCH_RTP_FLAG_USE_TIMER] && rtp_session->timer.interval) {
-			switch_core_timer_sync(&rtp_session->timer);
+			if (pump_relay) {
+				switch_core_timer_step(&rtp_session->timer);
+			} else {
+				switch_core_timer_sync(&rtp_session->timer);
+			}
 		}
 
 		if (rtp_session->session) {
@@ -6317,7 +6904,24 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 	memset(&rtp_session->last_rtp_hdr, 0, sizeof(rtp_session->last_rtp_hdr));
 
 	if (poll_status == SWITCH_STATUS_SUCCESS) {
-		status = switch_socket_recvfrom(rtp_session->from_addr, rtp_session->sock_input, 0, (void *) &rtp_session->recv_msg, bytes);
+		int pump_mode = rtp_session->flags[SWITCH_RTP_FLAG_PUMP];
+
+		if (!rtp_session->pump_pending && pump_mode) {
+			/* Timer mode reads here directly (no earlier poll); take what is queued. */
+			switch_rtp_pump_recv(rtp_session, 0, 0);
+		}
+
+		if (rtp_session->pump_pending) {
+			*bytes = rtp_session->pump_pending_bytes;
+			rtp_session->pump_pending = 0;
+			status = SWITCH_STATUS_SUCCESS;
+		} else if (pump_mode) {
+			/* pump mode: nothing queued for us */
+			*bytes = 0;
+			status = SWITCH_STATUS_FALSE;
+		} else {
+			status = switch_socket_recvfrom(rtp_session->from_addr, rtp_session->sock_input, 0, (void *) &rtp_session->recv_msg, bytes);
+		}
 	} else {
 		*bytes = 0;
 	}
@@ -7605,7 +8209,16 @@ static switch_status_t read_rtcp_packet(switch_rtp_t *rtp_session, switch_size_t
 
 	*bytes = sizeof(rtcp_msg_t);
 
-	if ((status = switch_socket_recvfrom(rtp_session->rtcp_from_addr, rtp_session->rtcp_sock_input, 0, (void *) rtp_session->rtcp_recv_msg_p, bytes))
+	if (rtp_session->flags[SWITCH_RTP_FLAG_PUMP] || rtp_session->pump_pending_rtcp) {
+		if (rtp_session->pump_pending_rtcp) {
+			*bytes = rtp_session->pump_pending_rtcp_bytes;
+			rtp_session->pump_pending_rtcp = 0;
+			status = SWITCH_STATUS_SUCCESS;
+		} else {
+			*bytes = 0;
+			status = SWITCH_STATUS_FALSE;
+		}
+	} else if ((status = switch_socket_recvfrom(rtp_session->rtcp_from_addr, rtp_session->rtcp_sock_input, 0, (void *) rtp_session->rtcp_recv_msg_p, bytes))
 		!= SWITCH_STATUS_SUCCESS) {
 		*bytes = 0;
 	}
@@ -7754,6 +8367,8 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 	int hot_socket = 0;
 	int read_loops = 0;
 	int slept = 0;
+	int pump_relay = 0;
+	int pump_tick_waited = 0;
 	switch_bool_t got_jb = SWITCH_FALSE;
 	switch_bool_t remote_addr_advertised = SWITCH_FALSE;
 
@@ -7767,6 +8382,16 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 
 	if (rtp_session->flags[SWITCH_RTP_FLAG_USE_TIMER]) {
 		sleep_mss = rtp_session->timer.interval * 1000;
+	}
+
+	/* Sockets are final at this point (core_media may have installed RTCP/DTLS/ICE since
+	 * creation), so this is the safe place to join the receive pump when eligible. */
+	switch_rtp_pump_maybe_attach(rtp_session);
+
+	/* rtp-pump-mode=relay or a notimer-during-bridge channel turns every wait in
+	 * this read into a block-until-data pump pop. */
+	if (rtp_session->flags[SWITCH_RTP_FLAG_PUMP]) {
+		pump_relay = switch_rtp_pump_relay_active(rtp_session);
 	}
 
 	READ_INC(rtp_session);
@@ -7785,10 +8410,22 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 			!rtp_session->flags[SWITCH_RTP_FLAG_PROXY_MEDIA] &&
 			!rtp_session->flags[SWITCH_RTP_FLAG_VIDEO] &&
 			!rtp_session->flags[SWITCH_RTP_FLAG_UDPTL] &&
+			!pump_relay &&
 			rtp_session->read_pollfd) {
 
+			/* rtp-pump-mode=timer: block in the pump for at most one tick so a
+			 * datagram arriving early is picked up without an extra poll, then
+			 * fall through to the timer handling below.  Only done once per
+			 * read; the final else branch still waits for the tick, so the
+			 * 20ms cadence is unchanged. */
+			if (!pump_tick_waited && rtp_session->flags[SWITCH_RTP_FLAG_PUMP] &&
+				switch_rtp_get_pump_mode() == SWITCH_RTP_PUMP_MODE_TIMER && sleep_mss > 0) {
+				pump_tick_waited = 1;
+				switch_rtp_pump_recv(rtp_session, 0, (switch_interval_time_t) sleep_mss);
+			}
+
 			if (rtp_session->jb && !rtp_session->pause_jb && jb_valid(rtp_session)) {
-				while (switch_poll(rtp_session->read_pollfd, 1, &fdr, 0) == SWITCH_STATUS_SUCCESS) {
+				while (switch_rtp_probe_read(rtp_session) == SWITCH_STATUS_SUCCESS) {
 					status = read_rtp_packet(rtp_session, &bytes, flags, pmapP, SWITCH_STATUS_SUCCESS, SWITCH_FALSE);
 
 					if (status == SWITCH_STATUS_GENERR) {
@@ -7811,7 +8448,7 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 
 			} else if ((rtp_session->flags[SWITCH_RTP_FLAG_AUTOFLUSH] || rtp_session->flags[SWITCH_RTP_FLAG_STICKY_FLUSH])) {
 
-				if (switch_poll(rtp_session->read_pollfd, 1, &fdr, 0) == SWITCH_STATUS_SUCCESS) {
+				if (switch_rtp_probe_read(rtp_session) == SWITCH_STATUS_SUCCESS) {
 					status = read_rtp_packet(rtp_session, &bytes, flags, pmapP, SWITCH_STATUS_SUCCESS, SWITCH_FALSE);
 					if (status == SWITCH_STATUS_GENERR) {
 						ret = -1;
@@ -7835,7 +8472,7 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 					}
 
 					if (bytes) {
-						if (switch_poll(rtp_session->read_pollfd, 1, &fdr, 0) == SWITCH_STATUS_SUCCESS) {
+						if (switch_rtp_probe_read(rtp_session) == SWITCH_STATUS_SUCCESS) {
 							rtp_session->hot_hits++;//+= rtp_session->samples_per_interval;
 
 							switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_DEBUG10, "%s Hot Hit %d\n",
@@ -7921,8 +8558,13 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 			break;
 		}
 
-		if (!rtp_session->flags[SWITCH_RTP_FLAG_USE_TIMER] && rtp_session->read_pollfd) {
+		if ((!rtp_session->flags[SWITCH_RTP_FLAG_USE_TIMER] || pump_relay) &&
+			(rtp_session->read_pollfd || (pump_relay && rtp_session->flags[SWITCH_RTP_FLAG_PUMP]))) {
 			int pt = poll_sec * 1000000;
+
+			if (pump_relay) {
+				pt = poll_sec * 1000000;	/* bounded wait keeps media-timeout/RTCP housekeeping alive */
+			}
 
 			do_2833(rtp_session);
 
@@ -7945,13 +8587,32 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 				pt = 0;
 			}
 
-			poll_status = switch_poll(rtp_session->read_pollfd, 1, &fdr, pt);
+			if (rtp_session->flags[SWITCH_RTP_FLAG_PUMP]) {
+				switch_status_t pstatus = switch_rtp_pump_recv(rtp_session, 0, pt);
+
+				if (pstatus == SWITCH_STATUS_SUCCESS) {
+					poll_status = SWITCH_STATUS_SUCCESS;
+				} else if (pstatus == SWITCH_STATUS_TIMEOUT) {
+					poll_status = SWITCH_STATUS_TIMEOUT;
+				} else {
+					poll_status = SWITCH_STATUS_BREAK;
+				}
+
+				/* Relay replaces the 20ms tick; advance the read timer's sample
+				 * count without blocking so DTMF pacing and jitter stats stay valid. */
+				if (pump_relay && rtp_session->flags[SWITCH_RTP_FLAG_USE_TIMER] && rtp_session->timer.interval) {
+					switch_core_timer_step(&rtp_session->timer);
+				}
+			} else {
+				poll_status = switch_poll(rtp_session->read_pollfd, 1, &fdr, pt);
+			}
 
 			if (rtp_session->flags[SWITCH_RTP_FLAG_VIDEO] && poll_status != SWITCH_STATUS_SUCCESS && rtp_session->media_timeout && rtp_session->last_media) {
 				check_timeout(rtp_session);
 			}
 
-			if (!rtp_session->flags[SWITCH_RTP_FLAG_VIDEO] && rtp_session->dtmf_data.out_digit_dur > 0) {
+			if (!rtp_session->flags[SWITCH_RTP_FLAG_VIDEO] && rtp_session->dtmf_data.out_digit_dur > 0 &&
+				!rtp_session->pump_pending) {
 				return_cng_frame();
 			}
 
@@ -8090,6 +8751,11 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 
 				has_rtcp = 0;
 
+			} else if (rtp_session->flags[SWITCH_RTP_FLAG_PUMP] && rtp_session->rtcp_sock_input &&
+					   rtp_session->rtcp_sock_input != rtp_session->sock_input && rtp_session->rtcp_read_pollfd) {
+				switch_status_t pstatus = switch_rtp_pump_recv(rtp_session, 1, 0);
+
+				rtcp_poll_status = (pstatus == SWITCH_STATUS_SUCCESS) ? SWITCH_STATUS_SUCCESS : SWITCH_STATUS_FALSE;
 			} else if (rtp_session->rtcp_read_pollfd) {
 				rtcp_poll_status = switch_poll(rtp_session->rtcp_read_pollfd, 1, &rtcp_fdr, 0);
 			}
@@ -9197,7 +9863,8 @@ static int rtp_common_write(switch_rtp_t *rtp_session,
 				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_ALERT,
 								  "Simulate dropping packet ......... ts: %u seq: %u\n", ntohl(send_msg->header.ts), ntohs(send_msg->header.seq));
 			} else {
-				if (switch_socket_sendto(rtp_session->sock_output, rtp_session->remote_addr, 0, (void *) send_msg, &bytes) != SWITCH_STATUS_SUCCESS) {
+				if (!switch_rtp_pump_tx_send(rtp_session, send_msg, bytes, rtp_session->remote_addr, 0, 0) &&
+					switch_socket_sendto(rtp_session->sock_output, rtp_session->remote_addr, 0, (void *) send_msg, &bytes) != SWITCH_STATUS_SUCCESS) {
 					rtp_session->seq--;
 					ret = -1;
 					goto end;
@@ -9211,7 +9878,8 @@ static int rtp_common_write(switch_rtp_t *rtp_session,
 		//
 		//	//switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "SEND %u\n", ntohs(send_msg->header.seq));
 		//}
-		if (switch_socket_sendto(rtp_session->sock_output, rtp_session->remote_addr, 0, (void *) send_msg, &bytes) != SWITCH_STATUS_SUCCESS) {
+		if (!switch_rtp_pump_tx_send(rtp_session, send_msg, bytes, rtp_session->remote_addr, 0, 0) &&
+			switch_socket_sendto(rtp_session->sock_output, rtp_session->remote_addr, 0, (void *) send_msg, &bytes) != SWITCH_STATUS_SUCCESS) {
 			rtp_session->seq -= delta;
 
 			ret = -1;
@@ -9403,7 +10071,9 @@ SWITCH_DECLARE(int) switch_rtp_write_frame(switch_rtp_t *rtp_session, switch_fra
 
 		}
 
-		if ((status = switch_socket_sendto(rtp_session->sock_output, rtp_session->remote_addr, 0, frame->packet, &bytes)) != SWITCH_STATUS_SUCCESS) {
+		if (switch_rtp_pump_tx_send(rtp_session, frame->packet, bytes, rtp_session->remote_addr, 0, 1)) {
+			status = SWITCH_STATUS_SUCCESS;
+		} else if ((status = switch_socket_sendto(rtp_session->sock_output, rtp_session->remote_addr, 0, frame->packet, &bytes)) != SWITCH_STATUS_SUCCESS) {
 			if (rtp_session->flags[SWITCH_RTP_FLAG_DEBUG_RTP_WRITE]) {
 				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG_CLEAN(rtp_session->session), SWITCH_LOG_ERROR, "bytes: %" SWITCH_SIZE_T_FMT ", status: %d", bytes, status);
 			}
@@ -9653,7 +10323,11 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_write_raw(switch_rtp_t *rtp_session, 
 		switch_mutex_unlock(rtp_session->ice_mutex);
 	}
 
-	status = switch_socket_sendto(rtp_session->sock_output, rtp_session->remote_addr, 0, data, bytes);
+	if (!switch_rtp_pump_tx_send(rtp_session, data, bytes ? *bytes : 0, rtp_session->remote_addr, 0, 0)) {
+		status = switch_socket_sendto(rtp_session->sock_output, rtp_session->remote_addr, 0, data, bytes);
+	} else {
+		status = SWITCH_STATUS_SUCCESS;
+	}
  end:
 
 	WRITE_DEC(rtp_session);
