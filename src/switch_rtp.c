@@ -3294,10 +3294,12 @@ static switch_status_t enable_remote_rtcp_socket(switch_rtp_t *rtp_session, cons
 			switch_sockaddr_get_family(rtp_session->rtcp_local_addr)) {
 			/* Alias to the RTCP input socket; detach if the cached output fd
 			 * changes (including NULL -> input) and close any old separate
-			 * RTCP output (never close a socket shared with RTP input). */
+			 * RTCP output.  Never close a socket shared with the RTP input or
+			 * RTP output (RTCP_MUX alias). */
 			if (rtp_session->rtcp_sock_output != rtp_session->rtcp_sock_input) {
 				switch_rtp_pump_detach_session(rtp_session);
-				if (rtp_session->rtcp_sock_output && rtp_session->rtcp_sock_output != rtp_session->sock_input) {
+				if (rtp_session->rtcp_sock_output && rtp_session->rtcp_sock_output != rtp_session->sock_input &&
+					rtp_session->rtcp_sock_output != rtp_session->sock_output) {
 					switch_socket_close(rtp_session->rtcp_sock_output);
 				}
 			}
@@ -3309,7 +3311,8 @@ static switch_status_t enable_remote_rtcp_socket(switch_rtp_t *rtp_session, cons
 			switch_rtp_pump_detach_session(rtp_session);
 
 			if (rtp_session->rtcp_sock_output && rtp_session->rtcp_sock_output != rtp_session->rtcp_sock_input &&
-				rtp_session->rtcp_sock_output != rtp_session->sock_input) {
+				rtp_session->rtcp_sock_output != rtp_session->sock_input &&
+				rtp_session->rtcp_sock_output != rtp_session->sock_output) {
 				switch_socket_close(rtp_session->rtcp_sock_output);
 			}
 
