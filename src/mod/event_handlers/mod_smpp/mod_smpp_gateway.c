@@ -36,8 +36,1168 @@
 
 static void *SWITCH_THREAD_FUNC mod_smpp_gateway_read_thread(switch_thread_t *thread, void *obj);
 
+/*****************************************************************************/
+/* OPTIONAL io_uring SOCKET IO (Linux, opt-in)                               */
+/*****************************************************************************/
+/*
+ * mod_smpp keeps one blocking reader thread per gateway plus synchronous
+ * senders.  When enabled with the gateway parameter "io-uring" or the
+ * FS_SMPP_IO_URING=1 environment variable, self-managed TCP connect, send
+ * and recv are submitted through raw io_uring syscalls:
+ *
+ *  - gateway->recv_ring is used by connect/authenticate/read (the connect
+ *    caller and the read thread never overlap: connect runs either during
+ *    gateway creation before the read thread starts, or from the read thread
+ *    itself during reconnect).
+ *  - gateway->send_ring is used by senders and serialized by send_mutex so
+ *    ASCII PDUs are never interleaved and the ring has a single user.
+ *  - gateway->io_mutex guards socket lookup/creation/close and request
+ *    submission, matching how close_socket() shuts a socket down.
+ *  - Every request has a unique user_data generation; CQEs with other
+ *    user_data values are ignored.  Kernel-targeted data buffers, connect_addr
+ *    and timeout_ts are owned by the ring, not caller stack buffers.
+ *    wait_op() reaps the operation and any timeout/cancel requests before
+ *    returning.  On timeout it submits IORING_OP_ASYNC_CANCEL, retries
+ *    transient cancel results, and waits for the target's CQE.  If cancel is
+ *    unsupported (EINVAL/ENOSYS/EOPNOTSUPP) or the ring fails while a request
+ *    is still pending, the ring and its kernel-referenced allocations are
+ *    abandoned/leaked intentionally rather than freed under a pending request.
+ *  - EINTR/EAGAIN are retried, partial sends advance and retry, partial
+ *    receives are accumulated by the exact-length helpers, EOF is reported
+ *    as an error.  recv waits for shutdown() to wake it on gateway teardown.
+ *  - <linux/io_uring.h> availability is probed with __has_include and the
+ *    required opcodes (including POLL_ADD and ASYNC_CANCEL) are verified at
+ *    ring creation via IORING_REGISTER_PROBE.  If the header is missing,
+ *    setup/probe fails, or an opcode is rejected (EINVAL/ENOSYS/EOPNOTSUPP),
+ *    the gateway sets io_uring=0 and uses the original blocking
+ *    APR/switch_socket path.  The traditional path remains the default and
+ *    the non-Linux/no-header fallback.
+ */
+#if defined(__linux__)
+# if defined(__has_include)
+#  if __has_include(<linux/io_uring.h>)
+#   include <linux/io_uring.h>
+#   define MOD_SMPP_HAVE_IO_URING 1
+#  endif
+# else
+#  include <linux/io_uring.h>
+#  define MOD_SMPP_HAVE_IO_URING 1
+# endif
+#endif
+
+#if defined(MOD_SMPP_HAVE_IO_URING)
+
+#include <errno.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <string.h>
+#include <time.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#ifndef IORING_ENTER_GETEVENTS
+#define IORING_ENTER_GETEVENTS (1U << 0)
+#endif
+#ifndef IORING_FEAT_SINGLE_MMAP
+#define IORING_FEAT_SINGLE_MMAP (1U << 0)
+#endif
+#ifndef IORING_OP_NOP
+#define IORING_OP_NOP 0
+#endif
+#ifndef IORING_OP_POLL_ADD
+#define IORING_OP_POLL_ADD 6
+#endif
+#ifndef IORING_OP_TIMEOUT
+#define IORING_OP_TIMEOUT 11
+#endif
+#ifndef IORING_OP_ASYNC_CANCEL
+#define IORING_OP_ASYNC_CANCEL 14
+#endif
+#ifndef IORING_OP_CONNECT
+#define IORING_OP_CONNECT 16
+#endif
+#ifndef IORING_OP_SEND
+#define IORING_OP_SEND 26
+#endif
+#ifndef IORING_OP_RECV
+#define IORING_OP_RECV 27
+#endif
+#ifndef IORING_REGISTER_PROBE
+#define IORING_REGISTER_PROBE 8
+#endif
+#ifndef IO_URING_OP_SUPPORTED
+#define IO_URING_OP_SUPPORTED (1U << 0)
+#endif
+
+#define MOD_SMPP_URING_ENTRIES 64
+#define MOD_SMPP_URING_PROBE_OPS 64
+#define MOD_SMPP_CONNECT_TIMEOUT_MS 3000
+#define MOD_SMPP_SEND_TIMEOUT_MS 1000
+
+struct mod_smpp_uring_probe_op {
+	uint8_t op;
+	uint8_t resv;
+	uint16_t flags;
+	uint32_t resv2;
+};
+
+struct mod_smpp_uring_probe {
+	uint8_t last_op;
+	uint8_t ops_len;
+	uint16_t resv;
+	uint32_t resv2[3];
+	struct mod_smpp_uring_probe_op ops[MOD_SMPP_URING_PROBE_OPS];
+};
+
+struct mod_smpp_uring {
+	int fd;
+	unsigned entries;
+	unsigned *sq_head;
+	unsigned *sq_tail;
+	unsigned *sq_mask;
+	unsigned *sq_array;
+	struct io_uring_sqe *sqes;
+	unsigned *cq_head;
+	unsigned *cq_tail;
+	unsigned *cq_mask;
+	struct io_uring_cqe *cqes;
+	void *sq_ring;
+	void *cq_ring;
+	void *sqes_mem;
+	size_t sq_ring_sz;
+	size_t cq_ring_sz;
+	size_t sqes_mem_sz;
+	unsigned sq_tail_local;
+	uint64_t next_ud;
+	int broken;
+	int leaked;
+	char *stage_buf;
+	size_t stage_cap;
+	struct sockaddr_storage connect_addr;
+	socklen_t connect_addrlen;
+	struct timespec timeout_ts;
+};
+
+static uint64_t mod_smpp_uring_next_ud(struct mod_smpp_uring *r)
+{
+	uint64_t ud;
+
+	do {
+		ud = ++r->next_ud;
+	} while (ud == 0);
+	return ud;
+}
+
+static int mod_smpp_uring_enter(struct mod_smpp_uring *r, unsigned submit, unsigned min_complete)
+{
+	unsigned flags = min_complete ? IORING_ENTER_GETEVENTS : 0;
+	unsigned pending = submit;
+	long ret;
+
+	if (!r || r->fd < 0) {
+		return -1;
+	}
+	if (submit) {
+		atomic_store_explicit((_Atomic unsigned *) r->sq_tail, r->sq_tail_local, memory_order_release);
+	}
+	for (;;) {
+		ret = syscall(__NR_io_uring_enter, r->fd, pending, min_complete, flags, NULL, 0);
+		if (ret >= 0) {
+			return (int) ret;
+		}
+		if (errno == EINTR || errno == EAGAIN) {
+			if (pending) {
+				unsigned head = atomic_load_explicit((_Atomic unsigned *) r->sq_head, memory_order_acquire);
+				pending = (head == r->sq_tail_local) ? 0 : 1;
+			}
+			continue;
+		}
+		if (errno == EBUSY) {
+			switch_yield(1000);
+			continue;
+		}
+		return -1;
+	}
+}
+
+static int mod_smpp_uring_probe(int fd)
+{
+#ifdef __NR_io_uring_register
+	static const unsigned char required[] = {
+		IORING_OP_POLL_ADD,
+		IORING_OP_TIMEOUT,
+		IORING_OP_ASYNC_CANCEL,
+		IORING_OP_CONNECT,
+		IORING_OP_SEND,
+		IORING_OP_RECV
+	};
+	struct mod_smpp_uring_probe *probe;
+	long ret;
+	size_t i;
+
+	probe = calloc(1, sizeof(*probe));
+	if (!probe) {
+		return 0;
+	}
+	do {
+		ret = syscall(__NR_io_uring_register, fd, IORING_REGISTER_PROBE, probe, MOD_SMPP_URING_PROBE_OPS);
+	} while (ret < 0 && errno == EINTR);
+	if (ret < 0) {
+		free(probe);
+		return 0;
+	}
+	for (i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
+		unsigned op = required[i];
+		if (op >= probe->ops_len || op > probe->last_op || !(probe->ops[op].flags & IO_URING_OP_SUPPORTED)) {
+			free(probe);
+			return 0;
+		}
+	}
+	free(probe);
+	return 1;
+#else
+	(void) fd;
+	return 1;
+#endif
+}
+
+static struct mod_smpp_uring *mod_smpp_uring_create(void)
+{
+	struct mod_smpp_uring *r;
+	struct io_uring_params p;
+	size_t sq_sz, cq_sz;
+	int fd;
+
+	r = calloc(1, sizeof(*r));
+	if (!r) {
+		return NULL;
+	}
+	r->fd = -1;
+	memset(&p, 0, sizeof(p));
+	fd = (int) syscall(__NR_io_uring_setup, MOD_SMPP_URING_ENTRIES, &p);
+	if (fd < 0) {
+		free(r);
+		return NULL;
+	}
+	r->entries = p.sq_entries;
+	sq_sz = p.sq_off.array + p.sq_entries * sizeof(unsigned);
+	cq_sz = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
+	if (p.features & IORING_FEAT_SINGLE_MMAP) {
+		if (cq_sz > sq_sz) {
+			sq_sz = cq_sz;
+		}
+	}
+	r->sq_ring_sz = sq_sz;
+	r->cq_ring_sz = cq_sz;
+	r->sq_ring = mmap(NULL, sq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQ_RING);
+	if (r->sq_ring == MAP_FAILED) {
+		r->sq_ring = NULL;
+		goto fail;
+	}
+	if (p.features & IORING_FEAT_SINGLE_MMAP) {
+		r->cq_ring = r->sq_ring;
+	} else {
+		r->cq_ring = mmap(NULL, cq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_CQ_RING);
+		if (r->cq_ring == MAP_FAILED) {
+			r->cq_ring = NULL;
+			goto fail;
+		}
+	}
+	r->sqes_mem_sz = p.sq_entries * sizeof(struct io_uring_sqe);
+	r->sqes_mem = mmap(NULL, r->sqes_mem_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES);
+	if (r->sqes_mem == MAP_FAILED) {
+		r->sqes_mem = NULL;
+		goto fail;
+	}
+	r->sq_head = (unsigned *) ((char *) r->sq_ring + p.sq_off.head);
+	r->sq_tail = (unsigned *) ((char *) r->sq_ring + p.sq_off.tail);
+	r->sq_mask = (unsigned *) ((char *) r->sq_ring + p.sq_off.ring_mask);
+	r->sq_array = (unsigned *) ((char *) r->sq_ring + p.sq_off.array);
+	r->sqes = (struct io_uring_sqe *) r->sqes_mem;
+	r->cq_head = (unsigned *) ((char *) r->cq_ring + p.cq_off.head);
+	r->cq_tail = (unsigned *) ((char *) r->cq_ring + p.cq_off.tail);
+	r->cq_mask = (unsigned *) ((char *) r->cq_ring + p.cq_off.ring_mask);
+	r->cqes = (struct io_uring_cqe *) ((char *) r->cq_ring + p.cq_off.cqes);
+	if (!mod_smpp_uring_probe(fd)) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+				"smpp: required io_uring opcodes unsupported; disabling io_uring\n");
+		goto fail;
+	}
+	r->fd = fd;
+	return r;
+
+fail:
+	if (r->sqes_mem) {
+		munmap(r->sqes_mem, r->sqes_mem_sz);
+	}
+	if (r->cq_ring && r->cq_ring != r->sq_ring) {
+		munmap(r->cq_ring, r->cq_ring_sz);
+	}
+	if (r->sq_ring) {
+		munmap(r->sq_ring, r->sq_ring_sz);
+	}
+	close(fd);
+	free(r);
+	return NULL;
+}
+
+static void mod_smpp_uring_destroy(struct mod_smpp_uring *r)
+{
+	if (!r) {
+		return;
+	}
+	if (r->leaked) {
+		/* Pending kernel requests may still reference the ring mappings,
+		 * timeout_ts, connect_addr or stage_buf.  Leak them intentionally. */
+		return;
+	}
+	free(r->stage_buf);
+	r->stage_buf = NULL;
+	if (r->sqes_mem) {
+		munmap(r->sqes_mem, r->sqes_mem_sz);
+	}
+	if (r->cq_ring && r->cq_ring != r->sq_ring) {
+		munmap(r->cq_ring, r->cq_ring_sz);
+	}
+	if (r->sq_ring) {
+		munmap(r->sq_ring, r->sq_ring_sz);
+	}
+	if (r->fd >= 0) {
+		close(r->fd);
+		r->fd = -1;
+	}
+	free(r);
+}
+
+/* Fatal ring error with possible in-flight requests: do not close the ring or
+ * free any kernel-referenced allocation (mappings, timeout_ts, connect_addr,
+ * stage_buf).  Mark the ring broken so callers disable/fall back, and let
+ * destroy() leak the ring intentionally. */
+static void mod_smpp_uring_abandon(struct mod_smpp_uring *r, const char *reason)
+{
+	if (!r) {
+		return;
+	}
+	if (!r->leaked) {
+		r->leaked = 1;
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+				"smpp: abandoning io_uring ring (%s); leaking ring state to keep pending requests valid\n",
+				reason ? reason : "fatal ring error");
+	}
+	r->broken = 1;
+}
+
+static void mod_smpp_uring_kill(struct mod_smpp_uring *r)
+{
+	mod_smpp_uring_abandon(r, "fatal ring error");
+}
+
+static int mod_smpp_uring_peek_cqe(struct mod_smpp_uring *r, struct io_uring_cqe *out)
+{
+	unsigned head, tail;
+
+	head = atomic_load_explicit((_Atomic unsigned *) r->cq_head, memory_order_acquire);
+	tail = atomic_load_explicit((_Atomic unsigned *) r->cq_tail, memory_order_acquire);
+	if (head == tail) {
+		return 0;
+	}
+	*out = r->cqes[head & *r->cq_mask];
+	return 1;
+}
+
+static void mod_smpp_uring_cqe_advance(struct mod_smpp_uring *r)
+{
+	unsigned head;
+
+	head = atomic_load_explicit((_Atomic unsigned *) r->cq_head, memory_order_relaxed);
+	atomic_store_explicit((_Atomic unsigned *) r->cq_head, head + 1, memory_order_release);
+}
+
+static struct io_uring_sqe *mod_smpp_uring_get_sqe(struct mod_smpp_uring *r)
+{
+	unsigned head, tail, idx;
+
+	if (!r || r->fd < 0 || r->broken) {
+		return NULL;
+	}
+	head = atomic_load_explicit((_Atomic unsigned *) r->sq_head, memory_order_acquire);
+	if (r->sq_tail_local - head >= r->entries) {
+		if (mod_smpp_uring_enter(r, 0, 0) < 0) {
+			r->broken = 1;
+			return NULL;
+		}
+		head = atomic_load_explicit((_Atomic unsigned *) r->sq_head, memory_order_acquire);
+		if (r->sq_tail_local - head >= r->entries) {
+			return NULL;
+		}
+	}
+	tail = r->sq_tail_local;
+	idx = tail & *r->sq_mask;
+	r->sq_array[idx] = idx;
+	r->sq_tail_local = tail + 1;
+	memset(&r->sqes[idx], 0, sizeof(r->sqes[idx]));
+	return &r->sqes[idx];
+}
+
+static int mod_smpp_uring_submit_sqe(struct mod_smpp_uring *r, struct io_uring_sqe *sqe)
+{
+	unsigned tail_before;
+	unsigned head;
+	long ret;
+
+	(void) sqe;
+	if (!r || r->broken || r->fd < 0) {
+		return -1;
+	}
+	tail_before = r->sq_tail_local - 1;
+	atomic_store_explicit((_Atomic unsigned *) r->sq_tail, r->sq_tail_local, memory_order_release);
+	for (;;) {
+		ret = syscall(__NR_io_uring_enter, r->fd, 1, 0, 0, NULL, 0);
+		if (ret >= 0) {
+			return 0;
+		}
+		if (errno == EINTR) {
+			continue;
+		}
+		if (errno == EAGAIN || errno == EBUSY) {
+			switch_yield(1000);
+			continue;
+		}
+		break;
+	}
+	head = atomic_load_explicit((_Atomic unsigned *) r->sq_head, memory_order_acquire);
+	if (head == tail_before) {
+		r->sq_tail_local = tail_before;
+		atomic_store_explicit((_Atomic unsigned *) r->sq_tail, r->sq_tail_local, memory_order_release);
+	} else {
+		/* The kernel may already own the SQE and its buffer; never let the
+		   ring be unmapped/freed from under it. */
+		mod_smpp_uring_abandon(r, "submit completion state unknown");
+	}
+	return -1;
+}
+
+/* All kernel-touched buffers are owned by the ring.  If the ring has to be
+ * abandoned because a request cannot be cancelled/reaped, these allocations
+ * are leaked together with the ring instead of being freed under the kernel. */
+static int mod_smpp_uring_stage(struct mod_smpp_uring *r, const void *src, switch_size_t len)
+{
+	char *nb;
+
+	if (!r || r->broken || r->leaked) {
+		return -1;
+	}
+	if (len > 0x7fffffffU) {
+		len = 0x7fffffffU;
+	}
+	if (len == 0) {
+		return 0;
+	}
+	if (r->stage_cap < len) {
+		nb = realloc(r->stage_buf, len);
+		if (!nb) {
+			return -1;
+		}
+		r->stage_buf = nb;
+		r->stage_cap = len;
+	}
+	if (src) {
+		memcpy(r->stage_buf, src, len);
+	}
+	return 0;
+}
+
+static int mod_smpp_uring_submit_recv(struct mod_smpp_uring *r, int fd, void *buf, switch_size_t len, uint64_t *ud_out)
+{
+	struct io_uring_sqe *sqe;
+	uint64_t ud;
+
+	(void) buf;
+	if (mod_smpp_uring_stage(r, NULL, len) != 0) {
+		return -1;
+	}
+	sqe = mod_smpp_uring_get_sqe(r);
+	if (!sqe) {
+		return -1;
+	}
+	ud = mod_smpp_uring_next_ud(r);
+	if (len > 0x7fffffffU) {
+		len = 0x7fffffffU;
+	}
+	sqe->opcode = IORING_OP_RECV;
+	sqe->fd = fd;
+	sqe->addr = (uint64_t) (uintptr_t) r->stage_buf;
+	sqe->len = (uint32_t) len;
+	sqe->msg_flags = 0;
+	sqe->user_data = ud;
+	if (mod_smpp_uring_submit_sqe(r, sqe) != 0) {
+		return -1;
+	}
+	*ud_out = ud;
+	return 0;
+}
+
+static int mod_smpp_uring_submit_send(struct mod_smpp_uring *r, int fd, const void *buf, switch_size_t len, uint64_t *ud_out)
+{
+	struct io_uring_sqe *sqe;
+	uint64_t ud;
+
+	if (mod_smpp_uring_stage(r, buf, len) != 0) {
+		return -1;
+	}
+	sqe = mod_smpp_uring_get_sqe(r);
+	if (!sqe) {
+		return -1;
+	}
+	ud = mod_smpp_uring_next_ud(r);
+	if (len > 0x7fffffffU) {
+		len = 0x7fffffffU;
+	}
+	sqe->opcode = IORING_OP_SEND;
+	sqe->fd = fd;
+	sqe->addr = (uint64_t) (uintptr_t) r->stage_buf;
+	sqe->len = (uint32_t) len;
+	sqe->msg_flags = 0;
+	sqe->user_data = ud;
+	if (mod_smpp_uring_submit_sqe(r, sqe) != 0) {
+		return -1;
+	}
+	*ud_out = ud;
+	return 0;
+}
+
+static int mod_smpp_uring_submit_connect(struct mod_smpp_uring *r, int fd, const struct sockaddr *addr,
+		socklen_t addrlen, uint64_t *ud_out)
+{
+	struct io_uring_sqe *sqe;
+	uint64_t ud;
+
+	if (!r || !addr || addrlen == 0 || addrlen > sizeof(r->connect_addr)) {
+		return -1;
+	}
+	memset(&r->connect_addr, 0, sizeof(r->connect_addr));
+	memcpy(&r->connect_addr, addr, addrlen);
+	r->connect_addrlen = addrlen;
+	sqe = mod_smpp_uring_get_sqe(r);
+	if (!sqe) {
+		return -1;
+	}
+	ud = mod_smpp_uring_next_ud(r);
+	sqe->opcode = IORING_OP_CONNECT;
+	sqe->fd = fd;
+	sqe->addr = (uint64_t) (uintptr_t) &r->connect_addr;
+	sqe->off = (uint64_t) r->connect_addrlen;
+	sqe->len = 0;
+	sqe->user_data = ud;
+	if (mod_smpp_uring_submit_sqe(r, sqe) != 0) {
+		return -1;
+	}
+	*ud_out = ud;
+	return 0;
+}
+
+static int mod_smpp_uring_submit_poll(struct mod_smpp_uring *r, int fd, unsigned events, uint64_t *ud_out)
+{
+	struct io_uring_sqe *sqe;
+	uint64_t ud;
+
+	sqe = mod_smpp_uring_get_sqe(r);
+	if (!sqe) {
+		return -1;
+	}
+	ud = mod_smpp_uring_next_ud(r);
+	sqe->opcode = IORING_OP_POLL_ADD;
+	sqe->fd = fd;
+	sqe->poll32_events = events;
+	sqe->user_data = ud;
+	if (mod_smpp_uring_submit_sqe(r, sqe) != 0) {
+		return -1;
+	}
+	*ud_out = ud;
+	return 0;
+}
+
+static int mod_smpp_uring_submit_timeout(struct mod_smpp_uring *r, int timeout_ms, uint64_t *ud_out)
+{
+	struct io_uring_sqe *sqe;
+	uint64_t ud;
+
+	sqe = mod_smpp_uring_get_sqe(r);
+	if (!sqe) {
+		return -1;
+	}
+	ud = mod_smpp_uring_next_ud(r);
+	r->timeout_ts.tv_sec = timeout_ms / 1000;
+	r->timeout_ts.tv_nsec = (int64_t) (timeout_ms % 1000) * 1000000LL;
+	sqe->opcode = IORING_OP_TIMEOUT;
+	sqe->fd = -1;
+	sqe->addr = (uint64_t) (uintptr_t) &r->timeout_ts;
+	sqe->len = 1;
+	sqe->off = 1; /* count: complete after one timeout */
+	sqe->timeout_flags = 0;
+	sqe->user_data = ud;
+	if (mod_smpp_uring_submit_sqe(r, sqe) != 0) {
+		return -1;
+	}
+	*ud_out = ud;
+	return 0;
+}
+
+static int mod_smpp_uring_submit_cancel(struct mod_smpp_uring *r, uint64_t target_ud, uint64_t *ud_out)
+{
+	struct io_uring_sqe *sqe;
+	uint64_t ud;
+
+	sqe = mod_smpp_uring_get_sqe(r);
+	if (!sqe) {
+		return -1;
+	}
+	ud = mod_smpp_uring_next_ud(r);
+	sqe->opcode = IORING_OP_ASYNC_CANCEL;
+	sqe->fd = -1;
+	sqe->addr = target_ud;
+	sqe->cancel_flags = 0;
+	sqe->user_data = ud;
+	if (mod_smpp_uring_submit_sqe(r, sqe) != 0) {
+		return -1;
+	}
+	*ud_out = ud;
+	return 0;
+}
+
+static int mod_smpp_uring_wait_any(struct mod_smpp_uring *r)
+{
+	struct io_uring_cqe cqe;
+	long ret;
+
+	if (!r || r->fd < 0) {
+		return -1;
+	}
+	if (mod_smpp_uring_peek_cqe(r, &cqe)) {
+		return 0;
+	}
+	for (;;) {
+		ret = syscall(__NR_io_uring_enter, r->fd, 0, 1, IORING_ENTER_GETEVENTS, NULL, 0);
+		if (ret >= 0) {
+			if (mod_smpp_uring_peek_cqe(r, &cqe)) {
+				return 0;
+			}
+			continue;
+		}
+		if (errno == EINTR) {
+			continue;
+		}
+		if (errno == EAGAIN) {
+			switch_yield(1000);
+			continue;
+		}
+		return -1;
+	}
+}
+
+static int mod_smpp_uring_wait_op(struct mod_smpp_uring *r, uint64_t op_ud, int timeout_ms, int *out_res, int *out_timed_out)
+{
+	struct io_uring_cqe cqe;
+	uint64_t timeout_ud = 0;
+	uint64_t cancel_ud = 0;
+	uint64_t cancel_target = 0;
+	int timeout_armed = 0;
+	int have_op = 0;
+	int op_res = 0;
+	int have_timeout = 0;
+	int timeout_res = 0;
+	int cancel_kind = 0; /* 1 = canceling timeout, 2 = canceling operation */
+	int cancel_state = 0; /* 0 = submit pending/retry, 1 = in flight, 2 = completed */
+	int cancel_retries = 0;
+	int cancel_submit_tries = 0;
+
+	*out_res = 0;
+	*out_timed_out = 0;
+
+	if (timeout_ms > 0) {
+		if (mod_smpp_uring_submit_timeout(r, timeout_ms, &timeout_ud) != 0) {
+			mod_smpp_uring_abandon(r, "timeout submission failed");
+			return -1;
+		}
+		timeout_armed = 1;
+	}
+
+	for (;;) {
+		while (mod_smpp_uring_peek_cqe(r, &cqe)) {
+			uint64_t ud = cqe.user_data;
+			int res = cqe.res;
+
+			mod_smpp_uring_cqe_advance(r);
+			if (ud == op_ud) {
+				have_op = 1;
+				op_res = res;
+			} else if (timeout_armed && ud == timeout_ud) {
+				have_timeout = 1;
+				timeout_res = res;
+			} else if (cancel_state == 1 && ud == cancel_ud) {
+				cancel_state = 2;
+				if (res == -EINVAL || res == -ENOSYS || res == -EOPNOTSUPP) {
+					/* Cancel is unsupported.  If the main operation already
+					 * completed, only the timeout request remains pending and
+					 * references r->timeout_ts; leak the ring so it stays valid
+					 * while still returning the operation result. */
+					if (cancel_kind == 1 && have_op) {
+						mod_smpp_uring_abandon(r, "async cancel unsupported");
+						*out_res = op_res;
+						return 0;
+					}
+					mod_smpp_uring_abandon(r, "async cancel unsupported");
+					return -1;
+				}
+				if (res == -EINTR || res == -EAGAIN || res == -EBUSY) {
+					if (++cancel_retries > 16) {
+						mod_smpp_uring_abandon(r, "async cancel retries exhausted");
+						return -1;
+					}
+					cancel_state = 0; /* retry submission */
+				} else if (res < 0 && res != -ENOENT && res != -EALREADY) {
+					/* Unexpected cancel failure: unless both target(s) were
+					 * already reaped, do not free ring-referenced state. */
+					if (!((cancel_kind == 2 && have_op) || (cancel_kind == 1 && have_op && have_timeout))) {
+						mod_smpp_uring_abandon(r, "async cancel failed");
+						return -1;
+					}
+				}
+				/* res >= 0, -ENOENT or -EALREADY: keep waiting for the target CQE. */
+			}
+			/* Ignore stale completions from earlier generations. */
+		}
+
+		if (cancel_kind == 2) {
+			if (have_op && cancel_state != 1) {
+				*out_res = op_res;
+				*out_timed_out = (op_res == -ECANCELED) ? 1 : 0;
+				return 0;
+			}
+		} else if (cancel_kind == 1) {
+			if (have_op && have_timeout && cancel_state != 1) {
+				*out_res = op_res;
+				return 0;
+			}
+		} else if (have_op && (!timeout_armed || have_timeout)) {
+			/* Completed concurrently without a cancellation request. */
+			*out_res = op_res;
+			return 0;
+		} else if (have_op) {
+			/* Operation won the race: cancel and reap the timeout request. */
+			cancel_kind = 1;
+			cancel_target = timeout_ud;
+			cancel_state = 0;
+		} else if (have_timeout) {
+			if (timeout_res != -ETIME) {
+				/* Timeout opcode rejected/failed while the main request is
+				   still pending: abandon the ring instead of freeing its
+				   kernel-referenced state. */
+				mod_smpp_uring_abandon(r, "timeout opcode failed");
+				return -1;
+			}
+			/* Timeout expired: cancel the operation and wait for its CQE. */
+			cancel_kind = 2;
+			cancel_target = op_ud;
+			cancel_state = 0;
+		}
+
+		if (cancel_kind && cancel_state == 0) {
+			if (mod_smpp_uring_submit_cancel(r, cancel_target, &cancel_ud) == 0) {
+				cancel_state = 1;
+				cancel_submit_tries = 0;
+			} else if (r->broken || r->leaked) {
+				mod_smpp_uring_abandon(r, "cancel submission failed");
+				return -1;
+			} else if (++cancel_submit_tries >= 8) {
+				mod_smpp_uring_abandon(r, "cancel submission retries exhausted");
+				return -1;
+			} else {
+				switch_yield(1000);
+				continue;
+			}
+		}
+
+		if (mod_smpp_uring_wait_any(r) != 0) {
+			mod_smpp_uring_abandon(r, "ring wait failed");
+			return -1;
+		}
+	}
+}
+
+static void mod_smpp_gateway_disable_io_uring(mod_smpp_gateway_t *gateway, const char *reason)
+{
+	if (!gateway || !gateway->io_uring) {
+		return;
+	}
+	gateway->io_uring = 0;
+	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+			"smpp: io_uring unavailable for gateway[%s] (%s); falling back to traditional socket IO\n",
+			gateway->name, reason ? reason : "unsupported");
+}
+
+static switch_status_t mod_smpp_gateway_send_buffer(mod_smpp_gateway_t *gateway, const char *buf, switch_size_t *len)
+{
+	switch_size_t total, sent = 0;
+	switch_status_t status = SWITCH_STATUS_SUCCESS;
+	int send_locked = 0;
+	int fallback = 0;
+
+	if (!gateway || !buf || !len) {
+		return SWITCH_STATUS_GENERR;
+	}
+	total = *len;
+	if (total == 0) {
+		return SWITCH_STATUS_SUCCESS;
+	}
+	if (gateway->send_mutex) {
+		switch_mutex_lock(gateway->send_mutex);
+		send_locked = 1;
+	}
+	if (gateway->io_uring && gateway->send_ring && gateway->io_mutex) {
+		while (sent < total) {
+			uint64_t op_ud = 0;
+			int fd = -1;
+			int submitted = 0;
+			int res = 0;
+			int timed_out = 0;
+			int err;
+
+			switch_mutex_lock(gateway->io_mutex);
+			if (gateway->socket) {
+				fd = switch_socket_fd_get(gateway->socket);
+				if (fd >= 0) {
+					submitted = (mod_smpp_uring_submit_send(gateway->send_ring, fd, buf + sent,
+								total - sent, &op_ud) == 0);
+				}
+			}
+			switch_mutex_unlock(gateway->io_mutex);
+			if (!gateway->socket) {
+				status = SWITCH_STATUS_FALSE;
+				break;
+			}
+			if (!submitted) {
+				if (gateway->send_ring->broken) {
+					mod_smpp_uring_kill(gateway->send_ring);
+					mod_smpp_gateway_disable_io_uring(gateway, "send submit ring failure");
+					status = SWITCH_STATUS_FALSE;
+				} else if (sent == 0) {
+					fallback = 1;
+				} else {
+					status = SWITCH_STATUS_FALSE;
+				}
+				break;
+			}
+			if (mod_smpp_uring_wait_op(gateway->send_ring, op_ud, MOD_SMPP_SEND_TIMEOUT_MS, &res, &timed_out) != 0) {
+				mod_smpp_uring_kill(gateway->send_ring);
+				mod_smpp_gateway_disable_io_uring(gateway, "send ring failure");
+				status = SWITCH_STATUS_FALSE;
+				break;
+			}
+			if (timed_out) {
+				status = SWITCH_STATUS_TIMEOUT;
+				break;
+			}
+			if (res > 0) {
+				sent += (switch_size_t) res;
+				continue;
+			}
+			if (res == 0) {
+				status = SWITCH_STATUS_FALSE;
+				break;
+			}
+			err = -res;
+			if (err == EINVAL || err == ENOSYS || err == EOPNOTSUPP) {
+				mod_smpp_gateway_disable_io_uring(gateway, "send unsupported");
+				if (sent == 0) {
+					fallback = 1;
+				} else {
+					status = SWITCH_STATUS_FALSE;
+				}
+				break;
+			}
+			if (err == EINTR) {
+				continue;
+			}
+			if (err == EAGAIN || err == EWOULDBLOCK) {
+				switch_yield(10000);
+				continue;
+			}
+			status = (switch_status_t) err;
+			break;
+		}
+		if (!fallback) {
+			if (send_locked) {
+				switch_mutex_unlock(gateway->send_mutex);
+			}
+			*len = sent;
+			return status;
+		}
+		/* Fall through to the traditional socket send while still holding
+		 * send_mutex so PDUs cannot interleave with concurrent senders. */
+	}
+	if (!gateway->socket) {
+		if (send_locked) {
+			switch_mutex_unlock(gateway->send_mutex);
+		}
+		*len = 0;
+		return SWITCH_STATUS_FALSE;
+	}
+	status = switch_socket_send(gateway->socket, buf, len);
+	if (send_locked) {
+		switch_mutex_unlock(gateway->send_mutex);
+	}
+	return status;
+}
+
+static switch_status_t mod_smpp_uring_recv_exact(mod_smpp_gateway_t *gateway, char *buf, switch_size_t want)
+{
+	switch_size_t got = 0;
+
+	if (!gateway->io_uring || !gateway->recv_ring || !gateway->io_mutex) {
+		return SWITCH_STATUS_NOTIMPL;
+	}
+	while (got < want) {
+		uint64_t op_ud = 0;
+		int fd = -1;
+		int submitted = 0;
+		int res = 0;
+		int timed_out = 0;
+		int err;
+
+		switch_mutex_lock(gateway->io_mutex);
+		if (gateway->socket) {
+			fd = switch_socket_fd_get(gateway->socket);
+			if (fd >= 0) {
+				submitted = (mod_smpp_uring_submit_recv(gateway->recv_ring, fd, buf + got, want - got, &op_ud) == 0);
+			}
+		}
+		switch_mutex_unlock(gateway->io_mutex);
+		if (!submitted) {
+			if (gateway->recv_ring->broken) {
+				mod_smpp_uring_kill(gateway->recv_ring);
+				mod_smpp_gateway_disable_io_uring(gateway, "recv submit ring failure");
+				return SWITCH_STATUS_GENERR;
+			}
+			return (got == 0) ? SWITCH_STATUS_NOTIMPL : SWITCH_STATUS_GENERR;
+		}
+		if (mod_smpp_uring_wait_op(gateway->recv_ring, op_ud, 0, &res, &timed_out) != 0) {
+			mod_smpp_uring_kill(gateway->recv_ring);
+			mod_smpp_gateway_disable_io_uring(gateway, "recv ring failure");
+			return SWITCH_STATUS_GENERR;
+		}
+		if (timed_out) {
+			continue;
+		}
+		if (res > 0) {
+			switch_size_t n = (switch_size_t) res;
+			switch_size_t need = want - got;
+			if (n > need) {
+				n = need;
+			}
+			if (n && gateway->recv_ring->stage_buf) {
+				memcpy(buf + got, gateway->recv_ring->stage_buf, n);
+			}
+			got += n;
+			continue;
+		}
+		if (res == 0) {
+			return SWITCH_STATUS_FALSE;
+		}
+		err = -res;
+		if (err == EINTR) {
+			continue;
+		}
+		if (err == EAGAIN || err == EWOULDBLOCK) {
+			switch_yield(10000);
+			continue;
+		}
+		if (err == EINVAL || err == ENOSYS || err == EOPNOTSUPP) {
+			return (got == 0) ? SWITCH_STATUS_NOTIMPL : SWITCH_STATUS_GENERR;
+		}
+		return (switch_status_t) err;
+	}
+	return SWITCH_STATUS_SUCCESS;
+}
+
+static int mod_smpp_gateway_socket_error(mod_smpp_gateway_t *gateway)
+{
+	int err = 0;
+	socklen_t len = sizeof(err);
+	int fd = -1;
+
+	switch_mutex_lock(gateway->io_mutex);
+	if (gateway->socket) {
+		fd = switch_socket_fd_get(gateway->socket);
+		if (fd >= 0 && getsockopt(fd, SOL_SOCKET, SO_ERROR, (void *) &err, &len) != 0) {
+			err = errno;
+		}
+	} else {
+		err = EBADF;
+	}
+	switch_mutex_unlock(gateway->io_mutex);
+	return err;
+}
+
+static switch_status_t mod_smpp_gateway_uring_connect(mod_smpp_gateway_t *gateway, int *unsupported, int *need_reset)
+{
+	struct addrinfo hints;
+	struct addrinfo *ai = NULL;
+	char portbuf[16];
+	uint64_t op_ud = 0;
+	int fd = -1;
+	int submitted = 0;
+	int result = 0;
+	int timed_out = 0;
+	int err;
+
+	*unsupported = 0;
+	*need_reset = 0;
+	if (!gateway->io_uring || !gateway->recv_ring || !gateway->io_mutex) {
+		return SWITCH_STATUS_NOTIMPL;
+	}
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = AF_INET; /* mirrors switch_sockaddr_info_get(..., SWITCH_INET, ...) */
+	hints.ai_socktype = SOCK_STREAM;
+	snprintf(portbuf, sizeof(portbuf), "%u", gateway->port);
+	if (getaddrinfo(gateway->host, portbuf, &hints, &ai) != 0 || !ai) {
+		/* Let the traditional path use the pre-resolved switch_sockaddr_t. */
+		if (ai) {
+			freeaddrinfo(ai);
+		}
+		return SWITCH_STATUS_NOTIMPL;
+	}
+
+	switch_mutex_lock(gateway->io_mutex);
+	if (gateway->socket) {
+		fd = switch_socket_fd_get(gateway->socket);
+		if (fd >= 0 && ai->ai_addr && ai->ai_addrlen > 0) {
+			submitted = (mod_smpp_uring_submit_connect(gateway->recv_ring, fd,
+						(const struct sockaddr *) ai->ai_addr, (socklen_t) ai->ai_addrlen, &op_ud) == 0);
+		}
+	}
+	switch_mutex_unlock(gateway->io_mutex);
+	if (!submitted) {
+		freeaddrinfo(ai);
+		if (gateway->recv_ring->broken) {
+			mod_smpp_uring_kill(gateway->recv_ring);
+			mod_smpp_gateway_disable_io_uring(gateway, "connect submit ring failure");
+			return SWITCH_STATUS_GENERR;
+		}
+		return SWITCH_STATUS_NOTIMPL;
+	}
+	/* Once submitted, the kernel may have started a nonblocking connect on
+	 * this socket; a later traditional fallback must use a fresh socket. */
+	*need_reset = 1;
+	if (mod_smpp_uring_wait_op(gateway->recv_ring, op_ud, MOD_SMPP_CONNECT_TIMEOUT_MS, &result, &timed_out) != 0) {
+		freeaddrinfo(ai);
+		mod_smpp_uring_kill(gateway->recv_ring);
+		mod_smpp_gateway_disable_io_uring(gateway, "connect ring failure");
+		return SWITCH_STATUS_GENERR;
+	}
+	freeaddrinfo(ai);
+	if (timed_out) {
+		return SWITCH_STATUS_TIMEOUT;
+	}
+	if (result == 0) {
+		return SWITCH_STATUS_SUCCESS;
+	}
+	if (result == -EINPROGRESS) {
+		/* Some kernels complete a nonblocking connect with -EINPROGRESS; wait
+		   for writability, then check SO_ERROR. */
+		uint64_t poll_ud = 0;
+		int poll_submitted = 0;
+		int poll_res = 0;
+
+		switch_mutex_lock(gateway->io_mutex);
+		if (gateway->socket) {
+			fd = switch_socket_fd_get(gateway->socket);
+			if (fd >= 0) {
+				poll_submitted = (mod_smpp_uring_submit_poll(gateway->recv_ring, fd, POLLOUT, &poll_ud) == 0);
+			}
+		}
+		switch_mutex_unlock(gateway->io_mutex);
+		if (!poll_submitted) {
+			if (gateway->recv_ring->broken) {
+				mod_smpp_uring_kill(gateway->recv_ring);
+				mod_smpp_gateway_disable_io_uring(gateway, "connect poll submit ring failure");
+				return SWITCH_STATUS_GENERR;
+			}
+			/* Cannot complete the in-progress connect via io_uring poll;
+			 * disable/fallback on a fresh socket. */
+			return SWITCH_STATUS_NOTIMPL;
+		}
+		if (mod_smpp_uring_wait_op(gateway->recv_ring, poll_ud, MOD_SMPP_CONNECT_TIMEOUT_MS, &poll_res, &timed_out) != 0) {
+			mod_smpp_uring_kill(gateway->recv_ring);
+			mod_smpp_gateway_disable_io_uring(gateway, "connect poll ring failure");
+			return SWITCH_STATUS_GENERR;
+		}
+		if (timed_out) {
+			return SWITCH_STATUS_TIMEOUT;
+		}
+		if (poll_res < 0) {
+			err = -poll_res;
+			if (err == EINVAL || err == ENOSYS || err == EOPNOTSUPP) {
+				/* POLL_ADD unsupported: disable io_uring and fall back to
+				 * the traditional connect path on a fresh socket. */
+				*unsupported = 1;
+				return SWITCH_STATUS_NOTIMPL;
+			}
+			return SWITCH_STATUS_GENERR;
+		}
+		err = mod_smpp_gateway_socket_error(gateway);
+		if (err != 0) {
+			errno = err;
+			return SWITCH_STATUS_GENERR;
+		}
+		return SWITCH_STATUS_SUCCESS;
+	}
+	err = -result;
+	if (err == EINVAL || err == ENOSYS || err == EOPNOTSUPP) {
+		*unsupported = 1;
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "smpp: connect io_uring result %d is unsupported\n", err);
+		return SWITCH_STATUS_NOTIMPL;
+	}
+	errno = err;
+	return SWITCH_STATUS_GENERR;
+}
+
+#else /* !defined(MOD_SMPP_HAVE_IO_URING) */
+
+static switch_status_t mod_smpp_gateway_send_buffer(mod_smpp_gateway_t *gateway, const char *buf, switch_size_t *len)
+{
+	switch_status_t status;
+
+	if (!gateway || !buf || !len) {
+		return SWITCH_STATUS_GENERR;
+	}
+	if (*len == 0) {
+		return SWITCH_STATUS_SUCCESS;
+	}
+	if (gateway->send_mutex) {
+		switch_mutex_lock(gateway->send_mutex);
+	}
+	if (!gateway->socket) {
+		*len = 0;
+		status = SWITCH_STATUS_FALSE;
+	} else {
+		status = switch_socket_send(gateway->socket, buf, len);
+	}
+	if (gateway->send_mutex) {
+		switch_mutex_unlock(gateway->send_mutex);
+	}
+	return status;
+}
+
+#endif /* defined(MOD_SMPP_HAVE_IO_URING) */
+
 switch_status_t mod_smpp_gateway_create(mod_smpp_gateway_t **gw, char *name, char *host, int port, int debug, char *system_id,
-										char *password, char *system_type, char *profile) {
+										char *password, char *system_type, char *profile, int io_uring) {
 	mod_smpp_gateway_t *gateway = NULL;
 	switch_memory_pool_t *pool = NULL;
 
@@ -56,6 +1216,49 @@ switch_status_t mod_smpp_gateway_create(mod_smpp_gateway_t **gw, char *name, cha
 	gateway->password = password ? switch_core_strdup(gateway->pool, password) : "password";
 	gateway->system_type = system_type ? switch_core_strdup(gateway->pool, system_type) : "freeswitch_smpp";
 	gateway->profile = profile ? switch_core_strdup(gateway->pool, profile) : "default";
+	gateway->recv_ring = NULL;
+	gateway->send_ring = NULL;
+	gateway->io_mutex = NULL;
+	gateway->send_mutex = NULL;
+	gateway->thread_running = 0;
+
+	gateway->io_uring = io_uring;
+#if defined(MOD_SMPP_HAVE_IO_URING)
+	{
+		const char *io_uring_env = getenv("FS_SMPP_IO_URING");
+		if (io_uring_env && switch_true(io_uring_env)) {
+			gateway->io_uring = 1;
+		}
+	}
+#else
+	gateway->io_uring = 0;
+#endif
+
+	switch_mutex_init(&(gateway->conn_mutex), SWITCH_MUTEX_UNNESTED, mod_smpp_globals.pool);
+	switch_mutex_init(&(gateway->io_mutex), SWITCH_MUTEX_UNNESTED, mod_smpp_globals.pool);
+	switch_mutex_init(&(gateway->send_mutex), SWITCH_MUTEX_UNNESTED, mod_smpp_globals.pool);
+
+#if defined(MOD_SMPP_HAVE_IO_URING)
+	if (gateway->io_uring) {
+		gateway->recv_ring = mod_smpp_uring_create();
+		if (gateway->recv_ring) {
+			gateway->send_ring = mod_smpp_uring_create();
+		}
+		if (!gateway->recv_ring || !gateway->send_ring) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+					"smpp: io_uring_setup failed for gateway[%s]; falling back to traditional socket IO\n", gateway->name);
+			if (gateway->recv_ring) {
+				mod_smpp_uring_destroy(gateway->recv_ring);
+				gateway->recv_ring = NULL;
+			}
+			if (gateway->send_ring) {
+				mod_smpp_uring_destroy(gateway->send_ring);
+				gateway->send_ring = NULL;
+			}
+			gateway->io_uring = 0;
+		}
+	}
+#endif
 
 	if ( switch_sockaddr_info_get(&(gateway->socketaddr), gateway->host, SWITCH_INET,
 								  gateway->port, 0, mod_smpp_globals.pool) != SWITCH_STATUS_SUCCESS ) {
@@ -69,7 +1272,6 @@ switch_status_t mod_smpp_gateway_create(mod_smpp_gateway_t **gw, char *name, cha
 		goto err;
 	}
 
-	switch_mutex_init(&(gateway->conn_mutex), SWITCH_MUTEX_UNNESTED, mod_smpp_globals.pool);
 	if (mod_smpp_gateway_connect(gateway) != SWITCH_STATUS_SUCCESS) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to connect to gateway[%s]\n", gateway->name);
 		goto err;
@@ -79,7 +1281,12 @@ switch_status_t mod_smpp_gateway_create(mod_smpp_gateway_t **gw, char *name, cha
 	switch_threadattr_create(&(gateway->thd_attr), mod_smpp_globals.pool);
 	switch_threadattr_detach_set(gateway->thd_attr, 1);
 	switch_threadattr_stacksize_set(gateway->thd_attr, SWITCH_THREAD_STACKSIZE);
-	switch_thread_create(&(gateway->thread), gateway->thd_attr, mod_smpp_gateway_read_thread, (void *) gateway, mod_smpp_globals.pool);
+	gateway->thread_running = 1;
+	if (switch_thread_create(&(gateway->thread), gateway->thd_attr, mod_smpp_gateway_read_thread, (void *) gateway, mod_smpp_globals.pool) != SWITCH_STATUS_SUCCESS) {
+		gateway->thread_running = 0;
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to start read thread for gateway[%s]\n", gateway->name);
+		goto err;
+	}
 
 	switch_core_hash_insert(mod_smpp_globals.gateways, name, (void *) gateway);
 
@@ -141,7 +1348,7 @@ switch_status_t mod_smpp_gateway_authenticate(mod_smpp_gateway_t *gateway) {
 		mod_smpp_dump_pdu((void *) req_b);
 	}
 
-	if ( switch_socket_send(gateway->socket, (char *) local_buffer, &write_len) != SWITCH_STATUS_SUCCESS ) {
+	if ( mod_smpp_gateway_send_buffer(gateway, (char *) local_buffer, &write_len) != SWITCH_STATUS_SUCCESS ) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to send on the socket\n");
 		switch_goto_status(SWITCH_STATUS_GENERR, done);
 	}
@@ -177,26 +1384,95 @@ switch_status_t mod_smpp_gateway_authenticate(mod_smpp_gateway_t *gateway) {
 /* When connecting to a gateway, the first message must be an authentication attempt */
 switch_status_t mod_smpp_gateway_connect(mod_smpp_gateway_t *gateway) {
 	switch_status_t status;
+	int connected = 0;
 
 	if (gateway->socket) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Closing existing socket\n");
-		switch_socket_shutdown(gateway->socket, SWITCH_SHUTDOWN_READWRITE);
-		switch_socket_close(gateway->socket);
-		gateway->socket = NULL;
+		if (gateway->io_mutex) {
+			switch_mutex_lock(gateway->io_mutex);
+		}
+		if (gateway->socket) {
+			switch_socket_shutdown(gateway->socket, SWITCH_SHUTDOWN_READWRITE);
+			switch_socket_close(gateway->socket);
+			gateway->socket = NULL;
+		}
+		if (gateway->io_mutex) {
+			switch_mutex_unlock(gateway->io_mutex);
+		}
 	}
 
-
+	if (gateway->io_mutex) {
+		switch_mutex_lock(gateway->io_mutex);
+	}
 	if (!gateway->socket) {
 		if ( switch_socket_create(&(gateway->socket), switch_sockaddr_get_family(gateway->socketaddr),
 								  SOCK_STREAM, SWITCH_PROTO_TCP, mod_smpp_globals.pool) != SWITCH_STATUS_SUCCESS ) {
+			gateway->socket = NULL;
+			if (gateway->io_mutex) {
+				switch_mutex_unlock(gateway->io_mutex);
+			}
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to create the socket\n");
 			return SWITCH_STATUS_GENERR;
 		}
 	}
-	
-	if ( (status = switch_socket_connect(gateway->socket, gateway->socketaddr)) != SWITCH_STATUS_SUCCESS ) {
-		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to connect the socket %d\n", status);
-		return SWITCH_STATUS_GENERR;
+	if (gateway->io_mutex) {
+		switch_mutex_unlock(gateway->io_mutex);
+	}
+
+#if defined(MOD_SMPP_HAVE_IO_URING)
+	{
+		int connect_reset_socket = 0;
+
+		if (gateway->io_uring && gateway->recv_ring) {
+			int unsupported = 0;
+			int need_reset = 0;
+
+			status = mod_smpp_gateway_uring_connect(gateway, &unsupported, &need_reset);
+			if (status == SWITCH_STATUS_SUCCESS) {
+				connected = 1;
+			} else if (status == SWITCH_STATUS_NOTIMPL) {
+				if (unsupported || need_reset) {
+					mod_smpp_gateway_disable_io_uring(gateway, unsupported ? "connect unsupported" : "connect fallback");
+					connect_reset_socket = need_reset;
+				}
+			} else if (status == SWITCH_STATUS_TIMEOUT) {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Timed out connecting socket for gateway[%s]\n", gateway->name);
+				return SWITCH_STATUS_GENERR;
+			} else {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to connect the socket %d\n", status);
+				return SWITCH_STATUS_GENERR;
+			}
+		}
+		if (!connected && connect_reset_socket) {
+			if (gateway->io_mutex) {
+				switch_mutex_lock(gateway->io_mutex);
+			}
+			if (gateway->socket) {
+				switch_socket_shutdown(gateway->socket, SWITCH_SHUTDOWN_READWRITE);
+				switch_socket_close(gateway->socket);
+				gateway->socket = NULL;
+			}
+			if (switch_socket_create(&(gateway->socket), switch_sockaddr_get_family(gateway->socketaddr),
+						SOCK_STREAM, SWITCH_PROTO_TCP, mod_smpp_globals.pool) != SWITCH_STATUS_SUCCESS) {
+				gateway->socket = NULL;
+				if (gateway->io_mutex) {
+					switch_mutex_unlock(gateway->io_mutex);
+				}
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to create the socket\n");
+				return SWITCH_STATUS_GENERR;
+			}
+			if (gateway->io_mutex) {
+				switch_mutex_unlock(gateway->io_mutex);
+			}
+		}
+	}
+#endif
+
+	if (!connected) {
+		if ( (status = switch_socket_connect(gateway->socket, gateway->socketaddr)) != SWITCH_STATUS_SUCCESS ) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to connect the socket %d\n", status);
+			return SWITCH_STATUS_GENERR;
+		}
 	}
 
 	if ( mod_smpp_gateway_authenticate(gateway) != SWITCH_STATUS_SUCCESS ) {
@@ -218,8 +1494,44 @@ switch_status_t mod_smpp_gateway_connection_read(mod_smpp_gateway_t *gateway, sw
     char data[2048] = {0}; /* local buffer for unpacked PDU */
 	int err = 0;
 
+#if defined(MOD_SMPP_HAVE_IO_URING)
+	if (gateway->io_uring && gateway->recv_ring) {
+		switch_status_t uring_status = mod_smpp_uring_recv_exact(gateway, (char *) local_buffer, 4);
+
+		if (uring_status == SWITCH_STATUS_NOTIMPL) {
+			/* No bytes were consumed; disable io_uring and use the traditional path. */
+			mod_smpp_gateway_disable_io_uring(gateway, "recv unsupported or ring error");
+			read_len = 4;
+		} else if (uring_status == SWITCH_STATUS_SUCCESS) {
+			uint32_t total_len = ntohl(*local_buffer32);
+			uint32_t body_len;
+
+			if (total_len > 1500 || total_len < 4) {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Corrupted PDU size from gateway [%s]\n", gateway->name);
+				switch_goto_status(SWITCH_STATUS_GENERR, done);
+			}
+			body_len = total_len - 4;
+			if (body_len > 0) {
+				switch_status_t body_status = mod_smpp_uring_recv_exact(gateway, (char *) local_buffer + 4, body_len);
+				if (body_status != SWITCH_STATUS_SUCCESS) {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to recv on the socket\n");
+					switch_goto_status(SWITCH_STATUS_GENERR, done);
+				}
+			}
+			read_len = body_len;
+			goto unpack;
+		} else {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to recv on the socket\n");
+			switch_goto_status(SWITCH_STATUS_GENERR, done);
+		}
+	}
+#endif
+
 	/* Read from socket */
 	/* TODO: Add/Expand support for partial reads */
+	if ( !gateway->socket ) {
+		switch_goto_status(SWITCH_STATUS_GENERR, done);
+	}
 	if ( switch_socket_recv(gateway->socket, (char *) local_buffer, &read_len) != SWITCH_STATUS_SUCCESS ) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to recv on the socket\n");
 	    switch_goto_status(SWITCH_STATUS_GENERR, done);
@@ -242,6 +1554,9 @@ switch_status_t mod_smpp_gateway_connection_read(mod_smpp_gateway_t *gateway, sw
 		switch_goto_status(SWITCH_STATUS_GENERR, done);
 	}
 
+#if defined(MOD_SMPP_HAVE_IO_URING)
+unpack:
+#endif
 	if ( smpp34_unpack2((void *)data, local_buffer, read_len + 4) ) {
 		err++;
 	}
@@ -318,7 +1633,10 @@ static void *SWITCH_THREAD_FUNC mod_smpp_gateway_read_thread(switch_thread_t *th
 		if ( mod_smpp_gateway_connection_read(gateway, &event, &command_id) != SWITCH_STATUS_SUCCESS) {
 			if ( gateway->running ) {
 				if ( mod_smpp_gateway_connect(gateway) != SWITCH_STATUS_SUCCESS) {
-					switch_sleep(1000 * 1000);
+					int i;
+					for (i = 0; i < 10 && gateway->running; i++) {
+						switch_sleep(100 * 1000);
+					}
 				}
 			}
 			continue;
@@ -365,6 +1683,7 @@ static void *SWITCH_THREAD_FUNC mod_smpp_gateway_read_thread(switch_thread_t *th
 			}
 		}
 	}
+	gateway->thread_running = 0;
 	return 0;
 }
 
@@ -393,7 +1712,7 @@ switch_status_t mod_smpp_gateway_send_enquire_link_response(mod_smpp_gateway_t *
 		mod_smpp_dump_pdu((void *) enquire_resp);
 	}
 
-	if ( switch_socket_send(gateway->socket, (char *) local_buffer, &write_len) != SWITCH_STATUS_SUCCESS ) {
+	if ( mod_smpp_gateway_send_buffer(gateway, (char *) local_buffer, &write_len) != SWITCH_STATUS_SUCCESS ) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to send on the socket\n");
 		switch_goto_status(SWITCH_STATUS_GENERR, done);
 	}
@@ -434,7 +1753,7 @@ switch_status_t mod_smpp_gateway_send_deliver_sm_response(mod_smpp_gateway_t *ga
 		mod_smpp_dump_pdu((void *) deliver_sm_resp);
 	}
 
-	if ( switch_socket_send(gateway->socket, (char *) local_buffer, &write_len) != SWITCH_STATUS_SUCCESS ) {
+	if ( mod_smpp_gateway_send_buffer(gateway, (char *) local_buffer, &write_len) != SWITCH_STATUS_SUCCESS ) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to send on the socket\n");
 		switch_goto_status(SWITCH_STATUS_GENERR, done);
 	}
@@ -474,7 +1793,7 @@ switch_status_t mod_smpp_gateway_send_unbind(mod_smpp_gateway_t *gateway)
 		mod_smpp_dump_pdu((void *) unbind_req);
 	}
 
-	if ( switch_socket_send(gateway->socket, (char *) local_buffer, &write_len) != SWITCH_STATUS_SUCCESS ) {
+	if ( mod_smpp_gateway_send_buffer(gateway, (char *) local_buffer, &write_len) != SWITCH_STATUS_SUCCESS ) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to send on the socket\n");
 		switch_goto_status(SWITCH_STATUS_GENERR, done);
 	}
@@ -493,6 +1812,7 @@ switch_status_t mod_smpp_gateway_send_unbind(mod_smpp_gateway_t *gateway)
 switch_status_t mod_smpp_gateway_destroy(mod_smpp_gateway_t **gw)
 {
 	mod_smpp_gateway_t *gateway = NULL;
+	switch_memory_pool_t *pool = NULL;
 
 	if ( !gw || !*gw ) {
 		return SWITCH_STATUS_SUCCESS;
@@ -506,13 +1826,65 @@ switch_status_t mod_smpp_gateway_destroy(mod_smpp_gateway_t **gw)
 
 	mod_smpp_gateway_send_unbind(gateway);
 
-	switch_socket_shutdown(gateway->socket, SWITCH_SHUTDOWN_READWRITE);
-	switch_socket_close(gateway->socket);
+	if (gateway->io_mutex) {
+		switch_mutex_lock(gateway->io_mutex);
+	}
+	if (gateway->socket) {
+		switch_socket_shutdown(gateway->socket, SWITCH_SHUTDOWN_READWRITE);
+		switch_socket_close(gateway->socket);
+		gateway->socket = NULL;
+	}
+	if (gateway->io_mutex) {
+		switch_mutex_unlock(gateway->io_mutex);
+	}
 
-	switch_core_destroy_memory_pool(&(gateway->pool));
-	switch_mutex_destroy(gateway->conn_mutex);
+	if (gateway->thread) {
+		int waited = 0;
+		while (gateway->thread_running && waited < 3500) {
+			switch_yield(10 * 1000);
+			waited += 10;
+		}
+		if (gateway->thread_running) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+					"smpp: gateway[%s] reader thread still active; deferring teardown\n", gateway->name);
+			*gw = NULL;
+			return SWITCH_STATUS_SUCCESS;
+		}
+	}
 
+#if defined(MOD_SMPP_HAVE_IO_URING)
+	if (gateway->recv_ring) {
+		mod_smpp_uring_destroy(gateway->recv_ring);
+		gateway->recv_ring = NULL;
+	}
+	if (gateway->send_ring) {
+		if (gateway->send_mutex) {
+			switch_mutex_lock(gateway->send_mutex);
+		}
+		mod_smpp_uring_destroy(gateway->send_ring);
+		gateway->send_ring = NULL;
+		if (gateway->send_mutex) {
+			switch_mutex_unlock(gateway->send_mutex);
+		}
+	}
+#endif
+
+	if (gateway->io_mutex) {
+		switch_mutex_destroy(gateway->io_mutex);
+		gateway->io_mutex = NULL;
+	}
+	if (gateway->send_mutex) {
+		switch_mutex_destroy(gateway->send_mutex);
+		gateway->send_mutex = NULL;
+	}
+	if (gateway->conn_mutex) {
+		switch_mutex_destroy(gateway->conn_mutex);
+		gateway->conn_mutex = NULL;
+	}
+
+	pool = gateway->pool;
 	*gw = NULL;
+	switch_core_destroy_memory_pool(&pool);
 	return SWITCH_STATUS_SUCCESS;
 }
 
@@ -557,7 +1929,7 @@ switch_status_t mod_smpp_gateway_send_message(mod_smpp_gateway_t *gateway, switc
 		mod_smpp_dump_pdu((void *) &(msg->req));
 	}
 
-	if ( switch_socket_send(gateway->socket, (char *) local_buffer, &write_len) != SWITCH_STATUS_SUCCESS ) {
+	if ( mod_smpp_gateway_send_buffer(gateway, (char *) local_buffer, &write_len) != SWITCH_STATUS_SUCCESS ) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to send on the socket\n");
 		switch_goto_status(SWITCH_STATUS_GENERR, done);
 	}

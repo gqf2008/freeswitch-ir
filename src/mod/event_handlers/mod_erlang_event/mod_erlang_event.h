@@ -217,6 +217,7 @@ struct prefs_struct {
 	int max_event_bulk;
 	int max_log_bulk;
 	int stop_on_bind_error;
+	int io_uring;
 };
 typedef struct prefs_struct prefs_t;
 
@@ -276,6 +277,10 @@ session_elem_t *find_session_elem_by_pid(listener_t *listener, erlang_pid *pid);
 void put_reply_unlock(fetch_reply_t *p, char *uuid_str);
 
 fetch_reply_t *find_fetch_reply(const char *uuid);
+
+/* Optional Linux io_uring raw socket helper (returns 1 handled, 0 fallback, -1 aborted). */
+int erlang_io_uring_send_raw(int fd, const char *buf, size_t len);
+void erlang_io_uring_shutdown(void);
 
 /* For Emacs:
  * Local Variables:

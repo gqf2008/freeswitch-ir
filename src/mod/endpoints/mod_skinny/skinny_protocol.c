@@ -134,7 +134,7 @@ switch_status_t skinny_read_packet(listener_t *listener, skinny_message_t **req)
 			mlen = request->length + 2*SKINNY_MESSAGE_FIELD_SIZE - bytes;
 		}
 
-		status = switch_socket_recv(listener->sock, ptr, &mlen);
+		status = skinny_socket_recv(listener, ptr, &mlen);
 
 		if (listener->expire_time && listener->expire_time < switch_epoch_time_now(NULL)) {
 			switch_safe_free(request);
@@ -145,7 +145,7 @@ switch_status_t skinny_read_packet(listener_t *listener, skinny_message_t **req)
 			switch_safe_free(request);
 			break;
 		}
-		if (!switch_status_is_timeup(status) && !SWITCH_STATUS_IS_BREAK(status) && (status != SWITCH_STATUS_SUCCESS)) {
+		if (!switch_status_is_timeup(status) && status != SWITCH_STATUS_TIMEOUT && !SWITCH_STATUS_IS_BREAK(status) && (status != SWITCH_STATUS_SUCCESS)) {
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO, "Socket break with status=%d.\n", status);
 			switch_safe_free(request);
 			return SWITCH_STATUS_FALSE;
@@ -1288,7 +1288,7 @@ switch_status_t skinny_perform_send_reply_quiet(listener_t *listener, const char
 	ptr = (char *) reply;
 
 	if (listener_is_ready(listener)) {
-		res = switch_socket_send(listener->sock, ptr, &len);
+		res = skinny_socket_send(listener, ptr, &len);
 
 		if ( discard ) { switch_safe_free(reply); }
 		return res;
@@ -1321,7 +1321,7 @@ switch_status_t skinny_perform_send_reply(listener_t *listener, const char *file
 					"Sending %s (type=%x,length=%d).\n",
 					skinny_message_type2str(reply->type), reply->type, reply->length);
 		}
-		res = switch_socket_send(listener->sock, ptr, &len);
+		res = skinny_socket_send(listener, ptr, &len);
 
 		if ( discard ) { switch_safe_free(reply); }
 		return res;

@@ -84,7 +84,15 @@ void ei_link(listener_t *listener, erlang_pid * from, erlang_pid * to)
 
 	switch_mutex_lock(listener->sock_mutex);
 	send_len = (switch_size_t)index;
-	status = switch_socket_send(sock, msgbuf, &send_len);
+	{
+		int uring_rc = erlang_io_uring_send_raw((int) listener->sockdes, msgbuf, (size_t) index);
+
+		if (uring_rc == 0) {
+			status = switch_socket_send(sock, msgbuf, &send_len);
+		} else if (uring_rc < 0) {
+			status = SWITCH_STATUS_FALSE;
+		}
+	}
 	if (status != SWITCH_STATUS_SUCCESS) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "Failed to link to process on %s\n", listener->peer_nodename);
 	}

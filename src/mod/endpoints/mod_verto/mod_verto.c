@@ -59,6 +59,20 @@ SWITCH_MODULE_DEFINITION(mod_verto, mod_verto_load, mod_verto_shutdown, mod_vert
 #include <ctype.h>
 #include <sys/stat.h>
 
+#if defined(__linux__)
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <time.h>
+#if defined(__has_include)
+#if __has_include(<linux/io_uring.h>)
+#include <linux/io_uring.h>
+#define VERTO_URING_USE_UAPI 1
+#endif
+#endif
+#endif
+
 #ifdef WIN32
 #define strerror_r(errno, buf, len) strerror_s(buf, len, errno)
 #endif
@@ -4800,16 +4814,12 @@ static void jrpc_init(void)
 
 
 
-static int start_jsock(verto_profile_t *profile, ks_socket_t sock, int family)
+static int start_jsock_accepted(verto_profile_t *profile, ks_socket_t sock, int family,
+								ks_socket_t client_socket, const struct sockaddr *remote_addr)
 {
 	jsock_t *jsock = NULL;
 	int flag = 1;
 	int i;
-#ifndef WIN32
-    unsigned int len;
-#else
-    int len;
-#endif
 	jsock_type_t ptype = PTYPE_CLIENT;
 	switch_thread_data_t *td;
 	switch_memory_pool_t *pool;
@@ -4817,22 +4827,16 @@ static int start_jsock(verto_profile_t *profile, ks_socket_t sock, int family)
 
 	switch_core_new_memory_pool(&pool);
 
-
 	jsock = (jsock_t *) switch_core_alloc(pool, sizeof(*jsock));
 	jsock->pool = pool;
 	jsock->family = family;
+	jsock->client_socket = client_socket;
 
-	if (family == PF_INET) {
-		len = sizeof(jsock->remote_addr);
-
-		if ((jsock->client_socket = accept(sock, (struct sockaddr *) &jsock->remote_addr, &len)) < 0) {
-			die_errno("ACCEPT FAILED");
-		}
-	} else {
-		len = sizeof(jsock->remote_addr6);
-
-		if ((jsock->client_socket = accept(sock, (struct sockaddr *) &jsock->remote_addr6, &len)) < 0) {
-			die_errno("ACCEPT FAILED");
+	if (remote_addr) {
+		if (family == PF_INET) {
+			memcpy(&jsock->remote_addr, remote_addr, sizeof(jsock->remote_addr));
+		} else {
+			memcpy(&jsock->remote_addr6, remote_addr, sizeof(jsock->remote_addr6));
 		}
 	}
 
@@ -4921,6 +4925,36 @@ static int start_jsock(verto_profile_t *profile, ks_socket_t sock, int family)
 	return -1;
 }
 
+static int start_jsock(verto_profile_t *profile, ks_socket_t sock, int family)
+{
+	ks_socket_t client_socket;
+	struct sockaddr_storage remote_addr;
+#ifndef WIN32
+	unsigned int len;
+#else
+	int len;
+#endif
+
+	memset(&remote_addr, 0, sizeof(remote_addr));
+
+	if (family == PF_INET) {
+		len = sizeof(struct sockaddr_in);
+		client_socket = accept(sock, (struct sockaddr *) &remote_addr, &len);
+	} else {
+		len = sizeof(struct sockaddr_in6);
+		client_socket = accept(sock, (struct sockaddr *) &remote_addr, &len);
+	}
+
+	if (client_socket < 0) {
+		die_errno("ACCEPT FAILED");
+	}
+
+	return start_jsock_accepted(profile, sock, family, client_socket, (struct sockaddr *) &remote_addr);
+
+ error:
+	return -1;
+}
+
 static ks_socket_t prepare_socket(ips_t *ips)
 {
 	ks_socket_t sock = KS_SOCK_INVALID;
@@ -4980,16 +5014,8 @@ static ks_socket_t prepare_socket(ips_t *ips)
 	return KS_SOCK_INVALID;
 }
 
-static void handle_mcast_sub(verto_profile_t *profile)
+static void handle_mcast_payload(verto_profile_t *profile, int bytes)
 {
-	int bytes;
-
-	if (profile->mcast_sub.sock == KS_SOCK_INVALID) {
-		return;
-	}
-
-	bytes = (int)mcast_socket_recv(&profile->mcast_sub, NULL, 0, 0);
-
 	if (bytes > 0) {
 		cJSON *json;
 
@@ -5007,6 +5033,1173 @@ static void handle_mcast_sub(verto_profile_t *profile)
 	}
 
 }
+
+static void handle_mcast_sub(verto_profile_t *profile)
+{
+	int bytes;
+
+	if (profile->mcast_sub.sock == KS_SOCK_INVALID) {
+		return;
+	}
+
+	bytes = (int)mcast_socket_recv(&profile->mcast_sub, NULL, 0, 0);
+	handle_mcast_payload(profile, bytes);
+}
+
+#if defined(__linux__)
+/*
+ * Optional Linux io_uring acceleration for the raw, self-managed Verto socket
+ * layer.  Disabled by default; opt in with FS_VERTO_IO_URING=1 (or
+ * true/yes/on) before starting FreeSWITCH.
+ *
+ * Covered here: the profile listener sockets (IORING_OP_ACCEPT) and the
+ * multicast subscribe socket (IORING_OP_RECV), plus their per-loop timeout
+ * (IORING_OP_TIMEOUT) and cancellation (IORING_OP_ASYNC_CANCEL).  Accepted fds
+ * and multicast payloads are only handed to the rest of Verto after every
+ * SQE from that loop iteration has completed and been drained.
+ *
+ * Explicit boundary: libks/OpenSSL still own the WebSocket/TLS protocol and
+ * all per-client reads/writes (`kws_init*`, `kws_wait_sock`, `kws_read_frame`,
+ * `kws_write_frame`, `kws_keepalive`, `kws_raw_*`).  This code never replaces
+ * or fakes coverage of libks TLS/WebSocket internals.  The multicast publish
+ * socket (`mcast_socket_send`) also stays on the traditional sendto() path
+ * because it is called from arbitrary connection threads; only the profile
+ * loop's listener accept and multicast subscribe receive path use io_uring.
+ *
+ * Fallback: if env is unset, IO_URING_setup/mmap fails (ENOSYS, EPERM,
+ * seccomp, old kernel, ...), opcode probe fails, or setup is skipped on
+ * non-Linux, runtime() keeps the unchanged switch_wait_socklist()/accept()/
+ * mcast_socket_recv() loop.  A per-iteration io_uring error closes any
+ * accepted fds not yet handed off and attempts to cancel/reap pending
+ * requests.  If drain is confirmed (pending == 0), the ring is disabled
+ * (active = 0) and the traditional polling loop resumes.  If drain cannot be
+ * confirmed, the ring is leaked/quarantined and the profile fails instead of
+ * mixing traditional accept/recv with still-pending io_uring requests on the
+ * same sockets.
+ *
+ * Ownership/lifecycle: each profile thread owns its ring.  All request
+ * buffers (accepted sockaddrs, probe storage, timeout timespec, multicast
+ * receive staging buffer) live inside verto_io_uring_t, allocated from the
+ * profile pool; nothing pending references loop stack or the shared
+ * mcast_sub.buffer.  All SQEs submitted in one loop iteration share a
+ * generation+sequence tag encoded in user_data; CQEs from another
+ * generation/sequence are discarded.  Before returning from an iteration we
+ * wait until pending == 0, issuing ASYNC_CANCEL for every outstanding
+ * accept/recv/timeout request and draining until their CQEs arrive.  An
+ * accepted fd is only published to a jsock thread after its CQE has been
+ * observed.  On shutdown the 100ms timeout bounds pending accept/recv wait;
+ * the loop drains and cancels.  If a ring can never be drained back to
+ * pending == 0, its fd, mappings and request buffers are permanently leaked,
+ * destroy becomes a no-op, and the owning profile fails instead of resuming
+ * traditional socket reads on descriptors with pending io_uring requests;
+ * credis-style close/free of pending state is never performed.
+ */
+
+#ifndef __NR_io_uring_setup
+#define __NR_io_uring_setup 425
+#endif
+#ifndef __NR_io_uring_enter
+#define __NR_io_uring_enter 426
+#endif
+
+#ifdef VERTO_URING_USE_UAPI
+typedef struct io_uring_sqe verto_uring_sqe_t;
+typedef struct io_uring_cqe verto_uring_cqe_t;
+typedef struct io_uring_params verto_uring_params_t;
+
+#define VERTO_URING_OFF_SQ_RING IORING_OFF_SQ_RING
+#define VERTO_URING_OFF_CQ_RING IORING_OFF_CQ_RING
+#define VERTO_URING_OFF_SQES IORING_OFF_SQES
+#define VERTO_URING_ENTER_GETEVENTS IORING_ENTER_GETEVENTS
+#define VERTO_URING_FEAT_SINGLE_MMAP IORING_FEAT_SINGLE_MMAP
+#else
+struct verto_io_uring_sqe {
+	uint8_t opcode;
+	uint8_t flags;
+	uint16_t ioprio;
+	int32_t fd;
+	uint64_t off;
+	uint64_t addr;
+	uint32_t len;
+	uint32_t op_flags;
+	uint64_t user_data;
+	uint16_t buf_index;
+	uint16_t personality;
+	int32_t splice_fd_in;
+	uint64_t addr3;
+	uint64_t pad2;
+};
+
+struct verto_io_uring_cqe {
+	uint64_t user_data;
+	int32_t res;
+	uint32_t flags;
+};
+
+struct verto_io_uring_params {
+	uint32_t sq_entries;
+	uint32_t cq_entries;
+	uint32_t flags;
+	uint32_t sq_thread_cpu;
+	uint32_t sq_thread_idle;
+	uint32_t features;
+	uint32_t wq_fd;
+	uint32_t resv[3];
+	struct {
+		uint32_t head;
+		uint32_t tail;
+		uint32_t ring_mask;
+		uint32_t ring_entries;
+		uint32_t flags;
+		uint32_t dropped;
+		uint32_t array;
+		uint32_t resv1;
+		uint64_t resv2;
+	} sq_off;
+	struct {
+		uint32_t head;
+		uint32_t tail;
+		uint32_t ring_mask;
+		uint32_t ring_entries;
+		uint32_t overflow;
+		uint32_t cqes;
+		uint32_t flags;
+		uint32_t resv1;
+		uint64_t resv2;
+	} cq_off;
+};
+
+typedef struct verto_io_uring_sqe verto_uring_sqe_t;
+typedef struct verto_io_uring_cqe verto_uring_cqe_t;
+typedef struct verto_io_uring_params verto_uring_params_t;
+
+#define VERTO_URING_OFF_SQ_RING 0ULL
+#define VERTO_URING_OFF_CQ_RING 0x8000000ULL
+#define VERTO_URING_OFF_SQES 0x10000000ULL
+#define VERTO_URING_ENTER_GETEVENTS 1U
+#define VERTO_URING_FEAT_SINGLE_MMAP 1U
+#endif
+
+/* ABI-stable opcode numbers from the Linux io_uring UAPI
+ * (<linux/io_uring.h>).  Kept numeric so builds against older UAPI
+ * headers that predate SEND/RECV/ACCEPT still compile; the runtime
+ * startup probe verifies kernel support before enabling the ring. */
+#define VERTO_URING_OP_TIMEOUT 11
+#define VERTO_URING_OP_ACCEPT 13
+#define VERTO_URING_OP_ASYNC_CANCEL 14
+#define VERTO_URING_OP_RECV 27
+
+#define VERTO_URING_OPID_ACCEPT 1
+#define VERTO_URING_OPID_RECV 2
+#define VERTO_URING_OPID_TIMEOUT 3
+#define VERTO_URING_OPID_CANCEL 4
+
+#define VERTO_URING_SLOT_MCAST 0xFD
+#define VERTO_URING_SLOT_TIMEOUT 0xFE
+#define VERTO_URING_SLOT_CANCEL 0xFF
+
+#define VERTO_URING_MAX_TARGETS 64
+
+/* C99-compatible compile-time assertion (the build uses -std=c99 -pedantic). */
+#define VERTO_URING_STATIC_ASSERT(cond, name) \
+	typedef char verto_uring_static_assert_##name[(cond) ? 1 : -1]
+
+struct verto_uring_timespec {
+	int64_t tv_sec;
+	int64_t tv_nsec;
+};
+
+VERTO_URING_STATIC_ASSERT(sizeof(verto_uring_sqe_t) == 64, unexpected_io_uring_sqe_size);
+VERTO_URING_STATIC_ASSERT(sizeof(verto_uring_cqe_t) == 16, unexpected_io_uring_cqe_size);
+VERTO_URING_STATIC_ASSERT(sizeof(verto_uring_params_t) == 120, unexpected_io_uring_params_size);
+VERTO_URING_STATIC_ASSERT(offsetof(verto_uring_sqe_t, opcode) == 0, sqe_opcode_offset);
+VERTO_URING_STATIC_ASSERT(offsetof(verto_uring_sqe_t, fd) == 4, sqe_fd_offset);
+VERTO_URING_STATIC_ASSERT(offsetof(verto_uring_sqe_t, off) == 8, sqe_off_offset);
+VERTO_URING_STATIC_ASSERT(offsetof(verto_uring_sqe_t, addr) == 16, sqe_addr_offset);
+VERTO_URING_STATIC_ASSERT(offsetof(verto_uring_sqe_t, len) == 24, sqe_len_offset);
+#ifdef VERTO_URING_USE_UAPI
+VERTO_URING_STATIC_ASSERT(offsetof(verto_uring_sqe_t, rw_flags) == 28, sqe_flags_field_offset);
+#else
+VERTO_URING_STATIC_ASSERT(offsetof(verto_uring_sqe_t, op_flags) == 28, sqe_op_flags_offset);
+#endif
+VERTO_URING_STATIC_ASSERT(offsetof(verto_uring_sqe_t, user_data) == 32, sqe_user_data_offset);
+VERTO_URING_STATIC_ASSERT(offsetof(verto_uring_cqe_t, user_data) == 0, cqe_user_data_offset);
+VERTO_URING_STATIC_ASSERT(offsetof(verto_uring_cqe_t, res) == 8, cqe_res_offset);
+VERTO_URING_STATIC_ASSERT(offsetof(verto_uring_params_t, sq_off) == 40, params_sq_off_offset);
+VERTO_URING_STATIC_ASSERT(offsetof(verto_uring_params_t, cq_off) == 80, params_cq_off_offset);
+VERTO_URING_STATIC_ASSERT(sizeof(struct verto_uring_timespec) == 16, timespec_size);
+
+typedef struct verto_uring_accept_state {
+	int submitted;
+	int done;
+	int res;
+	socklen_t addrlen;
+	uint64_t ud;
+	struct sockaddr_storage addr;
+} verto_uring_accept_state_t;
+
+typedef struct verto_io_uring {
+	int ring_fd;
+	void *sq_ring_ptr;
+	size_t sq_ring_size;
+	void *cq_ring_ptr;
+	size_t cq_ring_size;
+	int single_mmap;
+	unsigned *sq_head;
+	unsigned *sq_tail;
+	unsigned *sq_ring_mask;
+	unsigned *sq_ring_entries;
+	unsigned *sq_array;
+	unsigned *cq_head;
+	unsigned *cq_tail;
+	unsigned *cq_ring_mask;
+	unsigned *cq_ring_entries;
+	verto_uring_sqe_t *sqes;
+	size_t sqes_size;
+	verto_uring_cqe_t *cqes;
+	unsigned sq_work_tail;
+	unsigned sq_work_count;
+	unsigned pending;
+	uint64_t targets[VERTO_URING_MAX_TARGETS];
+	unsigned target_count;
+	uint32_t generation;
+	uint32_t seq;
+	int target_overflow;
+	int active;
+	int leaked;
+	int initialized;
+	verto_uring_accept_state_t accepts[MAX_BIND];
+	struct verto_uring_timespec timeout_ts;
+	struct sockaddr_storage probe_addr;
+	socklen_t probe_addrlen;
+	struct verto_uring_timespec probe_ts;
+	char probe_dummy[1];
+	unsigned char mcast_buf[65536];
+} verto_io_uring_t;
+
+static int verto_uring_enabled(void)
+{
+	const char *v = getenv("FS_VERTO_IO_URING");
+
+	return v && switch_true(v);
+}
+
+static uint64_t verto_uring_user_data(uint32_t generation, uint32_t seq, int opid, int slot)
+{
+	return ((uint64_t)generation << 32) |
+		((uint64_t)(seq & 0xFFFFU) << 16) |
+		((uint64_t)(slot & 0xFF) << 8) |
+		(uint64_t)(opid & 0xFF);
+}
+
+static int verto_uring_submit(verto_io_uring_t *u, unsigned *submitted);
+
+static void verto_uring_target_remove(verto_io_uring_t *u, uint64_t ud)
+{
+	unsigned i;
+
+	for (i = 0; i < u->target_count; i++) {
+		if (u->targets[i] == ud) {
+			u->targets[i] = u->targets[u->target_count - 1];
+			u->target_count--;
+			return;
+		}
+	}
+}
+
+static int verto_uring_cancel_result_fatal(int res)
+{
+	if (res >= 0)
+		return 0;
+	if (res == -ENOENT || res == -EALREADY || res == -EINPROGRESS)
+		return 0;
+	return 1;
+}
+
+static void verto_uring_close_accepts(verto_io_uring_t *u, int limit)
+{
+	int i;
+
+	if (!u)
+		return;
+	if (limit > MAX_BIND)
+		limit = MAX_BIND;
+	for (i = 0; i < limit; i++) {
+		if (u->accepts[i].submitted && u->accepts[i].done && u->accepts[i].res >= 0) {
+			ks_socket_t cfd = (ks_socket_t)u->accepts[i].res;
+
+			close_file(&cfd);
+			u->accepts[i].res = -ECANCELED;
+		}
+	}
+}
+
+static void verto_uring_note_accept_cqe(verto_io_uring_t *u, const verto_uring_cqe_t *cqe)
+{
+	int slot = (int)((cqe->user_data >> 8) & 0xFFU);
+
+	if (slot >= 0 && slot < MAX_BIND && u->accepts[slot].submitted && !u->accepts[slot].done) {
+		u->accepts[slot].done = 1;
+		u->accepts[slot].res = cqe->res;
+	} else if (cqe->res >= 0) {
+		ks_socket_t cfd = (ks_socket_t)cqe->res;
+
+		close_file(&cfd);
+	}
+}
+
+static int verto_uring_init(verto_io_uring_t *u)
+{
+	verto_uring_params_t p;
+	size_t sq_sz, cq_sz, sqes_sz;
+	long fd;
+	int saved_errno;
+
+	memset(u, 0, sizeof(*u));
+	u->ring_fd = -1;
+	memset(&p, 0, sizeof(p));
+
+	fd = syscall(__NR_io_uring_setup, 64, &p);
+	if (fd < 0)
+		return -1;
+	u->ring_fd = (int)fd;
+
+	sq_sz = p.sq_off.array + p.sq_entries * sizeof(unsigned);
+	cq_sz = p.cq_off.cqes + p.cq_entries * sizeof(verto_uring_cqe_t);
+	sqes_sz = p.sq_entries * sizeof(verto_uring_sqe_t);
+
+	if (p.features & VERTO_URING_FEAT_SINGLE_MMAP) {
+		size_t map_sz = sq_sz > cq_sz ? sq_sz : cq_sz;
+		void *ptr = mmap(NULL, map_sz, PROT_READ | PROT_WRITE,
+						 MAP_SHARED | MAP_POPULATE, u->ring_fd,
+						 VERTO_URING_OFF_SQ_RING);
+		if (ptr == MAP_FAILED)
+			goto fail;
+		u->sq_ring_ptr = u->cq_ring_ptr = ptr;
+		u->sq_ring_size = u->cq_ring_size = map_sz;
+		u->single_mmap = 1;
+	} else {
+		u->sq_ring_ptr = mmap(NULL, sq_sz, PROT_READ | PROT_WRITE,
+							  MAP_SHARED | MAP_POPULATE, u->ring_fd,
+							  VERTO_URING_OFF_SQ_RING);
+		if (u->sq_ring_ptr == MAP_FAILED) {
+			u->sq_ring_ptr = NULL;
+			goto fail;
+		}
+		u->sq_ring_size = sq_sz;
+		u->cq_ring_ptr = mmap(NULL, cq_sz, PROT_READ | PROT_WRITE,
+							  MAP_SHARED | MAP_POPULATE, u->ring_fd,
+							  VERTO_URING_OFF_CQ_RING);
+		if (u->cq_ring_ptr == MAP_FAILED) {
+			u->cq_ring_ptr = NULL;
+			goto fail;
+		}
+		u->cq_ring_size = cq_sz;
+	}
+
+	u->sqes = mmap(NULL, sqes_sz, PROT_READ | PROT_WRITE,
+				   MAP_SHARED | MAP_POPULATE, u->ring_fd, VERTO_URING_OFF_SQES);
+	if (u->sqes == MAP_FAILED) {
+		u->sqes = NULL;
+		goto fail;
+	}
+	u->sqes_size = sqes_sz;
+
+	u->sq_head = (unsigned *)((char *)u->sq_ring_ptr + p.sq_off.head);
+	u->sq_tail = (unsigned *)((char *)u->sq_ring_ptr + p.sq_off.tail);
+	u->sq_ring_mask = (unsigned *)((char *)u->sq_ring_ptr + p.sq_off.ring_mask);
+	u->sq_ring_entries = (unsigned *)((char *)u->sq_ring_ptr + p.sq_off.ring_entries);
+	u->sq_array = (unsigned *)((char *)u->sq_ring_ptr + p.sq_off.array);
+	u->cq_head = (unsigned *)((char *)u->cq_ring_ptr + p.cq_off.head);
+	u->cq_tail = (unsigned *)((char *)u->cq_ring_ptr + p.cq_off.tail);
+	u->cq_ring_mask = (unsigned *)((char *)u->cq_ring_ptr + p.cq_off.ring_mask);
+	u->cq_ring_entries = (unsigned *)((char *)u->cq_ring_ptr + p.cq_off.ring_entries);
+	u->cqes = (verto_uring_cqe_t *)((char *)u->cq_ring_ptr + p.cq_off.cqes);
+
+	u->generation = ((uint32_t)getpid() << 16) ^ (uint32_t)(uintptr_t)u;
+	if (!u->generation)
+		u->generation = 1;
+	u->sq_work_tail = *u->sq_tail;
+	u->sq_work_count = 0;
+	u->pending = 0;
+	u->seq = 0;
+	u->active = 1;
+	u->initialized = 1;
+	return 0;
+
+fail:
+	saved_errno = errno;
+	if (u->sqes && sqes_sz)
+		munmap(u->sqes, sqes_sz);
+	if (u->single_mmap) {
+		if (u->sq_ring_ptr)
+			munmap(u->sq_ring_ptr, u->sq_ring_size);
+	} else {
+		if (u->sq_ring_ptr)
+			munmap(u->sq_ring_ptr, u->sq_ring_size);
+		if (u->cq_ring_ptr)
+			munmap(u->cq_ring_ptr, u->cq_ring_size);
+	}
+	if (u->ring_fd >= 0)
+		close(u->ring_fd);
+	memset(u, 0, sizeof(*u));
+	u->ring_fd = -1;
+	errno = saved_errno;
+	return -1;
+}
+
+static verto_uring_sqe_t *verto_uring_get_sqe(verto_io_uring_t *u)
+{
+	unsigned head, index;
+	verto_uring_sqe_t *sqe;
+
+	if (!u->active || u->leaked)
+		return NULL;
+
+	head = __atomic_load_n(u->sq_head, __ATOMIC_ACQUIRE);
+	if (u->sq_work_tail - head >= *u->sq_ring_entries)
+		return NULL;
+
+	index = u->sq_work_tail & *u->sq_ring_mask;
+	sqe = &u->sqes[index];
+	memset(sqe, 0, sizeof(*sqe));
+	u->sq_array[index] = index;
+	u->sq_work_tail++;
+	u->sq_work_count++;
+	return sqe;
+}
+
+static void verto_uring_note_submitted(verto_io_uring_t *u, const verto_uring_sqe_t *sqe)
+{
+	if (sqe->opcode == VERTO_URING_OP_ASYNC_CANCEL)
+		return;
+	if (u->target_count < VERTO_URING_MAX_TARGETS)
+		u->targets[u->target_count++] = sqe->user_data;
+	else
+		u->target_overflow = 1;
+}
+
+static int verto_uring_submit(verto_io_uring_t *u, unsigned *submitted)
+{
+	unsigned work = u->sq_work_count;
+	unsigned tail_to, start, consumed, i;
+
+	if (submitted)
+		*submitted = 0;
+	if (!work)
+		return 0;
+
+	tail_to = u->sq_work_tail;
+	start = tail_to - work;
+	__atomic_store_n(u->sq_tail, tail_to, __ATOMIC_RELEASE);
+
+	for (;;) {
+		unsigned head = __atomic_load_n(u->sq_head, __ATOMIC_ACQUIRE);
+		unsigned remaining = tail_to - head;
+		long rc;
+
+		if (!remaining)
+			break;
+
+		rc = syscall(__NR_io_uring_enter, u->ring_fd, remaining, 0, 0, NULL, 0);
+		if (rc < 0) {
+			if (errno == EINTR)
+				continue;
+			goto fail;
+		}
+		if ((unsigned)rc >= remaining)
+			break;
+		if ((unsigned)rc == 0) {
+			unsigned head2 = __atomic_load_n(u->sq_head, __ATOMIC_ACQUIRE);
+
+			if (head2 == head)
+				goto fail;
+		}
+	}
+
+	for (i = 0; i < work; i++) {
+		unsigned index = (start + i) & *u->sq_ring_mask;
+
+		verto_uring_note_submitted(u, &u->sqes[index]);
+	}
+	u->pending += work;
+	u->sq_work_count = 0;
+	if (submitted)
+		*submitted = work;
+	return 0;
+
+fail:
+	{
+		unsigned head_now = __atomic_load_n(u->sq_head, __ATOMIC_ACQUIRE);
+		int diff = (int)(head_now - start);
+
+		consumed = diff > 0 ? (unsigned)diff : 0;
+		if (consumed > work)
+			consumed = work;
+	}
+	for (i = 0; i < consumed; i++) {
+		unsigned index = (start + i) & *u->sq_ring_mask;
+
+		verto_uring_note_submitted(u, &u->sqes[index]);
+	}
+	u->pending += consumed;
+	if (consumed < work) {
+		unsigned new_tail = start + consumed;
+
+		__atomic_store_n(u->sq_tail, new_tail, __ATOMIC_RELEASE);
+		u->sq_work_tail = new_tail;
+	}
+	u->sq_work_count = 0;
+	if (submitted)
+		*submitted = consumed;
+	return -1;
+}
+
+static int verto_uring_reap(verto_io_uring_t *u, verto_uring_cqe_t *out)
+{
+	unsigned head = __atomic_load_n(u->cq_head, __ATOMIC_ACQUIRE);
+	unsigned tail = __atomic_load_n(u->cq_tail, __ATOMIC_ACQUIRE);
+
+	if (head == tail)
+		return 0;
+	*out = u->cqes[head & *u->cq_ring_mask];
+	__atomic_store_n(u->cq_head, head + 1, __ATOMIC_RELEASE);
+	return 1;
+}
+
+static int verto_uring_reap_one(verto_io_uring_t *u, uint32_t seq,
+								verto_uring_cqe_t *out, int *opid_out)
+{
+	for (;;) {
+		uint32_t gen, cseq;
+		int opid;
+		int got = verto_uring_reap(u, out);
+
+		if (got <= 0)
+			return got;
+		gen = (uint32_t)(out->user_data >> 32);
+		cseq = (uint32_t)((out->user_data >> 16) & 0xFFFFU);
+		if (gen != u->generation || cseq != seq)
+			continue; /* stale/foreign completion: discard */
+		opid = (int)(out->user_data & 0xFFU);
+		if (opid != VERTO_URING_OPID_CANCEL)
+			verto_uring_target_remove(u, out->user_data);
+		if (u->pending > 0)
+			u->pending--;
+		if (opid_out)
+			*opid_out = opid;
+		return 1;
+	}
+}
+
+/* Best-effort non-blocking reap used once drain has failed.  Any ACCEPT
+ * completions already sitting in the CQ are still reaped and their fds are
+ * closed by verto_uring_close_accepts(); pending in-flight requests stay
+ * owned by the quarantined ring. */
+static void verto_uring_reap_available_accepts(verto_io_uring_t *u, uint32_t seq)
+{
+	verto_uring_cqe_t cqe;
+	int opid;
+
+	for (;;) {
+		int got = verto_uring_reap_one(u, seq, &cqe, &opid);
+
+		if (got <= 0)
+			break;
+		if (opid == VERTO_URING_OPID_ACCEPT)
+			verto_uring_note_accept_cqe(u, &cqe);
+	}
+}
+
+static int verto_uring_wait(verto_io_uring_t *u)
+{
+	for (;;) {
+		long rc = syscall(__NR_io_uring_enter, u->ring_fd, 0, 1,
+						  VERTO_URING_ENTER_GETEVENTS, NULL, 0);
+
+		if (rc < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		return 0;
+	}
+}
+
+static int verto_uring_prep_cancels(verto_io_uring_t *u, uint32_t seq)
+{
+	unsigned saved_tail = u->sq_work_tail;
+	unsigned saved_count = u->sq_work_count;
+	unsigned i;
+	uint64_t cancel_ud = verto_uring_user_data(u->generation, seq, VERTO_URING_OPID_CANCEL,
+											   VERTO_URING_SLOT_CANCEL);
+
+	for (i = 0; i < u->target_count; i++) {
+		verto_uring_sqe_t *sqe = verto_uring_get_sqe(u);
+
+		if (!sqe) {
+			u->sq_work_tail = saved_tail;
+			u->sq_work_count = saved_count;
+			return -1;
+		}
+		sqe->opcode = VERTO_URING_OP_ASYNC_CANCEL;
+		sqe->fd = -1;
+		sqe->addr = u->targets[i];
+		sqe->user_data = cancel_ud;
+	}
+	return 0;
+}
+
+/* Cancel every tracked target and reap until pending == 0.  Callers that get
+ * -1 must leak the ring instead of closing/freeing it. */
+static int verto_uring_drain(verto_io_uring_t *u, uint32_t seq)
+{
+	int cancel_sent = 0;
+
+	if (!u)
+		return -1;
+	if (u->target_overflow)
+		return -1;
+
+	while (u->pending > 0) {
+		for (;;) {
+			verto_uring_cqe_t cqe;
+			int opid;
+			int got = verto_uring_reap_one(u, seq, &cqe, &opid);
+
+			if (got < 0)
+				return -1;
+			if (!got)
+				break;
+			if (opid == VERTO_URING_OPID_ACCEPT) {
+				verto_uring_note_accept_cqe(u, &cqe);
+			} else if (opid == VERTO_URING_OPID_CANCEL) {
+				if (verto_uring_cancel_result_fatal(cqe.res))
+					return -1;
+			} else if (opid == VERTO_URING_OPID_RECV || opid == VERTO_URING_OPID_TIMEOUT) {
+				/* results discarded during abort */
+			} else {
+				return -1;
+			}
+			if (!u->pending)
+				break;
+		}
+
+		if (!u->pending)
+			break;
+
+		if (!cancel_sent && u->target_count > 0) {
+			unsigned submitted = 0;
+
+			cancel_sent = 1;
+			if (verto_uring_prep_cancels(u, seq) < 0)
+				return -1;
+			if (verto_uring_submit(u, &submitted) < 0)
+				return -1;
+			continue;
+		}
+
+		if (verto_uring_wait(u) < 0)
+			return -1;
+	}
+
+	if (u->pending)
+		return -1;
+	u->target_count = 0;
+	u->target_overflow = 0;
+	return 0;
+}
+
+static int verto_uring_probe_abort(verto_io_uring_t *u, uint32_t seq)
+{
+	if (u->sq_work_count) {
+		__atomic_store_n(&u->sq_work_tail, __atomic_load_n(u->sq_tail, __ATOMIC_ACQUIRE),
+						 __ATOMIC_RELEASE);
+		u->sq_work_count = 0;
+	}
+	if (u->pending == 0) {
+		u->target_count = 0;
+		u->target_overflow = 0;
+		return 0;
+	}
+	if (verto_uring_drain(u, seq) == 0)
+		return 0;
+	u->active = 0;
+	u->leaked = 1;
+	return -1;
+}
+
+static int verto_uring_destroy(verto_io_uring_t *u)
+{
+	size_t sqes_sz;
+
+	if (!u)
+		return 0;
+	if (u->leaked) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "io_uring ring leaked with %u pending requests; preserving ring and buffers\n", u->pending);
+		return 1;
+	}
+	if (!u->initialized)
+		return 0;
+
+	if (u->sq_work_count) {
+		__atomic_store_n(&u->sq_work_tail, __atomic_load_n(u->sq_tail, __ATOMIC_ACQUIRE),
+						 __ATOMIC_RELEASE);
+		u->sq_work_count = 0;
+	}
+	if (u->pending || u->target_count || u->target_overflow) {
+		if (verto_uring_drain(u, u->seq) != 0 || u->pending != 0) {
+			verto_uring_reap_available_accepts(u, u->seq);
+			verto_uring_close_accepts(u, MAX_BIND);
+			u->active = 0;
+			u->leaked = 1;
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "io_uring destroy could not drain %u pending requests; permanently leaking ring and buffers\n",
+							  u->pending);
+			return 1;
+		}
+	}
+
+	verto_uring_close_accepts(u, MAX_BIND);
+	sqes_sz = u->sqes_size;
+
+	/* pending == 0: no kernel request can reference the ring or its buffers. */
+	u->active = 0;
+	if (u->ring_fd >= 0) {
+		close(u->ring_fd);
+		u->ring_fd = -1;
+	}
+	if (u->sqes && sqes_sz)
+		munmap(u->sqes, sqes_sz);
+	if (u->single_mmap) {
+		if (u->sq_ring_ptr)
+			munmap(u->sq_ring_ptr, u->sq_ring_size);
+	} else {
+		if (u->sq_ring_ptr)
+			munmap(u->sq_ring_ptr, u->sq_ring_size);
+		if (u->cq_ring_ptr)
+			munmap(u->cq_ring_ptr, u->cq_ring_size);
+	}
+
+	memset(u, 0, sizeof(*u));
+	u->ring_fd = -1;
+	return 0;
+}
+
+/* Returns 0 only when pending == 0 is confirmed (safe to fall back to the
+ * traditional loop); returns -1 after quarantining a ring that still has
+ * unconfirmed in-flight requests (callers must fail the profile instead of
+ * mixing readers on the same sockets). */
+static int verto_uring_abort_loop(verto_profile_t *profile, verto_io_uring_t *u, uint32_t seq)
+{
+	int drained;
+
+	if (u->sq_work_count) {
+		__atomic_store_n(&u->sq_work_tail, __atomic_load_n(u->sq_tail, __ATOMIC_ACQUIRE),
+						 __ATOMIC_RELEASE);
+		u->sq_work_count = 0;
+	}
+	if (u->pending == 0) {
+		u->target_count = 0;
+		u->target_overflow = 0;
+		drained = 1;
+	} else {
+		drained = (verto_uring_drain(u, seq) == 0);
+	}
+
+	if (!drained) {
+		verto_uring_reap_available_accepts(u, seq);
+	}
+
+	/* Close every completed accept fd that has not been handed to a jsock. */
+	verto_uring_close_accepts(u, profile->i);
+
+	if (!drained) {
+		u->leaked = 1;
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "%s io_uring loop could not drain pending requests; permanently leaking ring and buffers\n",
+						  profile->name);
+	}
+	u->active = 0;
+	return drained ? 0 : -1;
+}
+
+/* Probe the opcodes Verto uses before enabling the ring.  Probe request
+ * buffers live in u (profile pool), never on this function's stack. */
+static int verto_uring_probe(verto_io_uring_t *u)
+{
+	verto_uring_sqe_t *sqe;
+	uint64_t ud_accept, ud_recv, ud_timeout, ud_cancel, cancel_target;
+	uint32_t seq;
+	unsigned seen = 0;
+	unsigned submitted = 0;
+	int unsupported = 0;
+
+	if (!u || !u->active || u->leaked)
+		return -1;
+	if (u->sq_work_count) {
+		__atomic_store_n(&u->sq_work_tail, __atomic_load_n(u->sq_tail, __ATOMIC_ACQUIRE),
+						 __ATOMIC_RELEASE);
+		u->sq_work_count = 0;
+	}
+	if (u->pending || u->target_count || u->target_overflow) {
+		if (verto_uring_probe_abort(u, u->seq) != 0)
+			return -1;
+	}
+
+	u->seq = (u->seq + 1) & 0xFFFFU;
+	if (!u->seq)
+		u->seq = 1;
+	seq = u->seq;
+	ud_accept = verto_uring_user_data(u->generation, seq, VERTO_URING_OPID_ACCEPT, 1);
+	ud_recv = verto_uring_user_data(u->generation, seq, VERTO_URING_OPID_RECV, 2);
+	ud_timeout = verto_uring_user_data(u->generation, seq, VERTO_URING_OPID_TIMEOUT, 3);
+	ud_cancel = verto_uring_user_data(u->generation, seq, VERTO_URING_OPID_CANCEL, 4);
+	cancel_target = verto_uring_user_data(u->generation, seq, 0xEE, 0xEE);
+
+	memset(&u->probe_addr, 0, sizeof(u->probe_addr));
+	u->probe_addrlen = sizeof(u->probe_addr);
+	u->probe_dummy[0] = 0;
+	memset(&u->probe_ts, 0, sizeof(u->probe_ts));
+
+	sqe = verto_uring_get_sqe(u);
+	if (!sqe)
+		goto prep_fail;
+	sqe->opcode = VERTO_URING_OP_ACCEPT;
+	sqe->fd = -1;
+	sqe->addr = (uint64_t)(uintptr_t)&u->probe_addr;
+	sqe->off = (uint64_t)(uintptr_t)&u->probe_addrlen;
+	sqe->user_data = ud_accept;
+
+	sqe = verto_uring_get_sqe(u);
+	if (!sqe)
+		goto prep_fail;
+	sqe->opcode = VERTO_URING_OP_RECV;
+	sqe->fd = -1;
+	sqe->addr = (uint64_t)(uintptr_t)u->probe_dummy;
+	sqe->len = 1;
+	sqe->user_data = ud_recv;
+
+	sqe = verto_uring_get_sqe(u);
+	if (!sqe)
+		goto prep_fail;
+	sqe->opcode = VERTO_URING_OP_TIMEOUT;
+	sqe->fd = -1;
+	sqe->addr = (uint64_t)(uintptr_t)&u->probe_ts;
+	sqe->len = 1;
+	sqe->user_data = ud_timeout;
+
+	sqe = verto_uring_get_sqe(u);
+	if (!sqe)
+		goto prep_fail;
+	sqe->opcode = VERTO_URING_OP_ASYNC_CANCEL;
+	sqe->fd = -1;
+	sqe->addr = cancel_target;
+	sqe->user_data = ud_cancel;
+
+	if (verto_uring_submit(u, &submitted) < 0) {
+		verto_uring_probe_abort(u, seq);
+		return -1;
+	}
+
+	while (u->pending > 0) {
+		for (;;) {
+			verto_uring_cqe_t cqe;
+			int opid, bit;
+			int got = verto_uring_reap_one(u, seq, &cqe, &opid);
+
+			if (got < 0) {
+				verto_uring_probe_abort(u, seq);
+				return -1;
+			}
+			if (!got)
+				break;
+			if (opid == VERTO_URING_OPID_ACCEPT)
+				bit = 1;
+			else if (opid == VERTO_URING_OPID_RECV)
+				bit = 2;
+			else if (opid == VERTO_URING_OPID_TIMEOUT)
+				bit = 4;
+			else if (opid == VERTO_URING_OPID_CANCEL)
+				bit = 8;
+			else
+				bit = 0;
+			if (!bit) {
+				unsupported = 1;
+			} else {
+				if (opid == VERTO_URING_OPID_CANCEL) {
+					if (cqe.res < 0 && cqe.res != -ENOENT)
+						unsupported = 1;
+				} else if (cqe.res == -EINVAL || cqe.res == -EOPNOTSUPP || cqe.res == -ENOSYS) {
+					unsupported = 1;
+				}
+				seen |= (unsigned)bit;
+			}
+			if (!u->pending)
+				break;
+		}
+
+		if (!u->pending)
+			break;
+		if (verto_uring_wait(u) < 0) {
+			verto_uring_probe_abort(u, seq);
+			return -1;
+		}
+	}
+
+	if (u->pending || u->target_count || u->target_overflow || submitted != 4) {
+		verto_uring_probe_abort(u, seq);
+		return -1;
+	}
+	u->target_count = 0;
+	return (!unsupported && seen == 15) ? 0 : -1;
+
+prep_fail:
+	__atomic_store_n(&u->sq_work_tail, __atomic_load_n(u->sq_tail, __ATOMIC_ACQUIRE),
+					 __ATOMIC_RELEASE);
+	u->sq_work_count = 0;
+	return -1;
+}
+
+static int profile_one_loop_uring(verto_profile_t *profile, verto_io_uring_t *u)
+{
+	verto_uring_accept_state_t *accepts;
+	struct verto_uring_timespec *ts;
+	verto_uring_sqe_t *sqe;
+	uint64_t mcast_ud = 0, timeout_ud = 0;
+	unsigned saved_tail, saved_count, submitted = 0, work = 0;
+	uint32_t seq;
+	int i, events = 0, cancel_issued = 0, cancel_fatal = 0;
+	int mcast_submitted = 0, mcast_done = 0, mcast_res = 0;
+
+	if (!u || !u->active)
+		return 0;
+	if (u->leaked)
+		return -1;
+
+	if (u->sq_work_count) {
+		__atomic_store_n(&u->sq_work_tail, __atomic_load_n(u->sq_tail, __ATOMIC_ACQUIRE),
+						 __ATOMIC_RELEASE);
+		u->sq_work_count = 0;
+	}
+	if (u->pending || u->target_count || u->target_overflow) {
+		/* Unexpected leftovers: cancel/reap before starting a new iteration. */
+		if (verto_uring_abort_loop(profile, u, u->seq) != 0)
+			return -1;
+		return 0;
+	}
+
+	accepts = u->accepts;
+	ts = &u->timeout_ts;
+	memset(accepts, 0, sizeof(u->accepts));
+	u->seq = (u->seq + 1) & 0xFFFFU;
+	if (!u->seq)
+		u->seq = 1;
+	seq = u->seq;
+
+	saved_tail = u->sq_work_tail;
+	saved_count = u->sq_work_count;
+
+	for (i = 0; i < profile->i && i < MAX_BIND; i++) {
+		ks_socket_t lfd = profile->server_socket[i];
+
+		if (lfd == KS_SOCK_INVALID)
+			continue;
+
+		sqe = verto_uring_get_sqe(u);
+		if (!sqe)
+			goto prep_fail;
+		accepts[i].addrlen = sizeof(accepts[i].addr);
+		accepts[i].res = -EINPROGRESS;
+		accepts[i].ud = verto_uring_user_data(u->generation, seq, VERTO_URING_OPID_ACCEPT, i);
+		sqe->opcode = VERTO_URING_OP_ACCEPT;
+		sqe->fd = (int)lfd;
+		sqe->addr = (uint64_t)(uintptr_t)&accepts[i].addr;
+		sqe->off = (uint64_t)(uintptr_t)&accepts[i].addrlen;
+		sqe->user_data = accepts[i].ud;
+		accepts[i].submitted = 1;
+	}
+
+	if (profile->mcast_ip && profile->mcast_sub.sock != KS_SOCK_INVALID) {
+		sqe = verto_uring_get_sqe(u);
+		if (!sqe)
+			goto prep_fail;
+		mcast_ud = verto_uring_user_data(u->generation, seq, VERTO_URING_OPID_RECV,
+										 VERTO_URING_SLOT_MCAST);
+		sqe->opcode = VERTO_URING_OP_RECV;
+		sqe->fd = (int)profile->mcast_sub.sock;
+		sqe->addr = (uint64_t)(uintptr_t)u->mcast_buf;
+		sqe->len = (uint32_t)(sizeof(u->mcast_buf) - 1);
+		sqe->user_data = mcast_ud;
+		mcast_submitted = 1;
+	}
+
+	ts->tv_sec = 0;
+	ts->tv_nsec = 100 * 1000000LL;
+	sqe = verto_uring_get_sqe(u);
+	if (!sqe)
+		goto prep_fail;
+	timeout_ud = verto_uring_user_data(u->generation, seq, VERTO_URING_OPID_TIMEOUT,
+									   VERTO_URING_SLOT_TIMEOUT);
+	sqe->opcode = VERTO_URING_OP_TIMEOUT;
+	sqe->fd = -1;
+	sqe->addr = (uint64_t)(uintptr_t)ts;
+	sqe->len = 1;
+	sqe->user_data = timeout_ud;
+
+	work = u->sq_work_count;
+	if (verto_uring_submit(u, &submitted) < 0 || submitted != work) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "%s io_uring submit failed: %s\n",
+						  profile->name, strerror(errno));
+		goto loop_error;
+	}
+
+	while (u->pending > 0) {
+		int got_any = 0;
+
+		for (;;) {
+			verto_uring_cqe_t cqe;
+			int opid;
+			int got = verto_uring_reap_one(u, seq, &cqe, &opid);
+
+			if (got < 0)
+				goto loop_error;
+			if (!got)
+				break;
+			got_any = 1;
+
+			if (opid == VERTO_URING_OPID_ACCEPT) {
+				int slot = (int)((cqe.user_data >> 8) & 0xFFU);
+
+				if (slot >= 0 && slot < MAX_BIND && slot < profile->i &&
+					accepts[slot].submitted && !accepts[slot].done) {
+					accepts[slot].done = 1;
+					accepts[slot].res = cqe.res;
+					if (cqe.res >= 0)
+						events++;
+				} else if (cqe.res >= 0) {
+					ks_socket_t cfd = (ks_socket_t)cqe.res;
+
+					close_file(&cfd);
+				}
+			} else if (opid == VERTO_URING_OPID_RECV) {
+				int slot = (int)((cqe.user_data >> 8) & 0xFFU);
+
+				if (mcast_submitted && !mcast_done && slot == VERTO_URING_SLOT_MCAST) {
+					mcast_done = 1;
+					mcast_res = cqe.res;
+				}
+			} else if (opid == VERTO_URING_OPID_TIMEOUT) {
+				/* completion only wakes the loop; target is removed by reap_one */
+			} else if (opid == VERTO_URING_OPID_CANCEL) {
+				if (verto_uring_cancel_result_fatal(cqe.res))
+					cancel_fatal = 1;
+			} else {
+				goto loop_error;
+			}
+
+			if (!u->pending)
+				break;
+		}
+
+		if (!u->pending)
+			break;
+
+		if (cancel_fatal)
+			goto loop_error;
+
+		if (got_any && !cancel_issued) {
+			cancel_issued = 1;
+			if (verto_uring_prep_cancels(u, seq) < 0)
+				goto loop_error;
+			if (verto_uring_submit(u, &submitted) < 0) {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+								  "%s io_uring cancel submit failed: %s\n",
+								  profile->name, strerror(errno));
+				goto loop_error;
+			}
+			continue;
+		}
+
+		if (verto_uring_wait(u) < 0) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "%s io_uring wait failed: %s\n",
+							  profile->name, strerror(errno));
+			goto loop_error;
+		}
+	}
+
+	if (u->pending != 0 || u->target_count != 0) {
+		goto loop_error;
+	}
+	u->target_count = 0;
+	u->target_overflow = 0;
+
+	if (!profile->running) {
+		/* Shutdown raced with a completed accept: close instead of spawning. */
+		verto_uring_close_accepts(u, profile->i);
+		return events;
+	}
+
+	for (i = 0; i < profile->i && i < MAX_BIND; i++) {
+		if (!accepts[i].submitted)
+			continue;
+		if (accepts[i].res >= 0) {
+			ks_socket_t cfd = (ks_socket_t)accepts[i].res;
+
+			accepts[i].res = -ECANCELED; /* ownership transferred/closed below */
+			if (start_jsock_accepted(profile, profile->server_socket[i], profile->ip[i].family,
+									 cfd, (struct sockaddr *)&accepts[i].addr) != 0) {
+				/* start_jsock_accepted closes the fd on its error path. */
+			}
+		} else if (accepts[i].res != -ECANCELED && accepts[i].res != -EAGAIN && accepts[i].res != -EINTR) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "%s ACCEPT FAILED, errno=%d, %s\n",
+							  profile->name, -accepts[i].res, strerror(-accepts[i].res));
+		}
+	}
+
+	if (mcast_submitted) {
+		if (mcast_done && mcast_res >= 0) {
+			int copy_len = mcast_res;
+			int max_len = (int)sizeof(profile->mcast_sub.buffer) - 1;
+
+			if (copy_len > max_len)
+				copy_len = max_len;
+			memcpy(profile->mcast_sub.buffer, u->mcast_buf, (size_t)copy_len);
+			handle_mcast_payload(profile, copy_len);
+			events++;
+		} else if (mcast_done && mcast_res != -ECANCELED && mcast_res != -EAGAIN && mcast_res != -EINTR) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "%s MCAST INVALID READ %d\n",
+							  profile->name, mcast_res);
+		}
+	}
+
+	return events;
+
+loop_error:
+	if (verto_uring_abort_loop(profile, u, seq) != 0) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+						  "%s io_uring loop error; pending requests could not be drained, failing profile instead of mixing traditional polling with the leaked ring\n",
+						  profile->name);
+		return -1;
+	}
+	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+					  "%s io_uring loop error; pending requests drained and completed accepts closed, falling back to traditional polling\n",
+					  profile->name);
+	return 0;
+
+prep_fail:
+	u->sq_work_tail = saved_tail;
+	u->sq_work_count = saved_count;
+	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+					  "%s io_uring SQ preparation failed, falling back to traditional poll loop\n",
+					  profile->name);
+	u->active = 0;
+	/* No SQE from this iteration was submitted; traditional loop is safe. */
+	return 0;
+}
+#endif /* __linux__ */
 
 static int profile_one_loop(verto_profile_t *profile)
 {
@@ -5119,6 +6312,10 @@ static void runtime(verto_profile_t *profile)
 {
 	int i;
 	int listeners = 0;
+	int uring_leaked = 0;
+#if defined(__linux__)
+	verto_io_uring_t *uring = NULL;
+#endif
 
 	for (i = 0; i < profile->i; i++) {
 		//if ((profile->server_socket[i] = prepare_socket(profile->ip[i].local_ip_addr, profile->ip[i].local_port)) < 0) {
@@ -5150,17 +6347,87 @@ static void runtime(verto_profile_t *profile)
 		}
 	}
 
+#if defined(__linux__)
+	if (verto_uring_enabled()) {
+		uring = switch_core_alloc(profile->pool, sizeof(*uring));
+		if (!uring || verto_uring_init(uring) != 0) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "%s FS_VERTO_IO_URING requested but io_uring unavailable (%s); using traditional poll/accept/mcast path\n",
+							  profile->name, strerror(errno));
+			uring = NULL;
+		} else if (verto_uring_probe(uring) != 0) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "%s FS_VERTO_IO_URING requested but required io_uring opcodes are unavailable; using traditional poll/accept/mcast path\n",
+							  profile->name);
+			/* If probe could not drain, destroy keeps the ring/buffers
+			 * permanently leaked instead of freeing pending state.  Probe
+			 * requests only use invalid fds and u-owned buffers, so the
+			 * traditional poll/accept/mcast loop remains safe to use. */
+			verto_uring_destroy(uring);
+			uring = NULL;
+		} else {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
+							  "%s io_uring enabled for raw listener accept and multicast subscribe receive; libks WebSocket/TLS path unchanged\n",
+							  profile->name);
+		}
+	}
+#endif
+
 
 	while(profile->running) {
-		if (profile_one_loop(profile) < 0) {
+		int loop_rc;
+
+#if defined(__linux__)
+		if (uring && uring->leaked) {
+			/* Never let traditional accept/recv race requests still owned by
+			 * the quarantined ring on the same sockets. */
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+							  "%s io_uring ring is leaked with pending requests; failing profile instead of mixing traditional polling\n",
+							  profile->name);
+			loop_rc = -1;
+		} else if (uring && uring->active) {
+			loop_rc = profile_one_loop_uring(profile, uring);
+		} else {
+			loop_rc = profile_one_loop(profile);
+		}
+#else
+		loop_rc = profile_one_loop(profile);
+#endif
+		if (loop_rc < 0) {
 			goto error;
 		}
 	}
 
  error:
 
+#if defined(__linux__)
+	if (uring) {
+		uring_leaked = verto_uring_destroy(uring);
+	}
+	if (uring_leaked) {
+		/* Pending io_uring ACCEPT requests may still reference these listener
+		 * sockets; quarantine them by leaving the fds open and clearing the
+		 * profile handles so nothing closes or reuses them. */
+		for (i = 0; i < profile->i; i++) {
+			profile->server_socket[i] = KS_SOCK_INVALID;
+		}
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "%s quarantining listener sockets because io_uring could not be drained\n",
+						  profile->name);
+	}
+#endif
+
 	if (profile->mcast_sub.sock != KS_SOCK_INVALID) {
-		mcast_socket_close(&profile->mcast_sub);
+		if (uring_leaked) {
+			/* Pending io_uring RECV may still reference this socket and the
+			 * ring staging buffer; leak the ring/buffers and socket instead
+			 * of closing/freeing state the kernel still owns. */
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "%s leaving multicast subscribe socket open because io_uring could not be drained\n",
+							  profile->name);
+		} else {
+			mcast_socket_close(&profile->mcast_sub);
+		}
 	}
 
 	if (profile->mcast_pub.sock != KS_SOCK_INVALID) {

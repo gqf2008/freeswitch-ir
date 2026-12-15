@@ -46,6 +46,1157 @@ switch_endpoint_interface_t *skinny_endpoint_interface;
 skinny_globals_t skinny_globals;
 
 /*****************************************************************************/
+/* OPTIONAL io_uring SOCKET IO (Linux, opt-in)                               */
+/*****************************************************************************/
+/*
+ * mod_skinny keeps its per-connection blocking-thread model.  When enabled
+ * with the profile parameter "io-uring" (or the FS_SKINNY_IO_URING=1
+ * environment variable), self-managed TCP accept/read/write operations are
+ * submitted through raw io_uring syscalls from the same threads that
+ * previously blocked in accept()/read()/write().
+ *
+ * Design / ownership rules:
+ *  - Each blocking worker owns its ring (one accept ring for the profile
+ *    accept thread, one read ring per listener thread, one send ring per
+ *    listener guarded by send_mutex).  Nothing is shared without a lock.
+ *  - Every submitted request has a unique, monotonically increasing
+ *    user_data generation.  CQEs are only accepted when user_data matches
+ *    the request currently being waited for; stale/canceled completions are
+ *    ignored.
+ *  - Kernel-targeted data buffers, accept_addr and timeout_ts are owned by
+ *    the ring, not the caller's stack.  wait_op() reaps the operation and any
+ *    timeout/cancel requests before returning.  On timeout it submits
+ *    IORING_OP_ASYNC_CANCEL, retries transient cancel results, and waits for
+ *    the target's CQE.  If cancel is unsupported (EINVAL/ENOSYS/EOPNOTSUPP)
+ *    or the ring fails while a request is still pending, the ring and its
+ *    kernel-referenced allocations are abandoned/leaked intentionally rather
+ *    than freed under a pending kernel request.
+ *  - Socket fd lookup and request submission happen under profile->sock_mutex
+ *    (the same lock close_socket() uses), so the fd cannot be closed and
+ *    reused between lookup and submission.  Waiting happens outside the lock
+ *    so shutdown() can wake a pending request.
+ *  - EINTR/EAGAIN are retried; partial writes are advanced and retried;
+ *    connection EOF (0 bytes) maps to SWITCH_STATUS_FALSE; timeouts return
+ *    SWITCH_STATUS_TIMEOUT.
+ *  - <linux/io_uring.h> availability is probed with __has_include and the
+ *    required opcodes (including ASYNC_CANCEL) are verified at ring creation
+ *    via IORING_REGISTER_PROBE.  If the header is missing, setup/probe fails,
+ *    or an opcode is rejected (EINVAL/ENOSYS/EOPNOTSUPP), io_uring is disabled
+ *    and the listener falls back to the original APR/switch_socket path.  The
+ *    traditional path is also the default when the toggle is off or on
+ *    non-Linux builds.
+ */
+#if defined(__linux__)
+# if defined(__has_include)
+#  if __has_include(<linux/io_uring.h>)
+#   include <linux/io_uring.h>
+#   define SKINNY_HAVE_IO_URING 1
+#  endif
+# else
+#  include <linux/io_uring.h>
+#  define SKINNY_HAVE_IO_URING 1
+# endif
+#endif
+
+#if defined(SKINNY_HAVE_IO_URING)
+
+#include <errno.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <string.h>
+#include <time.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#ifndef IORING_ENTER_GETEVENTS
+#define IORING_ENTER_GETEVENTS (1U << 0)
+#endif
+#ifndef IORING_FEAT_SINGLE_MMAP
+#define IORING_FEAT_SINGLE_MMAP (1U << 0)
+#endif
+#ifndef IORING_OP_TIMEOUT
+#define IORING_OP_TIMEOUT 11
+#endif
+#ifndef IORING_OP_ACCEPT
+#define IORING_OP_ACCEPT 13
+#endif
+#ifndef IORING_OP_ASYNC_CANCEL
+#define IORING_OP_ASYNC_CANCEL 14
+#endif
+#ifndef IORING_OP_SEND
+#define IORING_OP_SEND 26
+#endif
+#ifndef IORING_OP_RECV
+#define IORING_OP_RECV 27
+#endif
+#ifndef IORING_REGISTER_PROBE
+#define IORING_REGISTER_PROBE 8
+#endif
+#ifndef IO_URING_OP_SUPPORTED
+#define IO_URING_OP_SUPPORTED (1U << 0)
+#endif
+
+#define SKINNY_URING_ENTRIES 64
+#define SKINNY_URING_PROBE_OPS 64
+
+struct skinny_uring_probe_op {
+	uint8_t op;
+	uint8_t resv;
+	uint16_t flags;
+	uint32_t resv2;
+};
+
+struct skinny_uring_probe {
+	uint8_t last_op;
+	uint8_t ops_len;
+	uint16_t resv;
+	uint32_t resv2[3];
+	struct skinny_uring_probe_op ops[SKINNY_URING_PROBE_OPS];
+};
+
+struct skinny_io_uring {
+	int fd;
+	unsigned entries;
+	unsigned *sq_head;
+	unsigned *sq_tail;
+	unsigned *sq_mask;
+	unsigned *sq_array;
+	struct io_uring_sqe *sqes;
+	unsigned *cq_head;
+	unsigned *cq_tail;
+	unsigned *cq_mask;
+	struct io_uring_cqe *cqes;
+	void *sq_ring;
+	void *cq_ring;
+	void *sqes_mem;
+	size_t sq_ring_sz;
+	size_t cq_ring_sz;
+	size_t sqes_mem_sz;
+	unsigned sq_tail_local;
+	uint64_t next_ud;
+	int broken;
+	int leaked;
+	char *stage_buf;
+	size_t stage_cap;
+	struct timespec timeout_ts;
+	struct sockaddr_storage accept_addr;
+	socklen_t accept_addrlen;
+};
+
+static int skinny_uring_unsupported;
+
+static int skinny_uring_is_disabled(void)
+{
+	return __atomic_load_n(&skinny_uring_unsupported, __ATOMIC_ACQUIRE);
+}
+
+static void skinny_uring_disable_available(const char *reason)
+{
+	int expected = 0;
+
+	if (__atomic_compare_exchange_n(&skinny_uring_unsupported, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+				"skinny: io_uring unavailable (%s); falling back to traditional socket IO\n",
+				reason ? reason : "unsupported");
+	}
+}
+
+static uint64_t skinny_uring_next_ud(struct skinny_io_uring *r)
+{
+	uint64_t ud;
+
+	do {
+		ud = ++r->next_ud;
+	} while (ud == 0);
+	return ud;
+}
+
+static int skinny_uring_enter(struct skinny_io_uring *r, unsigned submit, unsigned min_complete)
+{
+	unsigned flags = min_complete ? IORING_ENTER_GETEVENTS : 0;
+	unsigned pending = submit;
+	long ret;
+
+	if (!r || r->fd < 0) {
+		return -1;
+	}
+	if (submit) {
+		atomic_store_explicit((_Atomic unsigned *) r->sq_tail, r->sq_tail_local, memory_order_release);
+	}
+	for (;;) {
+		ret = syscall(__NR_io_uring_enter, r->fd, pending, min_complete, flags, NULL, 0);
+		if (ret >= 0) {
+			return (int) ret;
+		}
+		if (errno == EINTR || errno == EAGAIN) {
+			if (pending) {
+				unsigned head = atomic_load_explicit((_Atomic unsigned *) r->sq_head, memory_order_acquire);
+				/* If the kernel already consumed the SQE, retry only the wait. */
+				pending = (head == r->sq_tail_local) ? 0 : 1;
+			}
+			continue;
+		}
+		if (errno == EBUSY) {
+			switch_yield(1000);
+			continue;
+		}
+		return -1;
+	}
+}
+
+static int skinny_uring_probe(int fd)
+{
+#ifdef __NR_io_uring_register
+	static const unsigned char required[] = {
+		IORING_OP_TIMEOUT,
+		IORING_OP_ACCEPT,
+		IORING_OP_ASYNC_CANCEL,
+		IORING_OP_SEND,
+		IORING_OP_RECV
+	};
+	struct skinny_uring_probe *probe;
+	long ret;
+	size_t i;
+
+	probe = calloc(1, sizeof(*probe));
+	if (!probe) {
+		return 0;
+	}
+	do {
+		ret = syscall(__NR_io_uring_register, fd, IORING_REGISTER_PROBE, probe, SKINNY_URING_PROBE_OPS);
+	} while (ret < 0 && errno == EINTR);
+	if (ret < 0) {
+		free(probe);
+		return 0;
+	}
+	for (i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
+		unsigned op = required[i];
+		if (op >= probe->ops_len || op > probe->last_op || !(probe->ops[op].flags & IO_URING_OP_SUPPORTED)) {
+			free(probe);
+			return 0;
+		}
+	}
+	free(probe);
+	return 1;
+#else
+	(void) fd;
+	return 1;
+#endif
+}
+
+static struct skinny_io_uring *skinny_uring_create(void)
+{
+	struct skinny_io_uring *r;
+	struct io_uring_params p;
+	size_t sq_sz, cq_sz;
+	int fd;
+
+	r = calloc(1, sizeof(*r));
+	if (!r) {
+		return NULL;
+	}
+	r->fd = -1;
+	memset(&p, 0, sizeof(p));
+	fd = (int) syscall(__NR_io_uring_setup, SKINNY_URING_ENTRIES, &p);
+	if (fd < 0) {
+		free(r);
+		return NULL;
+	}
+	r->entries = p.sq_entries;
+	sq_sz = p.sq_off.array + p.sq_entries * sizeof(unsigned);
+	cq_sz = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
+	if (p.features & IORING_FEAT_SINGLE_MMAP) {
+		if (cq_sz > sq_sz) {
+			sq_sz = cq_sz;
+		}
+	}
+	r->sq_ring_sz = sq_sz;
+	r->cq_ring_sz = cq_sz;
+	r->sq_ring = mmap(NULL, sq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQ_RING);
+	if (r->sq_ring == MAP_FAILED) {
+		r->sq_ring = NULL;
+		goto fail;
+	}
+	if (p.features & IORING_FEAT_SINGLE_MMAP) {
+		r->cq_ring = r->sq_ring;
+	} else {
+		r->cq_ring = mmap(NULL, cq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_CQ_RING);
+		if (r->cq_ring == MAP_FAILED) {
+			r->cq_ring = NULL;
+			goto fail;
+		}
+	}
+	r->sqes_mem_sz = p.sq_entries * sizeof(struct io_uring_sqe);
+	r->sqes_mem = mmap(NULL, r->sqes_mem_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES);
+	if (r->sqes_mem == MAP_FAILED) {
+		r->sqes_mem = NULL;
+		goto fail;
+	}
+	r->sq_head = (unsigned *) ((char *) r->sq_ring + p.sq_off.head);
+	r->sq_tail = (unsigned *) ((char *) r->sq_ring + p.sq_off.tail);
+	r->sq_mask = (unsigned *) ((char *) r->sq_ring + p.sq_off.ring_mask);
+	r->sq_array = (unsigned *) ((char *) r->sq_ring + p.sq_off.array);
+	r->sqes = (struct io_uring_sqe *) r->sqes_mem;
+	r->cq_head = (unsigned *) ((char *) r->cq_ring + p.cq_off.head);
+	r->cq_tail = (unsigned *) ((char *) r->cq_ring + p.cq_off.tail);
+	r->cq_mask = (unsigned *) ((char *) r->cq_ring + p.cq_off.ring_mask);
+	r->cqes = (struct io_uring_cqe *) ((char *) r->cq_ring + p.cq_off.cqes);
+	if (!skinny_uring_probe(fd)) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+				"skinny: required io_uring opcodes unsupported; disabling io_uring\n");
+		goto fail;
+	}
+	r->fd = fd;
+	return r;
+
+fail:
+	if (r->sqes_mem) {
+		munmap(r->sqes_mem, r->sqes_mem_sz);
+	}
+	if (r->cq_ring && r->cq_ring != r->sq_ring) {
+		munmap(r->cq_ring, r->cq_ring_sz);
+	}
+	if (r->sq_ring) {
+		munmap(r->sq_ring, r->sq_ring_sz);
+	}
+	close(fd);
+	free(r);
+	return NULL;
+}
+
+static void skinny_uring_destroy(struct skinny_io_uring *r)
+{
+	if (!r) {
+		return;
+	}
+	if (r->leaked) {
+		/* Pending kernel requests may still reference the ring mappings,
+		 * timeout_ts, accept_addr or stage_buf.  Leak them intentionally. */
+		return;
+	}
+	free(r->stage_buf);
+	r->stage_buf = NULL;
+	if (r->sqes_mem) {
+		munmap(r->sqes_mem, r->sqes_mem_sz);
+	}
+	if (r->cq_ring && r->cq_ring != r->sq_ring) {
+		munmap(r->cq_ring, r->cq_ring_sz);
+	}
+	if (r->sq_ring) {
+		munmap(r->sq_ring, r->sq_ring_sz);
+	}
+	if (r->fd >= 0) {
+		close(r->fd);
+		r->fd = -1;
+	}
+	free(r);
+}
+
+/* Fatal ring error with possible in-flight requests: do not close the ring or
+ * free any kernel-referenced allocation (mappings, timeout_ts, accept_addr,
+ * stage_buf).  Mark the ring broken so callers fall back or fail, and let
+ * destroy() leak the ring intentionally. */
+static void skinny_uring_abandon(struct skinny_io_uring *r, const char *reason)
+{
+	if (!r) {
+		return;
+	}
+	if (!r->leaked) {
+		r->leaked = 1;
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+				"skinny: abandoning io_uring ring (%s); leaking ring state to keep pending requests valid\n",
+				reason ? reason : "fatal ring error");
+	}
+	r->broken = 1;
+}
+
+static void skinny_uring_kill(struct skinny_io_uring *r)
+{
+	skinny_uring_abandon(r, "fatal ring error");
+}
+
+static int skinny_uring_peek_cqe(struct skinny_io_uring *r, struct io_uring_cqe *out)
+{
+	unsigned head, tail;
+
+	head = atomic_load_explicit((_Atomic unsigned *) r->cq_head, memory_order_acquire);
+	tail = atomic_load_explicit((_Atomic unsigned *) r->cq_tail, memory_order_acquire);
+	if (head == tail) {
+		return 0;
+	}
+	*out = r->cqes[head & *r->cq_mask];
+	return 1;
+}
+
+static void skinny_uring_cqe_advance(struct skinny_io_uring *r)
+{
+	unsigned head;
+
+	head = atomic_load_explicit((_Atomic unsigned *) r->cq_head, memory_order_relaxed);
+	atomic_store_explicit((_Atomic unsigned *) r->cq_head, head + 1, memory_order_release);
+}
+
+static struct io_uring_sqe *skinny_uring_get_sqe(struct skinny_io_uring *r)
+{
+	unsigned head, tail, idx;
+
+	if (!r || r->fd < 0 || r->broken) {
+		return NULL;
+	}
+	head = atomic_load_explicit((_Atomic unsigned *) r->sq_head, memory_order_acquire);
+	if (r->sq_tail_local - head >= r->entries) {
+		if (skinny_uring_enter(r, 0, 0) < 0) {
+			r->broken = 1;
+			return NULL;
+		}
+		head = atomic_load_explicit((_Atomic unsigned *) r->sq_head, memory_order_acquire);
+		if (r->sq_tail_local - head >= r->entries) {
+			return NULL;
+		}
+	}
+	tail = r->sq_tail_local;
+	idx = tail & *r->sq_mask;
+	r->sq_array[idx] = idx;
+	r->sq_tail_local = tail + 1;
+	memset(&r->sqes[idx], 0, sizeof(r->sqes[idx]));
+	return &r->sqes[idx];
+}
+
+static int skinny_uring_submit_sqe(struct skinny_io_uring *r, struct io_uring_sqe *sqe)
+{
+	unsigned tail_before;
+	unsigned head;
+	long ret;
+
+	(void) sqe;
+	if (!r || r->broken || r->fd < 0) {
+		return -1;
+	}
+	tail_before = r->sq_tail_local - 1;
+	atomic_store_explicit((_Atomic unsigned *) r->sq_tail, r->sq_tail_local, memory_order_release);
+	for (;;) {
+		ret = syscall(__NR_io_uring_enter, r->fd, 1, 0, 0, NULL, 0);
+		if (ret >= 0) {
+			return 0;
+		}
+		if (errno == EINTR) {
+			continue;
+		}
+		if (errno == EAGAIN || errno == EBUSY) {
+			switch_yield(1000);
+			continue;
+		}
+		break;
+	}
+	/*
+	 * Submission failed.  If the kernel did not consume the SQE, withdraw it
+	 * from the SQ ring so a later submission cannot use the caller's buffer
+	 * after this function returns.  If it was consumed, mark the ring broken
+	 * and refuse further use.
+	 */
+	head = atomic_load_explicit((_Atomic unsigned *) r->sq_head, memory_order_acquire);
+	if (head == tail_before) {
+		r->sq_tail_local = tail_before;
+		atomic_store_explicit((_Atomic unsigned *) r->sq_tail, r->sq_tail_local, memory_order_release);
+	} else {
+		/* The kernel may already own the SQE and its buffer; never let the
+		   ring be unmapped/freed from under it. */
+		skinny_uring_abandon(r, "submit completion state unknown");
+	}
+	return -1;
+}
+
+/* All kernel-touched buffers are owned by the ring.  If the ring has to be
+ * abandoned because a request cannot be cancelled/reaped, these allocations
+ * are leaked together with the ring instead of being freed under the kernel. */
+static int skinny_uring_stage(struct skinny_io_uring *r, const void *src, switch_size_t len)
+{
+	char *nb;
+
+	if (!r || r->broken || r->leaked) {
+		return -1;
+	}
+	if (len > 0x7fffffffU) {
+		len = 0x7fffffffU;
+	}
+	if (len == 0) {
+		return 0;
+	}
+	if (r->stage_cap < len) {
+		nb = realloc(r->stage_buf, len);
+		if (!nb) {
+			return -1;
+		}
+		r->stage_buf = nb;
+		r->stage_cap = len;
+	}
+	if (src) {
+		memcpy(r->stage_buf, src, len);
+	}
+	return 0;
+}
+
+static int skinny_uring_submit_read(struct skinny_io_uring *r, int fd, void *buf, switch_size_t len, uint64_t *ud_out)
+{
+	struct io_uring_sqe *sqe;
+	uint64_t ud;
+
+	(void) buf;
+	if (skinny_uring_stage(r, NULL, len) != 0) {
+		return -1;
+	}
+	sqe = skinny_uring_get_sqe(r);
+	if (!sqe) {
+		return -1;
+	}
+	ud = skinny_uring_next_ud(r);
+	if (len > 0x7fffffffU) {
+		len = 0x7fffffffU;
+	}
+	sqe->opcode = IORING_OP_RECV;
+	sqe->fd = fd;
+	sqe->addr = (uint64_t) (uintptr_t) r->stage_buf;
+	sqe->len = (uint32_t) len;
+	sqe->msg_flags = 0;
+	sqe->user_data = ud;
+	if (skinny_uring_submit_sqe(r, sqe) != 0) {
+		return -1;
+	}
+	*ud_out = ud;
+	return 0;
+}
+
+static int skinny_uring_submit_write(struct skinny_io_uring *r, int fd, const void *buf, switch_size_t len, uint64_t *ud_out)
+{
+	struct io_uring_sqe *sqe;
+	uint64_t ud;
+
+	if (skinny_uring_stage(r, buf, len) != 0) {
+		return -1;
+	}
+	sqe = skinny_uring_get_sqe(r);
+	if (!sqe) {
+		return -1;
+	}
+	ud = skinny_uring_next_ud(r);
+	if (len > 0x7fffffffU) {
+		len = 0x7fffffffU;
+	}
+	sqe->opcode = IORING_OP_SEND;
+	sqe->fd = fd;
+	sqe->addr = (uint64_t) (uintptr_t) r->stage_buf;
+	sqe->len = (uint32_t) len;
+	sqe->msg_flags = 0;
+	sqe->user_data = ud;
+	if (skinny_uring_submit_sqe(r, sqe) != 0) {
+		return -1;
+	}
+	*ud_out = ud;
+	return 0;
+}
+
+static int skinny_uring_submit_accept(struct skinny_io_uring *r, int fd, uint64_t *ud_out)
+{
+	struct io_uring_sqe *sqe;
+	uint64_t ud;
+
+	sqe = skinny_uring_get_sqe(r);
+	if (!sqe) {
+		return -1;
+	}
+	ud = skinny_uring_next_ud(r);
+	memset(&r->accept_addr, 0, sizeof(r->accept_addr));
+	r->accept_addrlen = sizeof(r->accept_addr);
+	sqe->opcode = IORING_OP_ACCEPT;
+	sqe->fd = fd;
+	sqe->addr = (uint64_t) (uintptr_t) &r->accept_addr;
+	sqe->off = (uint64_t) (uintptr_t) &r->accept_addrlen; /* addr2/addrlen pointer */
+	sqe->accept_flags = 0;
+	sqe->user_data = ud;
+	if (skinny_uring_submit_sqe(r, sqe) != 0) {
+		return -1;
+	}
+	*ud_out = ud;
+	return 0;
+}
+
+static int skinny_uring_submit_timeout(struct skinny_io_uring *r, int timeout_ms, uint64_t *ud_out)
+{
+	struct io_uring_sqe *sqe;
+	uint64_t ud;
+
+	sqe = skinny_uring_get_sqe(r);
+	if (!sqe) {
+		return -1;
+	}
+	ud = skinny_uring_next_ud(r);
+	r->timeout_ts.tv_sec = timeout_ms / 1000;
+	r->timeout_ts.tv_nsec = (int64_t) (timeout_ms % 1000) * 1000000LL;
+	sqe->opcode = IORING_OP_TIMEOUT;
+	sqe->fd = -1;
+	sqe->addr = (uint64_t) (uintptr_t) &r->timeout_ts;
+	sqe->len = 1;
+	sqe->off = 1; /* count: complete after one timeout */
+	sqe->timeout_flags = 0;
+	sqe->user_data = ud;
+	if (skinny_uring_submit_sqe(r, sqe) != 0) {
+		return -1;
+	}
+	*ud_out = ud;
+	return 0;
+}
+
+static int skinny_uring_submit_cancel(struct skinny_io_uring *r, uint64_t target_ud, uint64_t *ud_out)
+{
+	struct io_uring_sqe *sqe;
+	uint64_t ud;
+
+	sqe = skinny_uring_get_sqe(r);
+	if (!sqe) {
+		return -1;
+	}
+	ud = skinny_uring_next_ud(r);
+	sqe->opcode = IORING_OP_ASYNC_CANCEL;
+	sqe->fd = -1;
+	sqe->addr = target_ud;
+	sqe->cancel_flags = 0;
+	sqe->user_data = ud;
+	if (skinny_uring_submit_sqe(r, sqe) != 0) {
+		return -1;
+	}
+	*ud_out = ud;
+	return 0;
+}
+
+static int skinny_uring_wait_any(struct skinny_io_uring *r)
+{
+	struct io_uring_cqe cqe;
+	long ret;
+
+	if (!r || r->fd < 0) {
+		return -1;
+	}
+	if (skinny_uring_peek_cqe(r, &cqe)) {
+		return 0;
+	}
+	for (;;) {
+		ret = syscall(__NR_io_uring_enter, r->fd, 0, 1, IORING_ENTER_GETEVENTS, NULL, 0);
+		if (ret >= 0) {
+			if (skinny_uring_peek_cqe(r, &cqe)) {
+				return 0;
+			}
+			continue;
+		}
+		if (errno == EINTR) {
+			continue;
+		}
+		if (errno == EAGAIN) {
+			switch_yield(1000);
+			continue;
+		}
+		return -1;
+	}
+}
+
+/*
+ * Wait for op_ud.  Optionally arm a relative timeout that cancels the pending
+ * operation.  On the normal path both the operation and any timeout/cancel
+ * requests are reaped before returning.  If the kernel rejects async cancel
+ * (EINVAL/ENOSYS/EOPNOTSUPP) or a fatal ring error occurs while a request is
+ * still pending, the ring is abandoned (intentionally leaked) so the kernel
+ * never touches freed stage buffers, accept_addr or timeout_ts.
+ * Returns 0 on completion (including timeout, flagged via *out_timed_out) or
+ * -1 on a fatal ring error.
+ */
+static int skinny_uring_wait_op(struct skinny_io_uring *r, uint64_t op_ud, int timeout_ms, int *out_res, int *out_timed_out)
+{
+	struct io_uring_cqe cqe;
+	uint64_t timeout_ud = 0;
+	uint64_t cancel_ud = 0;
+	uint64_t cancel_target = 0;
+	int timeout_armed = 0;
+	int have_op = 0;
+	int op_res = 0;
+	int have_timeout = 0;
+	int timeout_res = 0;
+	int cancel_kind = 0; /* 1 = canceling timeout, 2 = canceling operation */
+	int cancel_state = 0; /* 0 = submit pending/retry, 1 = in flight, 2 = completed */
+	int cancel_retries = 0;
+	int cancel_submit_tries = 0;
+
+	*out_res = 0;
+	*out_timed_out = 0;
+
+	if (timeout_ms > 0) {
+		if (skinny_uring_submit_timeout(r, timeout_ms, &timeout_ud) != 0) {
+			skinny_uring_abandon(r, "timeout submission failed");
+			return -1;
+		}
+		timeout_armed = 1;
+	}
+
+	for (;;) {
+		while (skinny_uring_peek_cqe(r, &cqe)) {
+			uint64_t ud = cqe.user_data;
+			int res = cqe.res;
+
+			skinny_uring_cqe_advance(r);
+			if (ud == op_ud) {
+				have_op = 1;
+				op_res = res;
+			} else if (timeout_armed && ud == timeout_ud) {
+				have_timeout = 1;
+				timeout_res = res;
+			} else if (cancel_state == 1 && ud == cancel_ud) {
+				cancel_state = 2;
+				if (res == -EINVAL || res == -ENOSYS || res == -EOPNOTSUPP) {
+					/* Cancel is unsupported.  If the main operation already
+					 * completed, only the timeout request remains pending and
+					 * references r->timeout_ts; leak the ring so it stays valid
+					 * while still returning the operation result. */
+					if (cancel_kind == 1 && have_op) {
+						skinny_uring_abandon(r, "async cancel unsupported");
+						*out_res = op_res;
+						return 0;
+					}
+					skinny_uring_abandon(r, "async cancel unsupported");
+					return -1;
+				}
+				if (res == -EINTR || res == -EAGAIN || res == -EBUSY) {
+					if (++cancel_retries > 16) {
+						skinny_uring_abandon(r, "async cancel retries exhausted");
+						return -1;
+					}
+					cancel_state = 0; /* retry submission */
+				} else if (res < 0 && res != -ENOENT && res != -EALREADY) {
+					/* Unexpected cancel failure: unless both target(s) were
+					 * already reaped, do not free ring-referenced state. */
+					if (!((cancel_kind == 2 && have_op) || (cancel_kind == 1 && have_op && have_timeout))) {
+						skinny_uring_abandon(r, "async cancel failed");
+						return -1;
+					}
+				}
+				/* res >= 0, -ENOENT or -EALREADY: keep waiting for the target CQE. */
+			}
+			/* Ignore stale completions from earlier generations. */
+		}
+
+		if (cancel_kind == 2) {
+			if (have_op && cancel_state != 1) {
+				*out_res = op_res;
+				*out_timed_out = (op_res == -ECANCELED) ? 1 : 0;
+				return 0;
+			}
+		} else if (cancel_kind == 1) {
+			if (have_op && have_timeout && cancel_state != 1) {
+				*out_res = op_res;
+				return 0;
+			}
+		} else if (have_op && (!timeout_armed || have_timeout)) {
+			/* Completed concurrently without a cancellation request. */
+			*out_res = op_res;
+			return 0;
+		} else if (have_op) {
+			/* Operation won the race: cancel and reap the timeout request. */
+			cancel_kind = 1;
+			cancel_target = timeout_ud;
+			cancel_state = 0;
+		} else if (have_timeout) {
+			if (timeout_res != -ETIME) {
+				/* Timeout opcode rejected/failed while the main request is
+				   still pending: abandon the ring instead of freeing its
+				   kernel-referenced state. */
+				skinny_uring_abandon(r, "timeout opcode failed");
+				return -1;
+			}
+			/* Timeout expired: cancel the operation and wait for its CQE. */
+			cancel_kind = 2;
+			cancel_target = op_ud;
+			cancel_state = 0;
+		}
+
+		if (cancel_kind && cancel_state == 0) {
+			if (skinny_uring_submit_cancel(r, cancel_target, &cancel_ud) == 0) {
+				cancel_state = 1;
+				cancel_submit_tries = 0;
+			} else if (r->broken || r->leaked) {
+				skinny_uring_abandon(r, "cancel submission failed");
+				return -1;
+			} else if (++cancel_submit_tries >= 8) {
+				skinny_uring_abandon(r, "cancel submission retries exhausted");
+				return -1;
+			} else {
+				switch_yield(1000);
+				continue;
+			}
+		}
+
+		if (skinny_uring_wait_any(r) != 0) {
+			skinny_uring_abandon(r, "ring wait failed");
+			return -1;
+		}
+	}
+}
+
+static void skinny_uring_prepare_traditional(listener_t *listener)
+{
+	if (!listener || !listener->profile || !listener->sock || listener->io_traditional_ready) {
+		return;
+	}
+	switch_mutex_lock(listener->profile->sock_mutex);
+	if (listener->sock && !listener->io_traditional_ready) {
+		if (listener->profile->non_blocking) {
+			switch_socket_opt_set(listener->sock, SWITCH_SO_NONBLOCK, TRUE);
+		} else {
+			switch_socket_opt_set(listener->sock, SWITCH_SO_NONBLOCK, FALSE);
+		}
+		/* 200 ms matches the previous per-listener timeout. */
+		switch_socket_timeout_set(listener->sock, 200000);
+		listener->io_traditional_ready = 1;
+	}
+	switch_mutex_unlock(listener->profile->sock_mutex);
+}
+
+static void skinny_uring_fallback(listener_t *listener, const char *reason)
+{
+	if (!listener) {
+		return;
+	}
+	skinny_uring_disable_available(reason);
+	if (listener->io_ring) {
+		skinny_uring_destroy(listener->io_ring);
+		listener->io_ring = NULL;
+	}
+	skinny_uring_prepare_traditional(listener);
+}
+
+static switch_status_t skinny_uring_recv(listener_t *listener, char *buf, switch_size_t want, switch_size_t *got)
+{
+	struct skinny_io_uring *ring = listener->io_ring;
+	uint64_t op_ud = 0;
+	int fd = -1;
+	int submitted = 0;
+	int res = 0;
+	int timed_out = 0;
+	int err;
+
+	*got = 0;
+	if (!ring || ring->broken || !listener->profile) {
+		return SWITCH_STATUS_NOTIMPL;
+	}
+	switch_mutex_lock(listener->profile->sock_mutex);
+	if (listener->sock) {
+		fd = switch_socket_fd_get(listener->sock);
+		if (fd >= 0) {
+			submitted = (skinny_uring_submit_read(ring, fd, buf, want, &op_ud) == 0);
+		}
+	}
+	switch_mutex_unlock(listener->profile->sock_mutex);
+	if (!submitted) {
+		return SWITCH_STATUS_NOTIMPL;
+	}
+	if (skinny_uring_wait_op(ring, op_ud, 200, &res, &timed_out) != 0) {
+		skinny_uring_kill(ring);
+		skinny_uring_disable_available("read ring failure");
+		return SWITCH_STATUS_FALSE;
+	}
+	if (timed_out) {
+		return SWITCH_STATUS_TIMEOUT;
+	}
+	if (res > 0) {
+		switch_size_t n = (switch_size_t) res;
+		if (n > want) {
+			n = want;
+		}
+		if (n && ring->stage_buf) {
+			memcpy(buf, ring->stage_buf, n);
+		}
+		*got = n;
+		return SWITCH_STATUS_SUCCESS;
+	}
+	if (res == 0) {
+		/* Peer closed the connection (same as APR_EOF in the traditional path). */
+		return SWITCH_STATUS_FALSE;
+	}
+	err = -res;
+	if (err == EINVAL || err == ENOSYS || err == EOPNOTSUPP) {
+		return SWITCH_STATUS_NOTIMPL;
+	}
+	if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR) {
+		return SWITCH_STATUS_BREAK;
+	}
+	return (switch_status_t) err;
+}
+
+static switch_status_t skinny_uring_accept_op(skinny_profile_t *profile, struct skinny_io_uring *ring,
+		int timeout_ms, switch_os_socket_t *out_fd, int *out_err)
+{
+	uint64_t op_ud = 0;
+	int fd = -1;
+	int submitted = 0;
+	int res = 0;
+	int timed_out = 0;
+	int err;
+
+	*out_err = 0;
+	if (!ring || ring->broken || !profile) {
+		return SWITCH_STATUS_NOTIMPL;
+	}
+	if (!profile->sock) {
+		return SWITCH_STATUS_FALSE;
+	}
+	switch_mutex_lock(profile->sock_mutex);
+	if (profile->sock) {
+		fd = switch_socket_fd_get(profile->sock);
+		if (fd >= 0) {
+			submitted = (skinny_uring_submit_accept(ring, fd, &op_ud) == 0);
+		}
+	}
+	switch_mutex_unlock(profile->sock_mutex);
+	if (!submitted) {
+		if (!profile->sock) {
+			return SWITCH_STATUS_FALSE;
+		}
+		return SWITCH_STATUS_NOTIMPL;
+	}
+	if (skinny_uring_wait_op(ring, op_ud, timeout_ms, &res, &timed_out) != 0) {
+		skinny_uring_kill(ring);
+		return SWITCH_STATUS_NOTIMPL;
+	}
+	if (timed_out) {
+		return SWITCH_STATUS_TIMEOUT;
+	}
+	if (res >= 0) {
+		*out_fd = (switch_os_socket_t) res;
+		return SWITCH_STATUS_SUCCESS;
+	}
+	err = -res;
+	if (err == EINVAL || err == ENOSYS || err == EOPNOTSUPP) {
+		return SWITCH_STATUS_NOTIMPL;
+	}
+	*out_err = err;
+	return SWITCH_STATUS_GENERR;
+}
+
+static void skinny_format_sockaddr(const struct sockaddr_storage *ss, char *ip, switch_size_t ip_len, switch_port_t *port)
+{
+	*port = 0;
+	if (!ip || !ip_len) {
+		return;
+	}
+	ip[0] = '\0';
+	if (ss->ss_family == AF_INET) {
+		const struct sockaddr_in *sin = (const struct sockaddr_in *) ss;
+		inet_ntop(AF_INET, &sin->sin_addr, ip, (socklen_t) ip_len);
+		*port = (switch_port_t) ntohs(sin->sin_port);
+	} else if (ss->ss_family == AF_INET6) {
+		const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *) ss;
+		inet_ntop(AF_INET6, &sin6->sin6_addr, ip, (socklen_t) ip_len);
+		*port = (switch_port_t) ntohs(sin6->sin6_port);
+	}
+}
+
+#endif /* defined(SKINNY_HAVE_IO_URING) */
+
+switch_status_t skinny_socket_recv(listener_t *listener, char *buf, switch_size_t *len)
+{
+	switch_size_t want;
+
+	if (!listener || !buf || !len) {
+		return SWITCH_STATUS_GENERR;
+	}
+	want = *len;
+	*len = 0;
+	if (want == 0) {
+		return SWITCH_STATUS_SUCCESS;
+	}
+#if defined(SKINNY_HAVE_IO_URING)
+	if (listener->io_ring && !skinny_uring_is_disabled()) {
+		switch_size_t got = 0;
+		switch_status_t st = skinny_uring_recv(listener, buf, want, &got);
+
+		if (st != SWITCH_STATUS_NOTIMPL) {
+			*len = got;
+			return st;
+		}
+		if (listener->io_ring && (listener->io_ring->broken || listener->io_ring->leaked)) {
+			/* Fatal ring error after submission: do not fall back to a second
+			 * reader on a socket that may still have a pending request, and do
+			 * not destroy a leaked ring that pending requests may reference. */
+			skinny_uring_disable_available("read ring error");
+			skinny_uring_destroy(listener->io_ring);
+			listener->io_ring = NULL;
+			return SWITCH_STATUS_FALSE;
+		}
+		skinny_uring_fallback(listener, "read unsupported");
+	}
+	skinny_uring_prepare_traditional(listener);
+#endif
+	if (!listener->sock) {
+		return SWITCH_STATUS_FALSE;
+	}
+	return switch_socket_recv(listener->sock, buf, len);
+}
+
+switch_status_t skinny_socket_send(listener_t *listener, const char *buf, switch_size_t *len)
+{
+	switch_size_t total;
+	switch_status_t status = SWITCH_STATUS_SUCCESS;
+	int send_locked = 0;
+#if defined(SKINNY_HAVE_IO_URING)
+	switch_size_t sent = 0;
+#endif
+
+	if (!listener || !buf || !len) {
+		return SWITCH_STATUS_GENERR;
+	}
+	total = *len;
+	if (total == 0) {
+		return SWITCH_STATUS_SUCCESS;
+	}
+
+	/* Serialize all writes to the listener socket, including the traditional
+	 * fallback path, so PDUs from concurrent senders cannot interleave. */
+	if (listener->send_mutex) {
+		switch_mutex_lock(listener->send_mutex);
+		send_locked = 1;
+	}
+
+#if defined(SKINNY_HAVE_IO_URING)
+	if (listener->send_mutex && listener->io_ring && !skinny_uring_is_disabled()) {
+		int fallback = __atomic_load_n(&listener->send_ring_failed, __ATOMIC_ACQUIRE) ? 1 : 0;
+		int disable_uring = 0;
+
+		if (!fallback) {
+			int has_sock;
+			switch_mutex_lock(listener->profile->sock_mutex);
+			has_sock = (listener->sock != NULL);
+			switch_mutex_unlock(listener->profile->sock_mutex);
+			if (!has_sock) {
+				status = SWITCH_STATUS_FALSE;
+				*len = 0;
+				goto unlock_send;
+			}
+			if (!listener->send_ring && !listener->send_ring_failed) {
+				listener->send_ring = skinny_uring_create();
+				if (!listener->send_ring) {
+					listener->send_ring_failed = 1;
+				}
+			}
+			if (!listener->send_ring) {
+				fallback = 1;
+			}
+		}
+		if (!fallback) {
+			while (sent < total) {
+				uint64_t op_ud = 0;
+				int fd = -1;
+				int submitted = 0;
+				int res = 0;
+				int timed_out = 0;
+				int err;
+
+				switch_mutex_lock(listener->profile->sock_mutex);
+				if (listener->sock) {
+					fd = switch_socket_fd_get(listener->sock);
+					if (fd >= 0) {
+						submitted = (skinny_uring_submit_write(listener->send_ring, fd, buf + sent,
+									total - sent, &op_ud) == 0);
+					}
+				}
+				switch_mutex_unlock(listener->profile->sock_mutex);
+				if (!listener->sock) {
+					status = SWITCH_STATUS_FALSE;
+					break;
+				}
+				if (!submitted) {
+					if (listener->send_ring->broken) {
+						skinny_uring_kill(listener->send_ring);
+						status = SWITCH_STATUS_FALSE;
+					} else if (sent == 0) {
+						fallback = 1;
+					} else {
+						status = SWITCH_STATUS_FALSE;
+					}
+					disable_uring = 1;
+					break;
+				}
+				if (skinny_uring_wait_op(listener->send_ring, op_ud, 200, &res, &timed_out) != 0) {
+					skinny_uring_kill(listener->send_ring);
+					status = SWITCH_STATUS_FALSE;
+					disable_uring = 1;
+					break;
+				}
+				if (timed_out) {
+					status = SWITCH_STATUS_TIMEOUT;
+					break;
+				}
+				if (res > 0) {
+					sent += (switch_size_t) res;
+					continue;
+				}
+				if (res == 0) {
+					status = SWITCH_STATUS_FALSE;
+					break;
+				}
+				err = -res;
+				if (err == EINVAL || err == ENOSYS || err == EOPNOTSUPP) {
+					if (sent == 0) {
+						fallback = 1;
+					} else {
+						status = SWITCH_STATUS_FALSE;
+					}
+					disable_uring = 1;
+					break;
+				}
+				if (err == EINTR) {
+					continue;
+				}
+				if (err == EAGAIN || err == EWOULDBLOCK) {
+					switch_yield(10000);
+					continue;
+				}
+				status = (switch_status_t) err;
+				break;
+			}
+			if (fallback || disable_uring) {
+				if (listener->send_ring) {
+					skinny_uring_destroy(listener->send_ring);
+					listener->send_ring = NULL;
+				}
+				listener->send_ring_failed = 1;
+			}
+		}
+		if (disable_uring) {
+			skinny_uring_disable_available("write failed or unsupported");
+		}
+		if (!fallback) {
+			*len = sent;
+			goto unlock_send;
+		}
+	}
+	skinny_uring_prepare_traditional(listener);
+#endif
+	if (!listener->sock) {
+		*len = 0;
+		status = SWITCH_STATUS_FALSE;
+	} else {
+		status = switch_socket_send(listener->sock, buf, len);
+	}
+#if defined(SKINNY_HAVE_IO_URING)
+unlock_send:
+#endif
+	if (send_locked) {
+		switch_mutex_unlock(listener->send_mutex);
+	}
+	return status;
+}
+
+/*****************************************************************************/
 /* SQL TABLES */
 /*****************************************************************************/
 static char devices_sql[] =
@@ -167,6 +1318,7 @@ switch_status_t skinny_profile_dump(const skinny_profile_t *profile, switch_stre
 	stream->write_function(stream, "Debug             \t%d\n", profile->debug);
 	stream->write_function(stream, "Auto-Restart      \t%d\n", profile->auto_restart);
 	stream->write_function(stream, "Non-Blocking      \t%d\n", profile->non_blocking);
+	stream->write_function(stream, "IO-uring          \t%d\n", profile->io_uring);
 	/* stats */
 	stream->write_function(stream, "CALLS-IN          \t%d\n", profile->ib_calls);
 	stream->write_function(stream, "FAILED-CALLS-IN   \t%d\n", profile->ib_failed_calls);
@@ -1883,15 +3035,48 @@ static void *SWITCH_THREAD_FUNC listener_run(switch_thread_t *thread, void *obj)
 
 	switch_assert(listener != NULL);
 
-	if ( profile->non_blocking ) {
-		switch_socket_opt_set(listener->sock, SWITCH_SO_TCP_NODELAY, TRUE);
-		switch_socket_opt_set(listener->sock, SWITCH_SO_NONBLOCK, TRUE);
-	} else {
-		switch_socket_opt_set(listener->sock, SWITCH_SO_NONBLOCK, FALSE);
+	listener->io_ring = NULL;
+	listener->send_ring = NULL;
+	listener->send_mutex = NULL;
+	listener->send_ring_failed = 0;
+	listener->io_traditional_ready = 0;
+
+#if defined(SKINNY_HAVE_IO_URING)
+	if (profile->io_uring && !skinny_uring_is_disabled()) {
+		listener->io_ring = skinny_uring_create();
+		if (!listener->io_ring) {
+			skinny_log_l_msg(listener, SWITCH_LOG_WARNING,
+					"io_uring_setup failed, falling back to traditional socket IO\n");
+			skinny_uring_disable_available("io_uring_setup failed");
+		}
+	}
+#endif
+	if (switch_mutex_init(&listener->send_mutex, SWITCH_MUTEX_UNNESTED, listener->pool) != SWITCH_STATUS_SUCCESS) {
+		listener->send_mutex = NULL;
 	}
 
-	/* 200 ms to allow reasonably fast reaction on digit timeout */
-	switch_socket_timeout_set(listener->sock, 200000);
+	if (profile->non_blocking) {
+		switch_socket_opt_set(listener->sock, SWITCH_SO_TCP_NODELAY, TRUE);
+	}
+#if defined(SKINNY_HAVE_IO_URING)
+	if (listener->io_ring) {
+		/* Keep the socket blocking; io_uring provides the 200ms timeout and
+		 * cancellation without APR's nonblocking+poll emulation. */
+		switch_socket_opt_set(listener->sock, SWITCH_SO_NONBLOCK, FALSE);
+	} else
+#endif
+	{
+		if (profile->non_blocking) {
+			switch_socket_opt_set(listener->sock, SWITCH_SO_NONBLOCK, TRUE);
+		} else {
+			switch_socket_opt_set(listener->sock, SWITCH_SO_NONBLOCK, FALSE);
+		}
+		/* 200 ms to allow reasonably fast reaction on digit timeout */
+		switch_socket_timeout_set(listener->sock, 200000);
+#if defined(SKINNY_HAVE_IO_URING)
+		listener->io_traditional_ready = 1;
+#endif
+	}
 
 	if (listener->profile->debug > 0) {
 		skinny_log_l_msg(listener, SWITCH_LOG_DEBUG, "Connection Open\n");
@@ -1959,8 +3144,28 @@ static void *SWITCH_THREAD_FUNC listener_run(switch_thread_t *thread, void *obj)
 	switch_thread_rwlock_wrlock(listener->rwlock);
 	flush_listener(listener);
 
+	/* Serialize teardown with the sender, then drain/destroy the send and
+	 * read rings before closing the socket so no in-flight request or
+	 * concurrent sender can race with socket teardown. */
+	if (listener->send_mutex) {
+		switch_mutex_lock(listener->send_mutex);
+	}
+#if defined(SKINNY_HAVE_IO_URING)
+	listener->send_ring_failed = 1;
+	if (listener->send_ring) {
+		skinny_uring_destroy(listener->send_ring);
+		listener->send_ring = NULL;
+	}
+	if (listener->io_ring) {
+		skinny_uring_destroy(listener->io_ring);
+		listener->io_ring = NULL;
+	}
+#endif
 	if (listener->sock) {
 		close_socket(&listener->sock, profile);
+	}
+	if (listener->send_mutex) {
+		switch_mutex_unlock(listener->send_mutex);
 	}
 
 	switch_thread_rwlock_unlock(listener->rwlock);
@@ -2004,9 +3209,14 @@ static void *SWITCH_THREAD_FUNC skinny_profile_run(switch_thread_t *thread, void
 	uint32_t errs = 0;
 	switch_sockaddr_t *local_sa = NULL;
 	switch_sockaddr_t *remote_sa =NULL;
+#if defined(SKINNY_HAVE_IO_URING)
+	struct skinny_io_uring *accept_ring = NULL;
+	switch_os_socket_t uring_fd = (switch_os_socket_t) -1;
+#endif
 
 	if (switch_core_new_memory_pool(&tmp_pool) != SWITCH_STATUS_SUCCESS) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "OH OH no pool\n");
+		profile->profile_thread_running = 0;
 		return NULL;
 	}
 
@@ -2048,6 +3258,16 @@ sock_fail:
 	switch_set_flag_locked(profile, PFLAG_LISTENER_READY);
 
 	while(skinny_globals.running) {
+		int accepted = 0;
+		int respawn_requested = 0;
+#if defined(SKINNY_HAVE_IO_URING)
+		int accepted_uring = 0;
+		int accept_errno = 0;
+
+		uring_fd = (switch_os_socket_t) -1;
+#endif
+
+		inbound_socket = NULL;
 
 		if (switch_core_new_memory_pool(&listener_pool) != SWITCH_STATUS_SUCCESS) {
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "OH OH no pool\n");
@@ -2056,30 +3276,182 @@ sock_fail:
 
 		assert(profile->sock);
 
-		if (switch_socket_accept(&inbound_socket, profile->sock, listener_pool)) {
-			if (!skinny_globals.running) {
-				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "Shutting Down\n");
-				goto end;
-			} else if (switch_test_flag(profile, PFLAG_RESPAWN)) {
-				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "Respawn in progress. Waiting for socket to close.\n");
-				while (profile->sock) {
-					switch_cond_next();
+#if defined(SKINNY_HAVE_IO_URING)
+		if (profile->io_uring && !skinny_uring_is_disabled()) {
+			switch_status_t ast;
+
+			if (!accept_ring) {
+				accept_ring = skinny_uring_create();
+				if (!accept_ring) {
+					skinny_uring_disable_available("io_uring_setup failed");
 				}
-				goto new_socket;
+			}
+			if (accept_ring) {
+				ast = skinny_uring_accept_op(profile, accept_ring, 500, &uring_fd, &accept_errno);
+				if (accept_ring && accept_ring->leaked) {
+					/* A pending accept may still reference the old listener
+					 * socket/accept_addr.  Retire the abandoned ring (leaked
+					 * intentionally) and reopen the listener on a fresh socket
+					 * rather than racing a traditional accept on the old one.
+					 * The accept may have completed before the ring was
+					 * abandoned; close that accepted descriptor since we are
+					 * discarding the connection. */
+					if (uring_fd != (switch_os_socket_t) -1) {
+						close((int) uring_fd);
+						uring_fd = (switch_os_socket_t) -1;
+					}
+					skinny_uring_destroy(accept_ring);
+					accept_ring = NULL;
+					skinny_uring_disable_available("accept ring abandoned");
+					if (listener_pool) {
+						switch_core_destroy_memory_pool(&listener_pool);
+						listener_pool = NULL;
+					}
+					close_socket(&profile->sock, profile);
+					if (!skinny_globals.running) {
+						goto end;
+					}
+					goto new_socket;
+				}
+				if (ast == SWITCH_STATUS_SUCCESS) {
+					accepted = 1;
+					errs = 0;
+				} else if (ast == SWITCH_STATUS_TIMEOUT || ast == SWITCH_STATUS_FALSE) {
+					if (!skinny_globals.running) {
+						goto end;
+					}
+					if (switch_test_flag(profile, PFLAG_RESPAWN)) {
+						respawn_requested = 1;
+					} else {
+						if (listener_pool) {
+							switch_core_destroy_memory_pool(&listener_pool);
+							listener_pool = NULL;
+						}
+						continue;
+					}
+				} else if (ast == SWITCH_STATUS_NOTIMPL) {
+					skinny_uring_destroy(accept_ring);
+					accept_ring = NULL;
+					skinny_uring_disable_available("accept failed or unsupported");
+					if (!skinny_globals.running) {
+						goto end;
+					}
+					if (switch_test_flag(profile, PFLAG_RESPAWN) || !profile->sock) {
+						respawn_requested = 1;
+					}
+				} else {
+					if (!skinny_globals.running) {
+						goto end;
+					}
+					if (switch_test_flag(profile, PFLAG_RESPAWN)) {
+						respawn_requested = 1;
+					} else {
+						switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Socket Error [%s]\n", strerror(accept_errno));
+						if (++errs > 100) {
+							goto end;
+						}
+						if (listener_pool) {
+							switch_core_destroy_memory_pool(&listener_pool);
+							listener_pool = NULL;
+						}
+						continue;
+					}
+				}
+			}
+		}
+#endif
+
+		if (respawn_requested) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "Respawn in progress. Waiting for socket to close.\n");
+			while (profile->sock) {
+				switch_cond_next();
+			}
+			if (listener_pool) {
+				switch_core_destroy_memory_pool(&listener_pool);
+				listener_pool = NULL;
+			}
+			goto new_socket;
+		}
+
+		if (!accepted) {
+#if defined(SKINNY_HAVE_IO_URING)
+			if (uring_fd != (switch_os_socket_t) -1) {
+				close((int) uring_fd);
+				uring_fd = (switch_os_socket_t) -1;
+			}
+#endif
+			if (switch_socket_accept(&inbound_socket, profile->sock, listener_pool)) {
+				if (!skinny_globals.running) {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "Shutting Down\n");
+					goto end;
+				} else if (switch_test_flag(profile, PFLAG_RESPAWN)) {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "Respawn in progress. Waiting for socket to close.\n");
+					while (profile->sock) {
+						switch_cond_next();
+					}
+					if (listener_pool) {
+						switch_core_destroy_memory_pool(&listener_pool);
+						listener_pool = NULL;
+					}
+					goto new_socket;
+				} else {
+					/* I wish we could use strerror_r here but its not defined everywhere =/ */
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Socket Error [%s]\n", strerror(errno));
+					if (++errs > 100) {
+						goto end;
+					}
+					if (listener_pool) {
+						switch_core_destroy_memory_pool(&listener_pool);
+						listener_pool = NULL;
+					}
+					continue;
+				}
 			} else {
-				/* I wish we could use strerror_r here but its not defined everywhere =/ */
-				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Socket Error [%s]\n", strerror(errno));
+				errs = 0;
+			}
+		}
+
+#if defined(SKINNY_HAVE_IO_URING)
+		if (accepted) {
+			switch_os_socket_t raw_fd = uring_fd;
+
+			if (switch_os_sock_put(&inbound_socket, &raw_fd, listener_pool) != SWITCH_STATUS_SUCCESS) {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to wrap accepted socket\n");
+				close((int) uring_fd);
+				uring_fd = (switch_os_socket_t) -1;
+				accepted = 0;
 				if (++errs > 100) {
 					goto end;
 				}
+				if (listener_pool) {
+					switch_core_destroy_memory_pool(&listener_pool);
+					listener_pool = NULL;
+				}
+				continue;
 			}
-		} else {
-			errs = 0;
+			/* Ownership of the descriptor passed to inbound_socket.  Clear
+			 * uring_fd so error paths/pool cleanup never close it twice. */
+			uring_fd = (switch_os_socket_t) -1;
+			accepted_uring = 1;
 		}
-
+#endif
 
 		if (!(listener = switch_core_alloc(listener_pool, sizeof(*listener)))) {
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Memory Error\n");
+#if defined(SKINNY_HAVE_IO_URING)
+			if (accepted_uring && uring_fd != (switch_os_socket_t) -1) {
+				close((int) uring_fd);
+				uring_fd = (switch_os_socket_t) -1;
+			}
+#endif
+			if (inbound_socket) {
+				switch_socket_close(inbound_socket);
+				inbound_socket = NULL;
+			}
+			if (listener_pool) {
+				switch_core_destroy_memory_pool(&listener_pool);
+				listener_pool = NULL;
+			}
 			break;
 		}
 
@@ -2090,16 +3462,48 @@ sock_fail:
 		listener_pool = NULL;
 		strcpy(listener->device_name, "");
 		listener->profile = profile;
+		listener->io_ring = NULL;
+		listener->send_ring = NULL;
+		listener->send_mutex = NULL;
+		listener->send_ring_failed = 0;
+		listener->io_traditional_ready = 0;
 
 		switch_mutex_init(&listener->flag_mutex, SWITCH_MUTEX_NESTED, listener->pool);
 
-		switch_socket_addr_get(&remote_sa, SWITCH_TRUE, listener->sock);
-		switch_get_addr(listener->remote_ip, sizeof(listener->remote_ip), remote_sa);
-		listener->remote_port = switch_sockaddr_get_port(remote_sa);
+#if defined(SKINNY_HAVE_IO_URING)
+		if (accepted_uring) {
+			struct sockaddr_storage peer_sa;
+			struct sockaddr_storage local_sa_store;
+			socklen_t peer_len = sizeof(peer_sa);
+			socklen_t local_len = sizeof(local_sa_store);
 
-		switch_socket_addr_get(&local_sa, SWITCH_FALSE, listener->sock);
-		switch_get_addr(listener->local_ip, sizeof(listener->local_ip), local_sa);
-		listener->local_port = switch_sockaddr_get_port(local_sa);
+			int accepted_fd = switch_socket_fd_get(listener->sock);
+
+			memset(&peer_sa, 0, sizeof(peer_sa));
+			memset(&local_sa_store, 0, sizeof(local_sa_store));
+			if (accepted_fd >= 0 && getpeername(accepted_fd, (struct sockaddr *) &peer_sa, &peer_len) == 0) {
+				skinny_format_sockaddr(&peer_sa, listener->remote_ip, sizeof(listener->remote_ip), &listener->remote_port);
+			} else {
+				listener->remote_ip[0] = '\0';
+				listener->remote_port = 0;
+			}
+			if (accepted_fd >= 0 && getsockname(accepted_fd, (struct sockaddr *) &local_sa_store, &local_len) == 0) {
+				skinny_format_sockaddr(&local_sa_store, listener->local_ip, sizeof(listener->local_ip), &listener->local_port);
+			} else {
+				listener->local_ip[0] = '\0';
+				listener->local_port = 0;
+			}
+		} else
+#endif
+		{
+			switch_socket_addr_get(&remote_sa, SWITCH_TRUE, listener->sock);
+			switch_get_addr(listener->remote_ip, sizeof(listener->remote_ip), remote_sa);
+			listener->remote_port = switch_sockaddr_get_port(remote_sa);
+
+			switch_socket_addr_get(&local_sa, SWITCH_FALSE, listener->sock);
+			switch_get_addr(listener->local_ip, sizeof(listener->local_ip), local_sa);
+			listener->local_port = switch_sockaddr_get_port(local_sa);
+		}
 
 		launch_listener_thread(listener);
 
@@ -2119,9 +3523,19 @@ end:
 
 
 fail:
+#if defined(SKINNY_HAVE_IO_URING)
+	if (uring_fd != (switch_os_socket_t) -1) {
+		close((int) uring_fd);
+		uring_fd = (switch_os_socket_t) -1;
+	}
+	if (accept_ring) {
+		skinny_uring_destroy(accept_ring);
+		accept_ring = NULL;
+	}
+#endif
+	profile->profile_thread_running = 0;
 	return NULL;
 }
-
 
 void launch_skinny_profile_thread(skinny_profile_t *profile) {
 	switch_thread_t *thread;
@@ -2130,7 +3544,11 @@ void launch_skinny_profile_thread(skinny_profile_t *profile) {
 	switch_threadattr_create(&thd_attr, profile->pool);
 	switch_threadattr_detach_set(thd_attr, 1);
 	switch_threadattr_stacksize_set(thd_attr, SWITCH_THREAD_STACKSIZE);
-	switch_thread_create(&thread, thd_attr, skinny_profile_run, profile, profile->pool);
+	profile->profile_thread_running = 1;
+	if (switch_thread_create(&thread, thd_attr, skinny_profile_run, profile, profile->pool) != SWITCH_STATUS_SUCCESS) {
+		profile->profile_thread_running = 0;
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to start skinny profile thread for %s\n", profile->name);
+	}
 }
 
 /*****************************************************************************/
@@ -2198,6 +3616,8 @@ switch_status_t skinny_profile_set(skinny_profile_t *profile, const char *var, c
 		profile->auto_restart = switch_true(val);
 	} else if (!strcasecmp(var, "non-blocking")) {
 		profile->non_blocking = switch_true(val);
+	} else if (!strcasecmp(var, "io-uring")) {
+		profile->io_uring = switch_true(val);
 	} else if (!strcasecmp(var, "ext-voicemail")) {
 		if (!profile->ext_voicemail || strcmp(val, profile->ext_voicemail)) {
 			profile->ext_voicemail = switch_core_strdup(profile->pool, val);
@@ -2273,6 +3693,15 @@ static switch_status_t load_skinny_config(void)
 				profile->auto_restart = SWITCH_TRUE;
 				profile->non_blocking = SWITCH_FALSE;
 				profile->digit_timeout = 10000; /* 10 seconds */
+				profile->io_uring = 0;
+#if defined(SKINNY_HAVE_IO_URING)
+				{
+					const char *io_uring_env = getenv("FS_SKINNY_IO_URING");
+					if (io_uring_env && switch_true(io_uring_env)) {
+						profile->io_uring = 1;
+					}
+				}
+#endif
 				switch_mutex_init(&profile->sql_mutex, SWITCH_MUTEX_NESTED, profile->pool);
 				switch_mutex_init(&profile->listener_mutex, SWITCH_MUTEX_NESTED, profile->pool);
 				switch_mutex_init(&profile->sock_mutex, SWITCH_MUTEX_NESTED, profile->pool);
@@ -2851,6 +4280,18 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_skinny_shutdown)
 			walk_listeners(kill_listener, NULL);
 			if (++sanity >= 200) {
 				break;
+			}
+		}
+		{
+			int profile_sanity = 0;
+			while (profile->profile_thread_running && profile_sanity < 100) {
+				switch_yield(100000);
+				profile_sanity++;
+			}
+			if (profile->profile_thread_running) {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+						"skinny: profile %s accept thread still active during shutdown\n", profile->name);
+				continue;
 			}
 		}
 		switch_core_destroy_memory_pool(&profile->pool);

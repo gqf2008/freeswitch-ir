@@ -55,6 +55,21 @@ typedef int credis_socket_t;
 #include <errno.h>
 #include <assert.h>
 
+#if defined(__linux__)
+#include <strings.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <time.h>
+#if defined(__has_include)
+#if __has_include(<linux/io_uring.h>)
+#include <linux/io_uring.h>
+#define CR_URING_USE_UAPI 1
+#endif
+#endif
+#endif
+
 #include "credis.h"
 
 #define CR_ERROR '-'
@@ -87,6 +102,1090 @@ typedef int credis_socket_t;
 #define DEBUG(...)
 #endif
 
+/* Optional Linux io_uring backend for the credis socket send/recv path.
+ *
+ * Disabled by default.  Set FS_REDIS_IO_URING=1 (or true/yes/on) in the
+ * process environment before mod_redis connects to opt in.  When the switch
+ * is absent, when the kernel/syscall/io_uring_setup is unavailable (ENOSYS,
+ * EPERM, seccomp, old kernel, mmap failure, ...), or on any non-Linux build,
+ * credis keeps using the original select()+send()/recv() path unchanged.
+ *
+ * Scope: only the self-managed Redis client socket in this file.  The
+ * dependency-free credis library does not use libcurl/libdeps internals.
+ * credis_connect() intentionally keeps its original blocking connect(2); the
+ * io_uring ring is created only after the TCP connection is established.
+ *
+ * Ownership/lifecycle: credis is synchronous (one command in flight per
+ * handle).  A send/recv SQE and its timeout SQE are submitted as a batch, and
+ * the helper does not return until every submitted request has produced its
+ * CQE (including cancelled requests).  Cancellation is issued with
+ * IORING_OP_ASYNC_CANCEL and we keep draining until the target CQE arrives,
+ * so caller buffers and the ring-owned timeout storage can never be reused
+ * while the kernel still references them.  Every user_data carries the ring
+ * generation, request sequence and operation id; CQEs that do not match the
+ * current generation/sequence are discarded, never applied to live state.
+ * A startup probe verifies the required opcodes before enabling the ring.
+ *
+ * If an error path cannot be drained back to pending == 0 (for example an
+ * unsupported cancel completed while work was still in flight), the ring is
+ * marked leaked and its fd, mappings and request buffers are permanently
+ * retained: they are never closed, unmapped or reused.  credis_close() also
+ * leaves the whole handle (socket, ring and buffers) allocated in that case
+ * instead of freeing memory a pending kernel request might still touch.
+ *
+ * EAGAIN/EINTR and partial send results are handled by retrying with the
+ * remaining deadline; a timeout returns the bytes already sent (matching the
+ * old select() loop) or -2 for recv timeout.  No CQE is left pending when a
+ * public credis call returns.
+ */
+#if defined(__linux__)
+
+static int cr_receivedata(int fd, unsigned int msecs, char *buf, int size);
+static int cr_senddata(int fd, unsigned int msecs, char *buf, int size);
+
+#ifndef __NR_io_uring_setup
+#define __NR_io_uring_setup 425
+#endif
+#ifndef __NR_io_uring_enter
+#define __NR_io_uring_enter 426
+#endif
+
+#ifdef CR_URING_USE_UAPI
+typedef struct io_uring_sqe cr_uring_sqe_t;
+typedef struct io_uring_cqe cr_uring_cqe_t;
+typedef struct io_uring_params cr_uring_params_t;
+
+#define CR_URING_OFF_SQ_RING IORING_OFF_SQ_RING
+#define CR_URING_OFF_CQ_RING IORING_OFF_CQ_RING
+#define CR_URING_OFF_SQES IORING_OFF_SQES
+#define CR_URING_ENTER_GETEVENTS IORING_ENTER_GETEVENTS
+#define CR_URING_FEAT_SINGLE_MMAP IORING_FEAT_SINGLE_MMAP
+#else
+struct cr_io_uring_sqe {
+  uint8_t opcode;
+  uint8_t flags;
+  uint16_t ioprio;
+  int32_t fd;
+  uint64_t off;
+  uint64_t addr;
+  uint32_t len;
+  uint32_t op_flags;
+  uint64_t user_data;
+  uint16_t buf_index;
+  uint16_t personality;
+  int32_t splice_fd_in;
+  uint64_t addr3;
+  uint64_t pad2;
+};
+
+struct cr_io_uring_cqe {
+  uint64_t user_data;
+  int32_t res;
+  uint32_t flags;
+};
+
+struct cr_io_uring_params {
+  uint32_t sq_entries;
+  uint32_t cq_entries;
+  uint32_t flags;
+  uint32_t sq_thread_cpu;
+  uint32_t sq_thread_idle;
+  uint32_t features;
+  uint32_t wq_fd;
+  uint32_t resv[3];
+  struct {
+    uint32_t head;
+    uint32_t tail;
+    uint32_t ring_mask;
+    uint32_t ring_entries;
+    uint32_t flags;
+    uint32_t dropped;
+    uint32_t array;
+    uint32_t resv1;
+    uint64_t resv2;
+  } sq_off;
+  struct {
+    uint32_t head;
+    uint32_t tail;
+    uint32_t ring_mask;
+    uint32_t ring_entries;
+    uint32_t overflow;
+    uint32_t cqes;
+    uint32_t flags;
+    uint32_t resv1;
+    uint64_t resv2;
+  } cq_off;
+};
+
+typedef struct cr_io_uring_sqe cr_uring_sqe_t;
+typedef struct cr_io_uring_cqe cr_uring_cqe_t;
+typedef struct cr_io_uring_params cr_uring_params_t;
+
+#define CR_URING_OFF_SQ_RING 0ULL
+#define CR_URING_OFF_CQ_RING 0x8000000ULL
+#define CR_URING_OFF_SQES 0x10000000ULL
+#define CR_URING_ENTER_GETEVENTS 1U
+#define CR_URING_FEAT_SINGLE_MMAP 1U
+#endif
+
+/* ABI-stable opcode numbers from the Linux io_uring UAPI
+ * (<linux/io_uring.h>).  Kept numeric so builds against older UAPI
+ * headers that predate SEND/RECV/ACCEPT still compile; the runtime
+ * startup probe verifies kernel support before enabling the ring. */
+#define CR_URING_OP_TIMEOUT 11
+#define CR_URING_OP_ASYNC_CANCEL 14
+#define CR_URING_OP_SEND 26
+#define CR_URING_OP_RECV 27
+
+#define CR_URING_OPID_RECV 1
+#define CR_URING_OPID_SEND 2
+#define CR_URING_OPID_TIMEOUT 3
+#define CR_URING_OPID_CANCEL 4
+
+#define CR_URING_MAX_TARGETS 16
+
+/* C99-compatible compile-time assertion (the build uses -std=c99 -pedantic). */
+#define CR_URING_STATIC_ASSERT(cond, name) \
+  typedef char cr_uring_static_assert_##name[(cond) ? 1 : -1]
+
+struct cr_uring_timespec {
+  int64_t tv_sec;
+  int64_t tv_nsec;
+};
+
+CR_URING_STATIC_ASSERT(sizeof(cr_uring_sqe_t) == 64, unexpected_io_uring_sqe_size);
+CR_URING_STATIC_ASSERT(sizeof(cr_uring_cqe_t) == 16, unexpected_io_uring_cqe_size);
+CR_URING_STATIC_ASSERT(sizeof(cr_uring_params_t) == 120, unexpected_io_uring_params_size);
+CR_URING_STATIC_ASSERT(offsetof(cr_uring_sqe_t, opcode) == 0, sqe_opcode_offset);
+CR_URING_STATIC_ASSERT(offsetof(cr_uring_sqe_t, fd) == 4, sqe_fd_offset);
+CR_URING_STATIC_ASSERT(offsetof(cr_uring_sqe_t, off) == 8, sqe_off_offset);
+CR_URING_STATIC_ASSERT(offsetof(cr_uring_sqe_t, addr) == 16, sqe_addr_offset);
+CR_URING_STATIC_ASSERT(offsetof(cr_uring_sqe_t, len) == 24, sqe_len_offset);
+#ifdef CR_URING_USE_UAPI
+CR_URING_STATIC_ASSERT(offsetof(cr_uring_sqe_t, rw_flags) == 28, sqe_flags_field_offset);
+#else
+CR_URING_STATIC_ASSERT(offsetof(cr_uring_sqe_t, op_flags) == 28, sqe_op_flags_offset);
+#endif
+CR_URING_STATIC_ASSERT(offsetof(cr_uring_sqe_t, user_data) == 32, sqe_user_data_offset);
+CR_URING_STATIC_ASSERT(offsetof(cr_uring_cqe_t, user_data) == 0, cqe_user_data_offset);
+CR_URING_STATIC_ASSERT(offsetof(cr_uring_cqe_t, res) == 8, cqe_res_offset);
+CR_URING_STATIC_ASSERT(offsetof(cr_uring_params_t, sq_off) == 40, params_sq_off_offset);
+CR_URING_STATIC_ASSERT(offsetof(cr_uring_params_t, cq_off) == 80, params_cq_off_offset);
+CR_URING_STATIC_ASSERT(sizeof(struct cr_uring_timespec) == 16, timespec_size);
+
+typedef struct _cr_io_uring {
+  int ring_fd;
+  void *sq_ring_ptr;
+  size_t sq_ring_size;
+  void *cq_ring_ptr;
+  size_t cq_ring_size;
+  int single_mmap;
+  unsigned *sq_head;
+  unsigned *sq_tail;
+  unsigned *sq_ring_mask;
+  unsigned *sq_ring_entries;
+  unsigned *sq_array;
+  unsigned *cq_head;
+  unsigned *cq_tail;
+  unsigned *cq_ring_mask;
+  unsigned *cq_ring_entries;
+  cr_uring_sqe_t *sqes;
+  size_t sqes_size;
+  cr_uring_cqe_t *cqes;
+  unsigned sq_work_tail;
+  unsigned sq_work_count;
+  unsigned pending;
+  uint64_t targets[CR_URING_MAX_TARGETS];
+  unsigned target_count;
+  uint32_t generation;
+  uint32_t seq;
+  struct cr_uring_timespec timeout_ts;
+  struct cr_uring_timespec probe_ts;
+  char probe_dummy[1];
+  int target_overflow;
+  int active;
+  int poisoned;
+  int leaked;
+} cr_io_uring;
+
+static int cr_uring_env_enabled(void)
+{
+  const char *v = getenv("FS_REDIS_IO_URING");
+
+  if (!v || !*v)
+    return 0;
+  return !strcmp(v, "1") || !strcasecmp(v, "true") ||
+         !strcasecmp(v, "yes") || !strcasecmp(v, "on");
+}
+
+static uint64_t cr_uring_user_data(uint32_t generation, uint32_t seq, int opid)
+{
+  return ((uint64_t)generation << 32) |
+         ((uint64_t)(seq & 0xFFFFFFU) << 8) |
+         (uint64_t)(opid & 0xFF);
+}
+
+static void cr_uring_target_remove(cr_io_uring *u, uint64_t ud)
+{
+  unsigned i;
+
+  for (i = 0; i < u->target_count; i++) {
+    if (u->targets[i] == ud) {
+      u->targets[i] = u->targets[u->target_count - 1];
+      u->target_count--;
+      return;
+    }
+  }
+}
+
+static int cr_uring_submit(cr_io_uring *u, unsigned *submitted);
+
+static void cr_uring_poison(cr_io_uring *u, int block_client_io)
+{
+  u->active = 0;
+  u->leaked = 1;
+  if (block_client_io)
+    u->poisoned = 1;
+}
+
+static int cr_uring_cancel_result_fatal(int res)
+{
+  if (res >= 0)
+    return 0;
+  if (res == -ENOENT || res == -EALREADY || res == -EINPROGRESS)
+    return 0;
+  return 1;
+}
+
+static int cr_uring_drain(cr_io_uring *u, uint32_t seq);
+
+static int cr_uring_destroy(cr_io_uring *u)
+{
+  size_t sqes_sz;
+
+  if (!u)
+    return 0;
+  if (u->leaked) {
+    DEBUG("leaking io_uring ring with %u pending requests", u->pending);
+    return 1;
+  }
+  if (u->ring_fd < 0)
+    return 0;
+
+  if (u->sq_work_count) {
+    __atomic_store_n(&u->sq_work_tail, __atomic_load_n(u->sq_tail, __ATOMIC_ACQUIRE),
+                     __ATOMIC_RELEASE);
+    u->sq_work_count = 0;
+  }
+  if (u->pending || u->target_count || u->target_overflow) {
+    if (cr_uring_drain(u, u->seq) != 0 || u->pending != 0) {
+      cr_uring_poison(u, 1);
+      DEBUG("destroy could not drain io_uring (%u pending), leaking ring", u->pending);
+      return 1;
+    }
+  }
+
+  sqes_sz = u->sqes_size;
+
+  /* pending == 0: no kernel request can reference the ring or its buffers. */
+  if (u->ring_fd >= 0) {
+    close(u->ring_fd);
+    u->ring_fd = -1;
+  }
+  if (u->sqes && sqes_sz)
+    munmap(u->sqes, sqes_sz);
+  if (u->single_mmap) {
+    if (u->sq_ring_ptr)
+      munmap(u->sq_ring_ptr, u->sq_ring_size);
+  } else {
+    if (u->sq_ring_ptr)
+      munmap(u->sq_ring_ptr, u->sq_ring_size);
+    if (u->cq_ring_ptr)
+      munmap(u->cq_ring_ptr, u->cq_ring_size);
+  }
+
+  memset(u, 0, sizeof(*u));
+  u->ring_fd = -1;
+  return 0;
+}
+
+static int cr_uring_init(cr_io_uring *u)
+{
+  cr_uring_params_t p;
+  size_t sq_sz, cq_sz, sqes_sz;
+  long fd;
+  int saved_errno;
+
+  memset(u, 0, sizeof(*u));
+  u->ring_fd = -1;
+  memset(&p, 0, sizeof(p));
+
+  fd = syscall(__NR_io_uring_setup, 16, &p);
+  if (fd < 0)
+    return -1;
+  u->ring_fd = (int)fd;
+
+  sq_sz = p.sq_off.array + p.sq_entries * sizeof(unsigned);
+  cq_sz = p.cq_off.cqes + p.cq_entries * sizeof(cr_uring_cqe_t);
+  sqes_sz = p.sq_entries * sizeof(cr_uring_sqe_t);
+
+  if (p.features & CR_URING_FEAT_SINGLE_MMAP) {
+    size_t map_sz = sq_sz > cq_sz ? sq_sz : cq_sz;
+    void *ptr = mmap(NULL, map_sz, PROT_READ | PROT_WRITE,
+                     MAP_SHARED | MAP_POPULATE, u->ring_fd,
+                     CR_URING_OFF_SQ_RING);
+    if (ptr == MAP_FAILED)
+      goto fail;
+    u->sq_ring_ptr = u->cq_ring_ptr = ptr;
+    u->sq_ring_size = u->cq_ring_size = map_sz;
+    u->single_mmap = 1;
+  } else {
+    u->sq_ring_ptr = mmap(NULL, sq_sz, PROT_READ | PROT_WRITE,
+                          MAP_SHARED | MAP_POPULATE, u->ring_fd,
+                          CR_URING_OFF_SQ_RING);
+    if (u->sq_ring_ptr == MAP_FAILED) {
+      u->sq_ring_ptr = NULL;
+      goto fail;
+    }
+    u->sq_ring_size = sq_sz;
+    u->cq_ring_ptr = mmap(NULL, cq_sz, PROT_READ | PROT_WRITE,
+                          MAP_SHARED | MAP_POPULATE, u->ring_fd,
+                          CR_URING_OFF_CQ_RING);
+    if (u->cq_ring_ptr == MAP_FAILED) {
+      u->cq_ring_ptr = NULL;
+      goto fail;
+    }
+    u->cq_ring_size = cq_sz;
+  }
+
+  u->sqes = mmap(NULL, sqes_sz, PROT_READ | PROT_WRITE,
+                 MAP_SHARED | MAP_POPULATE, u->ring_fd, CR_URING_OFF_SQES);
+  if (u->sqes == MAP_FAILED) {
+    u->sqes = NULL;
+    goto fail;
+  }
+  u->sqes_size = sqes_sz;
+
+  u->sq_head = (unsigned *)((char *)u->sq_ring_ptr + p.sq_off.head);
+  u->sq_tail = (unsigned *)((char *)u->sq_ring_ptr + p.sq_off.tail);
+  u->sq_ring_mask = (unsigned *)((char *)u->sq_ring_ptr + p.sq_off.ring_mask);
+  u->sq_ring_entries = (unsigned *)((char *)u->sq_ring_ptr + p.sq_off.ring_entries);
+  u->sq_array = (unsigned *)((char *)u->sq_ring_ptr + p.sq_off.array);
+  u->cq_head = (unsigned *)((char *)u->cq_ring_ptr + p.cq_off.head);
+  u->cq_tail = (unsigned *)((char *)u->cq_ring_ptr + p.cq_off.tail);
+  u->cq_ring_mask = (unsigned *)((char *)u->cq_ring_ptr + p.cq_off.ring_mask);
+  u->cq_ring_entries = (unsigned *)((char *)u->cq_ring_ptr + p.cq_off.ring_entries);
+  u->cqes = (cr_uring_cqe_t *)((char *)u->cq_ring_ptr + p.cq_off.cqes);
+
+  u->generation = ((uint32_t)getpid() << 16) ^ (uint32_t)(uintptr_t)u;
+  if (!u->generation)
+    u->generation = 1;
+  u->sq_work_tail = *u->sq_tail;
+  u->sq_work_count = 0;
+  u->pending = 0;
+  u->seq = 0;
+  u->active = 1;
+  return 0;
+
+fail:
+  saved_errno = errno;
+  if (u->sqes && sqes_sz)
+    munmap(u->sqes, sqes_sz);
+  if (u->single_mmap) {
+    if (u->sq_ring_ptr)
+      munmap(u->sq_ring_ptr, u->sq_ring_size);
+  } else {
+    if (u->sq_ring_ptr)
+      munmap(u->sq_ring_ptr, u->sq_ring_size);
+    if (u->cq_ring_ptr)
+      munmap(u->cq_ring_ptr, u->cq_ring_size);
+  }
+  if (u->ring_fd >= 0)
+    close(u->ring_fd);
+  memset(u, 0, sizeof(*u));
+  u->ring_fd = -1;
+  errno = saved_errno;
+  return -1;
+}
+
+static cr_uring_sqe_t *cr_uring_get_sqe(cr_io_uring *u)
+{
+  unsigned head, index;
+  cr_uring_sqe_t *sqe;
+
+  if (!u->active || u->leaked || u->poisoned)
+    return NULL;
+
+  head = __atomic_load_n(u->sq_head, __ATOMIC_ACQUIRE);
+  if (u->sq_work_tail - head >= *u->sq_ring_entries)
+    return NULL;
+
+  index = u->sq_work_tail & *u->sq_ring_mask;
+  sqe = &u->sqes[index];
+  memset(sqe, 0, sizeof(*sqe));
+  u->sq_array[index] = index;
+  u->sq_work_tail++;
+  u->sq_work_count++;
+  return sqe;
+}
+
+static void cr_uring_note_submitted(cr_io_uring *u, const cr_uring_sqe_t *sqe)
+{
+  if (sqe->opcode == CR_URING_OP_ASYNC_CANCEL)
+    return;
+  if (u->target_count < CR_URING_MAX_TARGETS)
+    u->targets[u->target_count++] = sqe->user_data;
+  else
+    u->target_overflow = 1;
+}
+
+/* Publish and submit all currently prepared SQEs.  On failure *submitted
+ * reports how many SQEs the kernel actually consumed, and any unconsumed
+ * entries are rolled back so later operations cannot accidentally submit
+ * them.  pending/targets are updated strictly for consumed SQEs. */
+static int cr_uring_submit(cr_io_uring *u, unsigned *submitted)
+{
+  unsigned work = u->sq_work_count;
+  unsigned tail_to, start, consumed, i;
+
+  if (submitted)
+    *submitted = 0;
+  if (!work)
+    return 0;
+
+  tail_to = u->sq_work_tail;
+  start = tail_to - work;
+  __atomic_store_n(u->sq_tail, tail_to, __ATOMIC_RELEASE);
+
+  for (;;) {
+    unsigned head = __atomic_load_n(u->sq_head, __ATOMIC_ACQUIRE);
+    unsigned remaining = tail_to - head;
+    long rc;
+
+    if (!remaining)
+      break;
+
+    rc = syscall(__NR_io_uring_enter, u->ring_fd, remaining, 0, 0, NULL, 0);
+    if (rc < 0) {
+      if (errno == EINTR)
+        continue;
+      goto fail;
+    }
+    if ((unsigned)rc >= remaining)
+      break;
+    if ((unsigned)rc == 0) {
+      unsigned head2 = __atomic_load_n(u->sq_head, __ATOMIC_ACQUIRE);
+      if (head2 == head)
+        goto fail;
+    }
+  }
+
+  for (i = 0; i < work; i++) {
+    unsigned index = (start + i) & *u->sq_ring_mask;
+    cr_uring_note_submitted(u, &u->sqes[index]);
+  }
+  u->pending += work;
+  u->sq_work_count = 0;
+  if (submitted)
+    *submitted = work;
+  return 0;
+
+fail:
+  {
+    unsigned head_now = __atomic_load_n(u->sq_head, __ATOMIC_ACQUIRE);
+    int diff = (int)(head_now - start);
+    consumed = diff > 0 ? (unsigned)diff : 0;
+    if (consumed > work)
+      consumed = work;
+  }
+  for (i = 0; i < consumed; i++) {
+    unsigned index = (start + i) & *u->sq_ring_mask;
+    cr_uring_note_submitted(u, &u->sqes[index]);
+  }
+  u->pending += consumed;
+  if (consumed < work) {
+    unsigned new_tail = start + consumed;
+    __atomic_store_n(u->sq_tail, new_tail, __ATOMIC_RELEASE);
+    u->sq_work_tail = new_tail;
+  }
+  u->sq_work_count = 0;
+  if (submitted)
+    *submitted = consumed;
+  return -1;
+}
+
+static int cr_uring_reap(cr_io_uring *u, cr_uring_cqe_t *out)
+{
+  unsigned head = __atomic_load_n(u->cq_head, __ATOMIC_ACQUIRE);
+  unsigned tail = __atomic_load_n(u->cq_tail, __ATOMIC_ACQUIRE);
+
+  if (head == tail)
+    return 0;
+  *out = u->cqes[head & *u->cq_ring_mask];
+  __atomic_store_n(u->cq_head, head + 1, __ATOMIC_RELEASE);
+  return 1;
+}
+
+static int cr_uring_reap_one(cr_io_uring *u, uint32_t seq,
+                             cr_uring_cqe_t *out, int *opid_out)
+{
+  for (;;) {
+    uint32_t gen, cseq;
+    int opid;
+    int got = cr_uring_reap(u, out);
+
+    if (got <= 0)
+      return got;
+    gen = (uint32_t)(out->user_data >> 32);
+    cseq = (uint32_t)((out->user_data >> 8) & 0xFFFFFFU);
+    if (gen != u->generation || cseq != seq)
+      continue; /* stale/foreign completion: discard */
+    opid = (int)(out->user_data & 0xFFU);
+    if (opid != CR_URING_OPID_CANCEL)
+      cr_uring_target_remove(u, out->user_data);
+    if (u->pending > 0)
+      u->pending--;
+    if (opid_out)
+      *opid_out = opid;
+    return 1;
+  }
+}
+
+static int cr_uring_wait(cr_io_uring *u)
+{
+  for (;;) {
+    long rc = syscall(__NR_io_uring_enter, u->ring_fd, 0, 1,
+                      CR_URING_ENTER_GETEVENTS, NULL, 0);
+    if (rc < 0) {
+      if (errno == EINTR)
+        continue;
+      return -1;
+    }
+    return 0;
+  }
+}
+
+static int cr_uring_prep_cancels(cr_io_uring *u, uint32_t seq)
+{
+  unsigned saved_tail = u->sq_work_tail;
+  unsigned saved_count = u->sq_work_count;
+  unsigned i;
+  uint64_t cancel_ud = cr_uring_user_data(u->generation, seq, CR_URING_OPID_CANCEL);
+
+  for (i = 0; i < u->target_count; i++) {
+    cr_uring_sqe_t *sqe = cr_uring_get_sqe(u);
+
+    if (!sqe) {
+      u->sq_work_tail = saved_tail;
+      u->sq_work_count = saved_count;
+      return -1;
+    }
+    sqe->opcode = CR_URING_OP_ASYNC_CANCEL;
+    sqe->fd = -1;
+    sqe->addr = u->targets[i];
+    sqe->user_data = cancel_ud;
+  }
+  return 0;
+}
+
+/* Cancel every tracked target and reap until pending == 0.  Callers that get
+ * -1 must poison/leak the ring instead of closing or freeing it. */
+static int cr_uring_drain(cr_io_uring *u, uint32_t seq)
+{
+  int cancel_sent = 0;
+
+  if (!u)
+    return -1;
+  if (u->target_overflow)
+    return -1;
+
+  while (u->pending > 0) {
+    for (;;) {
+      cr_uring_cqe_t cqe;
+      int opid;
+      int got = cr_uring_reap_one(u, seq, &cqe, &opid);
+
+      if (got < 0)
+        return -1;
+      if (!got)
+        break;
+      if (opid == CR_URING_OPID_CANCEL && cr_uring_cancel_result_fatal(cqe.res))
+        return -1;
+      if (!u->pending)
+        break;
+    }
+
+    if (!u->pending)
+      break;
+
+    if (!cancel_sent && u->target_count > 0) {
+      unsigned submitted = 0;
+
+      cancel_sent = 1;
+      if (cr_uring_prep_cancels(u, seq) < 0)
+        return -1;
+      if (cr_uring_submit(u, &submitted) < 0)
+        return -1;
+      continue;
+    }
+
+    if (cr_uring_wait(u) < 0)
+      return -1;
+  }
+
+  if (u->pending)
+    return -1;
+  u->target_count = 0;
+  u->target_overflow = 0;
+  return 0;
+}
+
+/* Best-effort cleanup used on every error path.  Returns 0 when pending has
+ * been driven to zero; otherwise the ring is marked leaked (and optionally
+ * blocks further client I/O). */
+static int cr_uring_abort(cr_io_uring *u, uint32_t seq, int block_client_io)
+{
+  if (!u)
+    return -1;
+  if (u->sq_work_count) {
+    __atomic_store_n(&u->sq_work_tail, __atomic_load_n(u->sq_tail, __ATOMIC_ACQUIRE),
+                     __ATOMIC_RELEASE);
+    u->sq_work_count = 0;
+  }
+  if (u->pending == 0) {
+    u->target_count = 0;
+    u->target_overflow = 0;
+    return 0;
+  }
+  if (cr_uring_drain(u, seq) == 0)
+    return 0;
+  cr_uring_poison(u, block_client_io);
+  return -1;
+}
+
+/* Probe the opcodes credis uses before enabling the ring.  On older kernels
+ * io_uring may exist while RECV/SEND/TIMEOUT/ASYNC_CANCEL are unsupported
+ * (CQE res -EINVAL/-EOPNOTSUPP/-ENOSYS).  Invalid fds return -EBADF and a
+ * missing cancel target returns -ENOENT on a supporting kernel, so all probe
+ * requests complete immediately without blocking or touching real sockets.
+ * Probe request buffers live in the ring object, not on the stack. */
+static int cr_uring_probe(cr_io_uring *u)
+{
+  cr_uring_sqe_t *sqe;
+  uint64_t cancel_target;
+  uint64_t ud_send, ud_recv, ud_timeout, ud_cancel;
+  uint32_t seq;
+  unsigned seen = 0;
+  unsigned submitted = 0;
+  int unsupported = 0;
+
+  if (!u || !u->active || u->poisoned)
+    return -1;
+  if (u->sq_work_count) {
+    __atomic_store_n(&u->sq_work_tail, __atomic_load_n(u->sq_tail, __ATOMIC_ACQUIRE),
+                     __ATOMIC_RELEASE);
+    u->sq_work_count = 0;
+  }
+  if (u->pending || u->target_count || u->target_overflow) {
+    if (cr_uring_abort(u, u->seq, 0) != 0)
+      return -1;
+  }
+
+  u->seq = (u->seq + 1) & 0xFFFFFFU;
+  if (!u->seq)
+    u->seq = 1;
+  seq = u->seq;
+  ud_send = cr_uring_user_data(u->generation, seq, CR_URING_OPID_SEND);
+  ud_recv = cr_uring_user_data(u->generation, seq, CR_URING_OPID_RECV);
+  ud_timeout = cr_uring_user_data(u->generation, seq, CR_URING_OPID_TIMEOUT);
+  ud_cancel = cr_uring_user_data(u->generation, seq, CR_URING_OPID_CANCEL);
+  cancel_target = cr_uring_user_data(u->generation, seq, 0xEE);
+
+  u->probe_dummy[0] = 0;
+  memset(&u->probe_ts, 0, sizeof(u->probe_ts));
+
+  sqe = cr_uring_get_sqe(u);
+  if (!sqe)
+    goto prep_fail;
+  sqe->opcode = CR_URING_OP_SEND;
+  sqe->fd = -1;
+  sqe->addr = (uint64_t)(uintptr_t)u->probe_dummy;
+  sqe->len = 1;
+  sqe->user_data = ud_send;
+
+  sqe = cr_uring_get_sqe(u);
+  if (!sqe)
+    goto prep_fail;
+  sqe->opcode = CR_URING_OP_RECV;
+  sqe->fd = -1;
+  sqe->addr = (uint64_t)(uintptr_t)u->probe_dummy;
+  sqe->len = 1;
+  sqe->user_data = ud_recv;
+
+  sqe = cr_uring_get_sqe(u);
+  if (!sqe)
+    goto prep_fail;
+  sqe->opcode = CR_URING_OP_TIMEOUT;
+  sqe->fd = -1;
+  sqe->addr = (uint64_t)(uintptr_t)&u->probe_ts;
+  sqe->len = 1;
+  sqe->user_data = ud_timeout;
+
+  sqe = cr_uring_get_sqe(u);
+  if (!sqe)
+    goto prep_fail;
+  sqe->opcode = CR_URING_OP_ASYNC_CANCEL;
+  sqe->fd = -1;
+  sqe->addr = cancel_target;
+  sqe->user_data = ud_cancel;
+
+  if (cr_uring_submit(u, &submitted) < 0) {
+    if (cr_uring_abort(u, seq, 0) != 0)
+      return -1;
+    return -1;
+  }
+
+  while (u->pending > 0) {
+    for (;;) {
+      cr_uring_cqe_t cqe;
+      int opid, bit;
+      int got = cr_uring_reap_one(u, seq, &cqe, &opid);
+
+      if (got < 0) {
+        if (cr_uring_abort(u, seq, 0) != 0)
+          return -1;
+        return -1;
+      }
+      if (!got)
+        break;
+      if (opid == CR_URING_OPID_RECV)
+        bit = 1;
+      else if (opid == CR_URING_OPID_SEND)
+        bit = 2;
+      else if (opid == CR_URING_OPID_TIMEOUT)
+        bit = 4;
+      else if (opid == CR_URING_OPID_CANCEL)
+        bit = 8;
+      else
+        bit = 0;
+      if (!bit) {
+        unsupported = 1;
+      } else {
+        if (opid == CR_URING_OPID_CANCEL) {
+          if (cqe.res < 0 && cqe.res != -ENOENT)
+            unsupported = 1;
+        } else if (cqe.res == -EINVAL || cqe.res == -EOPNOTSUPP || cqe.res == -ENOSYS) {
+          unsupported = 1;
+        }
+        seen |= (unsigned)bit;
+      }
+      if (!u->pending)
+        break;
+    }
+
+    if (!u->pending)
+      break;
+    if (cr_uring_wait(u) < 0) {
+      if (cr_uring_abort(u, seq, 0) != 0)
+        return -1;
+      return -1;
+    }
+  }
+
+  if (u->pending || u->target_count || u->target_overflow || submitted != 4) {
+    if (cr_uring_abort(u, seq, 0) != 0)
+      return -1;
+    return -1;
+  }
+  u->target_count = 0;
+  return (!unsupported && seen == 15) ? 0 : -1;
+
+prep_fail:
+  __atomic_store_n(&u->sq_work_tail, __atomic_load_n(u->sq_tail, __ATOMIC_ACQUIRE),
+                   __ATOMIC_RELEASE);
+  u->sq_work_count = 0;
+  return -1;
+}
+
+/* Zero-deadline recv/send must not race a zero-duration io_uring TIMEOUT
+ * against I/O that is already ready.  Delegate exactly to the traditional
+ * zero-timeout select()+recv/send path for that boundary case. */
+static int cr_uring_zero_io(int fd, int is_send, char *buf, int size, int *timed_out)
+{
+  if (is_send) {
+    int rc = cr_senddata(fd, 0, buf, size);
+
+    if (rc < 0)
+      return -errno;
+    if (rc < size && timed_out)
+      *timed_out = 1;
+    return rc;
+  } else {
+    int rc = cr_receivedata(fd, 0, buf, size);
+
+    if (rc == -2) {
+      if (timed_out)
+        *timed_out = 1;
+      return -ETIMEDOUT;
+    }
+    if (rc < 0)
+      return -errno;
+    return rc;
+  }
+}
+
+/* Perform one send()/recv() attempt with a timeout using io_uring.
+ * Returns >=0 bytes, or -errno.  On timeout returns -ETIMEDOUT and sets
+ * *timed_out.  The caller buffer and ring-owned timeout stay valid until
+ * every submitted request has completed (including cancelled requests). */
+static int cr_uring_one_io(cr_io_uring *u, int fd, int is_send, char *buf,
+                           int size, unsigned int msecs, int *timed_out)
+{
+  cr_uring_sqe_t *sqe;
+  uint64_t io_ud, to_ud;
+  uint32_t seq;
+  unsigned saved_tail, saved_count;
+  unsigned submitted = 0;
+  int io_done = 0, timeout_done = 0, cancel_sent = 0;
+  int cancel_fatal = 0, unknown = 0;
+  int io_res = 0, timeout_res = 0, io_opid;
+
+  if (timed_out)
+    *timed_out = 0;
+  if (!u || !u->active || u->poisoned)
+    return -EINVAL;
+
+  if (u->sq_work_count) {
+    __atomic_store_n(&u->sq_work_tail, __atomic_load_n(u->sq_tail, __ATOMIC_ACQUIRE),
+                     __ATOMIC_RELEASE);
+    u->sq_work_count = 0;
+  }
+  if (u->pending || u->target_count || u->target_overflow) {
+    if (cr_uring_abort(u, u->seq, 1) != 0)
+      return -EIO;
+  }
+
+  if (msecs == 0)
+    return cr_uring_zero_io(fd, is_send, buf, size, timed_out);
+
+  u->seq = (u->seq + 1) & 0xFFFFFFU;
+  if (!u->seq)
+    u->seq = 1;
+  seq = u->seq;
+  io_opid = is_send ? CR_URING_OPID_SEND : CR_URING_OPID_RECV;
+  io_ud = cr_uring_user_data(u->generation, seq, io_opid);
+  to_ud = cr_uring_user_data(u->generation, seq, CR_URING_OPID_TIMEOUT);
+
+  saved_tail = u->sq_work_tail;
+  saved_count = u->sq_work_count;
+
+  sqe = cr_uring_get_sqe(u);
+  if (!sqe)
+    return -EIO;
+  sqe->opcode = is_send ? CR_URING_OP_SEND : CR_URING_OP_RECV;
+  sqe->fd = fd;
+  sqe->addr = (uint64_t)(uintptr_t)buf;
+  sqe->len = (uint32_t)size;
+  sqe->user_data = io_ud;
+
+  u->timeout_ts.tv_sec = (int64_t)(msecs / 1000);
+  u->timeout_ts.tv_nsec = (int64_t)((msecs % 1000) * 1000000U);
+
+  sqe = cr_uring_get_sqe(u);
+  if (!sqe) {
+    u->sq_work_tail = saved_tail;
+    u->sq_work_count = saved_count;
+    return -EIO;
+  }
+  sqe->opcode = CR_URING_OP_TIMEOUT;
+  sqe->fd = -1;
+  sqe->addr = (uint64_t)(uintptr_t)&u->timeout_ts;
+  sqe->len = 1;
+  sqe->user_data = to_ud;
+
+  if (cr_uring_submit(u, &submitted) < 0 || submitted != 2) {
+    DEBUG("io_uring submit failed: %s", strerror(errno));
+    if (cr_uring_abort(u, seq, 1) != 0)
+      return -EIO;
+    return -EIO;
+  }
+
+  for (;;) {
+    int got_any = 0;
+
+    for (;;) {
+      cr_uring_cqe_t cqe;
+      int opid;
+      int got = cr_uring_reap_one(u, seq, &cqe, &opid);
+
+      if (got < 0) {
+        if (cr_uring_abort(u, seq, 1) != 0)
+          return -EIO;
+        return -EIO;
+      }
+      if (!got)
+        break;
+      got_any = 1;
+
+      if (opid == CR_URING_OPID_CANCEL) {
+        if (cr_uring_cancel_result_fatal(cqe.res))
+          cancel_fatal = 1;
+      } else if (opid == io_opid) {
+        if (!io_done) {
+          io_done = 1;
+          io_res = cqe.res;
+        }
+      } else if (opid == CR_URING_OPID_TIMEOUT) {
+        if (!timeout_done) {
+          timeout_done = 1;
+          timeout_res = cqe.res;
+        }
+      } else {
+        unknown = 1;
+      }
+
+      if (!u->pending)
+        break;
+    }
+
+    if (!u->pending)
+      break;
+
+    if (cancel_fatal) {
+      /* Runtime cancel failure: we cannot guarantee pending == 0 without
+       * risking an unbounded wait.  Permanently leak the ring and buffers. */
+      cr_uring_poison(u, 1);
+      return -EIO;
+    }
+    if (unknown) {
+      if (cr_uring_abort(u, seq, 1) != 0)
+        return -EIO;
+      return -EIO;
+    }
+
+    if (got_any && !cancel_sent) {
+      cancel_sent = 1;
+      if (cr_uring_prep_cancels(u, seq) < 0) {
+        if (cr_uring_abort(u, seq, 1) != 0)
+          return -EIO;
+        return -EIO;
+      }
+      if (cr_uring_submit(u, &submitted) < 0) {
+        if (cr_uring_abort(u, seq, 1) != 0)
+          return -EIO;
+        return -EIO;
+      }
+      continue;
+    }
+
+    if (cr_uring_wait(u) < 0) {
+      if (cr_uring_abort(u, seq, 1) != 0)
+        return -EIO;
+      return -EIO;
+    }
+  }
+
+  if (u->pending != 0) {
+    if (cr_uring_abort(u, seq, 1) != 0)
+      return -EIO;
+    return -EIO;
+  }
+  u->target_count = 0;
+  u->target_overflow = 0;
+
+  if (io_done && io_res >= 0)
+    return io_res;
+  if (timeout_done && timeout_res == -ETIME) {
+    if (timed_out)
+      *timed_out = 1;
+    return -ETIMEDOUT;
+  }
+  if (timeout_done && io_done && io_res == -ECANCELED) {
+    if (timed_out)
+      *timed_out = 1;
+    return -ETIMEDOUT;
+  }
+  if (io_done)
+    return io_res;
+  return -EIO;
+}
+
+static int cr_uring_recv(cr_io_uring *u, int fd, unsigned int msecs,
+                         char *buf, int size)
+{
+  struct timespec start, now;
+  unsigned int total_ms = msecs;
+  int rc;
+
+  if (size <= 0)
+    return 0;
+  clock_gettime(CLOCK_MONOTONIC, &start);
+
+  for (;;) {
+    unsigned int elapsed_ms, remaining_ms;
+    int timed_out = 0;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    elapsed_ms = (unsigned int)((now.tv_sec - start.tv_sec) * 1000 +
+                                (now.tv_nsec - start.tv_nsec) / 1000000L);
+    remaining_ms = elapsed_ms >= total_ms ? 0 : total_ms - elapsed_ms;
+
+    rc = cr_uring_one_io(u, fd, 0, buf, size, remaining_ms, &timed_out);
+    if (timed_out)
+      return -2;
+    if (rc >= 0)
+      return rc;
+    if (rc != -EINTR && rc != -EAGAIN)
+      return -1;
+    if (elapsed_ms >= total_ms)
+      return -2;
+  }
+}
+
+static int cr_uring_send(cr_io_uring *u, int fd, unsigned int msecs,
+                         char *buf, int size)
+{
+  struct timespec start, now;
+  int sent = 0;
+  unsigned int total_ms = msecs;
+
+  if (size <= 0)
+    return 0;
+  clock_gettime(CLOCK_MONOTONIC, &start);
+
+  while (sent < size) {
+    unsigned int elapsed_ms, remaining_ms;
+    int timed_out = 0;
+    int rc;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    elapsed_ms = (unsigned int)((now.tv_sec - start.tv_sec) * 1000 +
+                                (now.tv_nsec - start.tv_nsec) / 1000000L);
+    remaining_ms = elapsed_ms >= total_ms ? 0 : total_ms - elapsed_ms;
+
+    rc = cr_uring_one_io(u, fd, 1, buf + sent, size - sent, remaining_ms,
+                         &timed_out);
+    if (rc > 0) {
+      sent += rc;
+      continue;
+    }
+    if (timed_out || rc == -ETIMEDOUT)
+      break;
+    if (rc == -EINTR || rc == -EAGAIN) {
+      if (elapsed_ms >= total_ms)
+        break;
+      continue;
+    }
+    if (rc == 0)
+      return sent;
+    return -1;
+  }
+
+  return sent;
+}
+
+#endif /* __linux__ */
+
 typedef struct _cr_buffer {
   char *data;
   int idx;
@@ -116,6 +1215,9 @@ typedef struct _cr_redis {
   cr_buffer buf;
   cr_reply reply;
   int error;
+#if defined(__linux__)
+  cr_io_uring uring;
+#endif
 } cr_redis;
 
 
@@ -321,6 +1423,11 @@ static int cr_readln(REDIS rhnd, int start, char **line, int *idx)
   char *nl;
   int rc, len, avail, more;
 
+#if defined(__linux__)
+  if (rhnd->uring.poisoned)
+    return -1;
+#endif
+
   /* do we need more data before we expect to find "\r\n"? */
   if ((more = buf->idx + start + 2 - buf->len) < 0)
     more = 0;
@@ -336,7 +1443,15 @@ static int cr_readln(REDIS rhnd, int start, char **line, int *idx)
       avail = buf->size - buf->len;
     }
 
+#if defined(__linux__)
+    if (rhnd->uring.active)
+      rc = cr_uring_recv(&rhnd->uring, rhnd->fd, rhnd->timeout,
+                         buf->data + buf->len, avail);
+    else
+      rc = cr_receivedata(rhnd->fd, rhnd->timeout, buf->data + buf->len, avail);
+#else
     rc = cr_receivedata(rhnd->fd, rhnd->timeout, buf->data + buf->len, avail);
+#endif
     if (rc > 0) {
       DEBUG("received %d bytes: %s", rc, buf->data + buf->len);
       buf->len += rc;
@@ -497,8 +1612,12 @@ REDIS cr_new(void)
 {
   REDIS rhnd;
 
-  if ((rhnd = calloc(sizeof(cr_redis), 1)) == NULL ||
-      (rhnd->ip = malloc(32)) == NULL ||
+  if ((rhnd = calloc(sizeof(cr_redis), 1)) == NULL)
+    return NULL;
+#if defined(__linux__)
+  rhnd->uring.ring_fd = -1;
+#endif
+  if ((rhnd->ip = malloc(32)) == NULL ||
       (rhnd->buf.data = malloc(CR_BUFFER_SIZE)) == NULL ||
       (rhnd->reply.multibulk.bulks = malloc(sizeof(char *)*CR_MULTIBULK_SIZE)) == NULL ||
       (rhnd->reply.multibulk.idxs = malloc(sizeof(int)*CR_MULTIBULK_SIZE)) == NULL) {
@@ -520,7 +1639,20 @@ static int cr_sendandreceive(REDIS rhnd, char recvtype)
 
   DEBUG("Sending message: len=%d, data=%s", rhnd->buf.len, rhnd->buf.data);
 
+#if defined(__linux__)
+  if (rhnd->uring.poisoned)
+    return CREDIS_ERR_SEND;
+#endif
+
+#if defined(__linux__)
+  if (rhnd->uring.active)
+    rc = cr_uring_send(&rhnd->uring, rhnd->fd, rhnd->timeout,
+                       rhnd->buf.data, rhnd->buf.len);
+  else
+    rc = cr_senddata(rhnd->fd, rhnd->timeout, rhnd->buf.data, rhnd->buf.len);
+#else
   rc = cr_senddata(rhnd->fd, rhnd->timeout, rhnd->buf.data, rhnd->buf.len);
+#endif
 
   if (rc != rhnd->buf.len) {
     if (rc < 0)
@@ -537,6 +1669,11 @@ static int cr_sendfandreceive(REDIS rhnd, char recvtype, const char *format, ...
   int rc;
   va_list ap;
   cr_buffer *buf = &(rhnd->buf);
+
+#if defined(__linux__)
+  if (rhnd->uring.poisoned)
+    return CREDIS_ERR_SEND;
+#endif
 
   va_start(ap, format);
   rc = vsnprintf(buf->data, buf->size, format, ap);
@@ -562,6 +1699,15 @@ static int cr_sendfandreceive(REDIS rhnd, char recvtype, const char *format, ...
 
 void credis_close(REDIS rhnd)
 {
+#if defined(__linux__)
+  if (cr_uring_destroy(&rhnd->uring) != 0) {
+    /* A pending kernel request may still reference the socket, the handle
+     * buffer or the ring mappings.  Permanently leak this handle instead of
+     * closing/freeing memory the kernel might still touch. */
+    DEBUG("credis_close leaking handle with undrained io_uring");
+    return;
+  }
+#endif
   if (rhnd->fd != CREDIS_SOCK_INVALID)
 #ifdef  _MSC_VER
     closesocket(rhnd->fd);
@@ -610,6 +1756,8 @@ REDIS credis_connect(const char *host, int port, int timeout)
     memcpy(&sa.sin_addr, he->h_addr, sizeof(struct in_addr));
   }
 
+  /* The initial TCP connect intentionally remains the original blocking
+   * connect(2); io_uring is optional and only started after it succeeds. */
   if (connect(fd, (struct sockaddr*)&sa, sizeof(sa)) == -1)
     goto error;
 
@@ -617,6 +1765,19 @@ REDIS credis_connect(const char *host, int port, int timeout)
   rhnd->port = port;
   rhnd->fd = fd;
   rhnd->timeout = timeout;
+
+#if defined(__linux__)
+  if (cr_uring_env_enabled()) {
+    if (cr_uring_init(&rhnd->uring) != 0) {
+      DEBUG("io_uring unavailable (%s), using select fallback", strerror(errno));
+    } else if (cr_uring_probe(&rhnd->uring) != 0) {
+      DEBUG("io_uring opcodes unsupported, using select fallback");
+      /* Clean destroy when probe drained; if it could not, destroy keeps the
+       * ring/buffers permanently leaked and marks the ring inactive. */
+      cr_uring_destroy(&rhnd->uring);
+    }
+  }
+#endif
 
   return rhnd;
 
@@ -670,6 +1831,11 @@ int cr_multikeybulkcommand(REDIS rhnd, const char *cmd, int keyc,
   cr_buffer *buf = &(rhnd->buf);
   int rc;
 
+#if defined(__linux__)
+  if (rhnd->uring.poisoned)
+    return CREDIS_ERR_SEND;
+#endif
+
   buf->len = 0;
   if ((rc = cr_appendstr(buf, cmd, 0)) != 0)
     return rc;
@@ -688,6 +1854,11 @@ int cr_multikeystorecommand(REDIS rhnd, const char *cmd, const char *destkey,
 {
   cr_buffer *buf = &(rhnd->buf);
   int rc;
+
+#if defined(__linux__)
+  if (rhnd->uring.poisoned)
+    return CREDIS_ERR_SEND;
+#endif
 
   buf->len = 0;
   if ((rc = cr_appendstr(buf, cmd, 0)) != 0)

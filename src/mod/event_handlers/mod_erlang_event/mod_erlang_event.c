@@ -35,6 +35,52 @@
  */
 #include <switch.h>
 #include <ei.h>
+#if defined(__linux__)
+#include <errno.h>
+#include <poll.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <time.h>
+#if defined(__has_include)
+#if __has_include(<linux/io_uring.h>) && __has_include(<sys/syscall.h>)
+#include <linux/io_uring.h>
+#define ERLANG_HAVE_LINUX_IO_URING_HEADER 1
+#endif
+#endif
+#endif
+
+/*
+ * Optional Linux io_uring socket readiness/accept path.
+ *
+ * SCOPE / COVERAGE (readiness-only, intentionally restricted):
+ *   This implementation does NOT replace the libei distribution payload path.
+ *   libei still owns the Erlang distribution handshake/version/cookie accept
+ *   (ei_accept_tmo), wire framing/encoding, event/log/API/RPC payload send
+ *   (ei_send / ei_sendto) and payload receive (ei_xreceive_msg_tmo), plus
+ *   epmd registration (ei_publish).  io_uring is used ONLY for:
+ *     - listener/client TCP readability wait (IORING_OP_POLL_ADD);
+ *     - listen-socket accept readiness and epmd HUP/ERR polling;
+ *     - the raw ei_link control-message SEND (erlang_io_uring_send_raw).
+ *
+ * Opt in with <param name="io-uring" value="true"/> in erlang_event.conf or
+ * FS_ERLANG_EVENT_IO_URING=1 in the environment (the environment variable
+ * wins when set).  Default is off.  If io_uring is unavailable, setup fails,
+ * or a poll/ring error occurs, the original ei_accept_tmo / ei receive loops
+ * continue automatically instead of terminating the listener or module.
+ */
+#define ERLANG_IO_URING_ENV "FS_ERLANG_EVENT_IO_URING"
+#if defined(ERLANG_HAVE_LINUX_IO_URING_HEADER)
+#ifndef IORING_ENTER_GETEVENTS
+#define IORING_ENTER_GETEVENTS (1U << 0)
+#endif
+#ifndef IORING_FEAT_SINGLE_MMAP
+#define IORING_FEAT_SINGLE_MMAP (1U << 0)
+#endif
+#endif
+#if defined(ERLANG_HAVE_LINUX_IO_URING_HEADER) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
+#define ERLANG_USE_IO_URING 1
+#endif
 #define DEFINE_GLOBALS
 #include "mod_erlang_event.h"
 
@@ -57,6 +103,887 @@ static void *SWITCH_THREAD_FUNC listener_run(switch_thread_t *thread, void *obj)
 static void launch_listener_thread(listener_t *listener);
 
 session_elem_t *find_session_elem_by_uuid(listener_t *listener, const char *uuid);
+
+static switch_mutex_t *erlang_uring_send_mutex = NULL;
+static int erlang_accept_uring_active = 0;
+
+#if defined(ERLANG_USE_IO_URING)
+/* Stable io_uring UAPI opcode numbers; do not require newer enum names in UAPI headers. */
+#define ERL_IO_OP_POLL_ADD 6u
+#define ERL_IO_OP_TIMEOUT 11u
+#define ERL_IO_OP_ASYNC_CANCEL 14u
+#define ERL_IO_OP_SEND 26u
+#define ERL_URING_OP_SEND 1u
+#define ERL_URING_OP_POLL 2u
+#define ERL_URING_OP_TIMEOUT 3u
+#define ERL_URING_OP_CANCEL 4u
+#define ERL_URING_OP_CANCEL_POLL 5u
+#define ERL_URING_OP_CANCEL_TIMEOUT 6u
+#define ERL_URING_TAG(gen, op, slot) (((uint64_t) (gen) << 32) | ((uint64_t) (op) << 24) | ((uint64_t) (slot) & 0xffffu))
+#define ERL_URING_TAG_GEN(tag) ((uint32_t) ((tag) >> 32))
+#define ERL_URING_TAG_OP(tag) ((uint32_t) (((tag) >> 24) & 0xffu))
+#define ERL_URING_TAG_SLOT(tag) ((uint32_t) ((tag) & 0xffffu))
+
+typedef struct {
+	int fd;
+	unsigned entries;
+	unsigned *sq_head;
+	unsigned *sq_tail;
+	unsigned *sq_mask;
+	unsigned *sq_array;
+	struct io_uring_sqe *sqes;
+	unsigned *cq_head;
+	unsigned *cq_tail;
+	unsigned *cq_mask;
+	struct io_uring_cqe *cqes;
+	void *sq_ring;
+	void *cq_ring;
+	void *sqes_mem;
+	size_t sq_ring_sz;
+	size_t cq_ring_sz;
+	size_t sqes_mem_sz;
+	unsigned sq_local_tail;
+	unsigned sq_queued;
+} erlang_uring_t;
+
+typedef struct {
+	erlang_uring_t ring;
+	int initialized;
+	int ready;
+	int failed;
+	int leaked;
+	uint64_t serial;
+} erlang_send_ctx_t;
+
+typedef struct {
+	erlang_uring_t ring;
+	int fd;
+	int poll_armed;
+	int timeout_armed;
+	uint64_t poll_tag;
+	uint64_t timeout_tag;
+	uint32_t serial;
+	struct timespec ts;
+} erlang_poll_ctx_t;
+
+typedef struct {
+	erlang_uring_t ring;
+	int listen_fd;
+	int epmd_fd;
+	int listen_armed;
+	int epmd_armed;
+	int timeout_armed;
+	int epmd_disabled;
+	uint64_t listen_tag;
+	uint64_t epmd_tag;
+	uint64_t timeout_tag;
+	uint32_t serial;
+	struct timespec ts;
+} erlang_accept_ctx_t;
+
+static erlang_send_ctx_t erlang_send_ctx;
+
+static void erl_uring_destroy(erlang_uring_t *r)
+{
+	if (!r) {
+		return;
+	}
+	if (r->fd >= 0) {
+		close(r->fd);
+		r->fd = -1;
+	}
+	if (r->sqes_mem) {
+		munmap(r->sqes_mem, r->sqes_mem_sz);
+		r->sqes_mem = NULL;
+		r->sqes = NULL;
+	}
+	if (r->cq_ring && r->cq_ring != r->sq_ring) {
+		munmap(r->cq_ring, r->cq_ring_sz);
+	}
+	if (r->sq_ring) {
+		munmap(r->sq_ring, r->sq_ring_sz);
+		r->sq_ring = NULL;
+	}
+	r->cq_ring = NULL;
+}
+
+static int erl_uring_init(erlang_uring_t *r, unsigned entries)
+{
+	struct io_uring_params p;
+	size_t sq_sz, cq_sz;
+	int fd;
+
+	memset(r, 0, sizeof(*r));
+	r->fd = -1;
+	memset(&p, 0, sizeof(p));
+	fd = (int) syscall(__NR_io_uring_setup, entries, &p);
+	if (fd < 0) {
+		return -1;
+	}
+	r->fd = fd;
+	r->entries = p.sq_entries;
+	sq_sz = p.sq_off.array + p.sq_entries * sizeof(unsigned);
+	cq_sz = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
+	if (p.features & IORING_FEAT_SINGLE_MMAP) {
+		if (cq_sz > sq_sz) {
+			sq_sz = cq_sz;
+		}
+	}
+	r->sq_ring_sz = sq_sz;
+	r->cq_ring_sz = cq_sz;
+	r->sq_ring = mmap(NULL, sq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQ_RING);
+	if (r->sq_ring == MAP_FAILED) {
+		r->sq_ring = NULL;
+		goto fail;
+	}
+	if (p.features & IORING_FEAT_SINGLE_MMAP) {
+		r->cq_ring = r->sq_ring;
+	} else {
+		r->cq_ring = mmap(NULL, cq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_CQ_RING);
+		if (r->cq_ring == MAP_FAILED) {
+			r->cq_ring = NULL;
+			goto fail;
+		}
+	}
+	r->sqes_mem_sz = (size_t) p.sq_entries * sizeof(struct io_uring_sqe);
+	r->sqes_mem = mmap(NULL, r->sqes_mem_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES);
+	if (r->sqes_mem == MAP_FAILED) {
+		r->sqes_mem = NULL;
+		goto fail;
+	}
+	r->sq_head = (unsigned *) ((char *) r->sq_ring + p.sq_off.head);
+	r->sq_tail = (unsigned *) ((char *) r->sq_ring + p.sq_off.tail);
+	r->sq_mask = (unsigned *) ((char *) r->sq_ring + p.sq_off.ring_mask);
+	r->sq_array = (unsigned *) ((char *) r->sq_ring + p.sq_off.array);
+	r->sqes = (struct io_uring_sqe *) r->sqes_mem;
+	r->cq_head = (unsigned *) ((char *) r->cq_ring + p.cq_off.head);
+	r->cq_tail = (unsigned *) ((char *) r->cq_ring + p.cq_off.tail);
+	r->cq_mask = (unsigned *) ((char *) r->cq_ring + p.cq_off.ring_mask);
+	r->cqes = (struct io_uring_cqe *) ((char *) r->cq_ring + p.cq_off.cqes);
+	return 0;
+fail:
+	erl_uring_destroy(r);
+	return -1;
+}
+
+static struct io_uring_sqe *erl_uring_get_sqe(erlang_uring_t *r)
+{
+	unsigned head, tail, idx;
+
+	if (!r || r->fd < 0) {
+		return NULL;
+	}
+	tail = r->sq_local_tail;
+	head = __atomic_load_n(r->sq_head, __ATOMIC_ACQUIRE);
+	if (tail - head >= r->entries) {
+		return NULL;
+	}
+	idx = tail & *r->sq_mask;
+	memset(&r->sqes[idx], 0, sizeof(r->sqes[idx]));
+	r->sq_array[idx] = idx;
+	r->sq_local_tail = tail + 1;
+	r->sq_queued++;
+	return &r->sqes[idx];
+}
+
+static int erl_uring_submit_once(erlang_uring_t *r, unsigned min_complete, unsigned flags)
+{
+	unsigned to_submit;
+	unsigned sqh;
+	int ret;
+
+	if (!r || r->fd < 0) {
+		return -1;
+	}
+	to_submit = r->sq_queued;
+	if (to_submit) {
+		__atomic_store_n(r->sq_tail, r->sq_local_tail, __ATOMIC_RELEASE);
+	}
+	if (!to_submit && !min_complete) {
+		return 0;
+	}
+	ret = (int) syscall(__NR_io_uring_enter, r->fd, to_submit, min_complete, flags, NULL, 0);
+	sqh = __atomic_load_n(r->sq_head, __ATOMIC_ACQUIRE);
+	if (r->sq_local_tail >= sqh && r->sq_local_tail - sqh <= r->entries) {
+		r->sq_queued = r->sq_local_tail - sqh;
+	} else {
+		r->sq_queued = 0;
+	}
+	return ret;
+}
+
+static int erl_uring_submit_retry(erlang_uring_t *r, unsigned min_complete, unsigned flags)
+{
+	unsigned spins = 0;
+
+	for (;;) {
+		int ret = erl_uring_submit_once(r, min_complete, flags);
+		if (ret >= 0) {
+			return 0;
+		}
+		if ((errno == EINTR || errno == EAGAIN || errno == EBUSY) && ++spins < 100) {
+			continue;
+		}
+		return -1;
+	}
+}
+
+static int erl_uring_wait_complete(erlang_uring_t *r)
+{
+	unsigned spins = 0;
+
+	for (;;) {
+		int ret = erl_uring_submit_once(r, 1, IORING_ENTER_GETEVENTS);
+		if (ret >= 0) {
+			return 0;
+		}
+		if ((errno == EINTR || errno == EAGAIN || errno == EBUSY) && ++spins < 100) {
+			continue;
+		}
+		return -1;
+	}
+}
+
+static int erl_uring_reap_one(erlang_uring_t *r, struct io_uring_cqe *out)
+{
+	unsigned head, tail;
+
+	if (!r || r->fd < 0) {
+		return 0;
+	}
+	head = __atomic_load_n(r->cq_head, __ATOMIC_ACQUIRE);
+	tail = __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE);
+	if (head == tail) {
+		return 0;
+	}
+	*out = r->cqes[head & *r->cq_mask];
+	__atomic_store_n(r->cq_head, head + 1, __ATOMIC_RELEASE);
+	return 1;
+}
+
+static int erl_uring_has_cqe(erlang_uring_t *r)
+{
+	if (!r || r->fd < 0) {
+		return 0;
+	}
+	return __atomic_load_n(r->cq_head, __ATOMIC_ACQUIRE) != __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE);
+}
+
+static int erl_uring_arm_cancel(erlang_uring_t *r, uint64_t target, uint64_t cancel_tag)
+{
+	struct io_uring_sqe *sqe = erl_uring_get_sqe(r);
+
+	if (!sqe) {
+		return -1;
+	}
+	sqe->opcode = ERL_IO_OP_ASYNC_CANCEL;
+	sqe->fd = -1;
+	sqe->addr = target;
+	sqe->user_data = cancel_tag;
+	return 0;
+}
+
+static void erlang_send_ctx_abort_leak(void)
+{
+	/* A submitted SEND may still be reading the heap send copy. Do not close
+	 * or unmap the ring and do not free the copy: leave both intentionally
+	 * leaked and disable the io_uring send path from here on. */
+	erlang_send_ctx.ready = 0;
+	erlang_send_ctx.failed = 1;
+	erlang_send_ctx.leaked = 1;
+	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+					  "erlang_event io_uring send aborted with an unresolved request; leaking ring and send buffer\n");
+}
+
+static int erlang_send_all_locked(int fd, const char *buf, size_t len)
+{
+	size_t off = 0;
+	unsigned retries = 0;
+	char *sendbuf;
+
+	sendbuf = (char *) malloc(len);
+	if (!sendbuf) {
+		return 0;
+	}
+	memcpy(sendbuf, buf, len);
+
+	while (off < len) {
+		struct io_uring_sqe *sqe;
+		struct io_uring_cqe cqe;
+		uint64_t tag;
+		int res;
+		int got = 0;
+
+		sqe = erl_uring_get_sqe(&erlang_send_ctx.ring);
+		if (!sqe) {
+			if (erlang_send_ctx.ring.sq_queued && erl_uring_submit_retry(&erlang_send_ctx.ring, 0, 0) < 0) {
+				/* Queued SQEs may still reference sendbuf; leak both ring and copy. */
+				erlang_send_ctx_abort_leak();
+				return -1;
+			}
+			sqe = erl_uring_get_sqe(&erlang_send_ctx.ring);
+			if (!sqe) {
+				if (erlang_send_ctx.ring.sq_queued) {
+					erlang_send_ctx_abort_leak();
+					return -1;
+				}
+				free(sendbuf);
+				return 0;
+			}
+		}
+		tag = ERL_URING_TAG((uint32_t) ++erlang_send_ctx.serial, ERL_URING_OP_SEND, 0);
+		sqe->opcode = ERL_IO_OP_SEND;
+		sqe->fd = fd;
+		sqe->addr = (unsigned long) (sendbuf + off);
+		sqe->len = (unsigned int) (len - off);
+		sqe->msg_flags = MSG_NOSIGNAL;
+		sqe->user_data = tag;
+		if (erl_uring_submit_retry(&erlang_send_ctx.ring, 0, 0) < 0) {
+			/* SQ tail was published; the kernel may now read sendbuf. */
+			erlang_send_ctx_abort_leak();
+			return -1;
+		}
+		while (!got) {
+			while (erl_uring_reap_one(&erlang_send_ctx.ring, &cqe)) {
+				if (cqe.user_data == tag) {
+					res = cqe.res;
+					got = 1;
+					break;
+				}
+			}
+			if (!got && erl_uring_wait_complete(&erlang_send_ctx.ring) < 0) {
+				erlang_send_ctx_abort_leak();
+				return -1;
+			}
+		}
+		if (res > 0) {
+			off += (size_t) res;
+			retries = 0;
+			continue;
+		}
+		if (res == -EINTR || res == -EAGAIN || res == -EWOULDBLOCK) {
+			if (++retries > 1000) {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "erlang io_uring send retry limit reached\n");
+				free(sendbuf);
+				return off ? -1 : 0;
+			}
+			if (res == -EAGAIN || res == -EWOULDBLOCK) {
+				switch_yield(1000);
+			}
+			continue;
+		}
+		if (res == 0) {
+			free(sendbuf);
+			return off ? -1 : 0;
+		}
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "erlang io_uring send failed: %s\n", strerror(-res));
+		if (res == -EINVAL || res == -ENOSYS || res == -EOPNOTSUPP) {
+			/* Opcode/feature unsupported; the confirmed request is already retired,
+			 * so tear the idle ring down now instead of leaking it at shutdown. */
+			erl_uring_destroy(&erlang_send_ctx.ring);
+			erlang_send_ctx.initialized = 0;
+			erlang_send_ctx.ready = 0;
+			erlang_send_ctx.failed = 1;
+		}
+		free(sendbuf);
+		return off ? -1 : 0;
+	}
+	free(sendbuf);
+	return 1;
+}
+
+static int erlang_poll_ctx_create(erlang_poll_ctx_t **out, int fd)
+{
+	erlang_poll_ctx_t *ctx;
+
+	if (!out || fd < 0) {
+		return -1;
+	}
+	ctx = calloc(1, sizeof(*ctx));
+	if (!ctx) {
+		return -1;
+	}
+	if (erl_uring_init(&ctx->ring, 16) != 0) {
+		free(ctx);
+		return -1;
+	}
+	ctx->fd = fd;
+	*out = ctx;
+	return 0;
+}
+
+static int erlang_poll_ctx_wait(erlang_poll_ctx_t *ctx, long ms, int *revents)
+{
+	int poll_result = 0, timeout_result = 0, poll_res = 0;
+
+	if (revents) {
+		*revents = 0;
+	}
+	if (!ctx || ctx->ring.fd < 0) {
+		return -1;
+	}
+	if (!ctx->poll_armed) {
+		struct io_uring_sqe *sqe;
+		uint64_t tag;
+
+		sqe = erl_uring_get_sqe(&ctx->ring);
+		if (!sqe) {
+			if (ctx->ring.sq_queued && erl_uring_submit_retry(&ctx->ring, 0, 0) < 0) {
+				return -1;
+			}
+			sqe = erl_uring_get_sqe(&ctx->ring);
+			if (!sqe) {
+				return -1;
+			}
+		}
+		tag = ERL_URING_TAG((uint32_t) ++ctx->serial, ERL_URING_OP_POLL, 0);
+		sqe->opcode = ERL_IO_OP_POLL_ADD;
+		sqe->fd = ctx->fd;
+		sqe->poll32_events = (uint32_t) POLLIN;
+		sqe->user_data = tag;
+		ctx->poll_tag = tag;
+		ctx->poll_armed = 1;
+	}
+	if (!ctx->timeout_armed) {
+		struct io_uring_sqe *sqe;
+		uint64_t tag;
+
+		sqe = erl_uring_get_sqe(&ctx->ring);
+		if (!sqe) {
+			if (ctx->ring.sq_queued && erl_uring_submit_retry(&ctx->ring, 0, 0) < 0) {
+				return -1;
+			}
+			sqe = erl_uring_get_sqe(&ctx->ring);
+			if (!sqe) {
+				return -1;
+			}
+		}
+		ctx->ts.tv_sec = ms / 1000;
+		ctx->ts.tv_nsec = (ms % 1000) * 1000000L;
+		tag = ERL_URING_TAG((uint32_t) ++ctx->serial, ERL_URING_OP_TIMEOUT, 1);
+		sqe->opcode = ERL_IO_OP_TIMEOUT;
+		sqe->fd = -1;
+		sqe->addr = (unsigned long) &ctx->ts;
+		sqe->len = 1;
+		sqe->timeout_flags = 0;
+		sqe->user_data = tag;
+		ctx->timeout_tag = tag;
+		ctx->timeout_armed = 1;
+	}
+	if (ctx->ring.sq_queued && erl_uring_submit_retry(&ctx->ring, 0, 0) < 0) {
+		return -1;
+	}
+	for (;;) {
+		struct io_uring_cqe cqe;
+
+		if (erl_uring_has_cqe(&ctx->ring)) {
+			while (erl_uring_reap_one(&ctx->ring, &cqe)) {
+				uint32_t op = ERL_URING_TAG_OP(cqe.user_data);
+				if (op == ERL_URING_OP_POLL && ctx->poll_armed && cqe.user_data == ctx->poll_tag) {
+					ctx->poll_armed = 0;
+					poll_result = 1;
+					poll_res = cqe.res;
+				} else if (op == ERL_URING_OP_TIMEOUT && ctx->timeout_armed && cqe.user_data == ctx->timeout_tag) {
+					ctx->timeout_armed = 0;
+					timeout_result = 1;
+				}
+			}
+			if (poll_result || timeout_result) {
+				break;
+			}
+		}
+		if (erl_uring_wait_complete(&ctx->ring) < 0) {
+			return -1;
+		}
+	}
+	if (poll_result) {
+		if (poll_res < 0) {
+			return -1;
+		}
+		if (revents) {
+			*revents = poll_res;
+		}
+		return 1;
+	}
+	return 0;
+}
+
+static void erlang_poll_ctx_destroy(erlang_poll_ctx_t *ctx)
+{
+	uint64_t deadline;
+	int sent_poll = 0;
+
+	if (!ctx) {
+		return;
+	}
+	if (ctx->ring.fd < 0) {
+		free(ctx);
+		return;
+	}
+	deadline = switch_micro_time_now() + 2000000;
+	while ((ctx->poll_armed || ctx->timeout_armed) && switch_micro_time_now() < deadline) {
+		struct io_uring_cqe cqe;
+
+		if (ctx->poll_armed && !sent_poll &&
+			erl_uring_arm_cancel(&ctx->ring, ctx->poll_tag,
+								 ERL_URING_TAG((uint32_t) ++ctx->serial, ERL_URING_OP_CANCEL_POLL, 0)) == 0) {
+			sent_poll = 1;
+		}
+		if (!ctx->timeout_armed) {
+			struct io_uring_sqe *sqe = erl_uring_get_sqe(&ctx->ring);
+			if (!sqe) {
+				if (ctx->ring.sq_queued && erl_uring_submit_retry(&ctx->ring, 0, 0) < 0) {
+					break;
+				}
+				sqe = erl_uring_get_sqe(&ctx->ring);
+			}
+			if (!sqe) {
+				break;
+			}
+			{
+				uint64_t tag = ERL_URING_TAG((uint32_t) ++ctx->serial, ERL_URING_OP_TIMEOUT, 1);
+				ctx->ts.tv_sec = 0;
+				ctx->ts.tv_nsec = 50 * 1000000L;
+				sqe->opcode = ERL_IO_OP_TIMEOUT;
+				sqe->fd = -1;
+				sqe->addr = (unsigned long) &ctx->ts;
+				sqe->len = 1;
+				sqe->timeout_flags = 0;
+				sqe->user_data = tag;
+				ctx->timeout_tag = tag;
+				ctx->timeout_armed = 1;
+			}
+		}
+		if (ctx->ring.sq_queued && erl_uring_submit_retry(&ctx->ring, 0, 0) < 0) {
+			break;
+		}
+		if (erl_uring_wait_complete(&ctx->ring) < 0) {
+			break;
+		}
+		while (erl_uring_reap_one(&ctx->ring, &cqe)) {
+			uint32_t op = ERL_URING_TAG_OP(cqe.user_data);
+			if (op == ERL_URING_OP_POLL && ctx->poll_armed && cqe.user_data == ctx->poll_tag) {
+				ctx->poll_armed = 0;
+				sent_poll = 0;
+			} else if (op == ERL_URING_OP_TIMEOUT && ctx->timeout_armed && cqe.user_data == ctx->timeout_tag) {
+				ctx->timeout_armed = 0;
+				if (ctx->poll_armed) {
+					sent_poll = 0;
+				}
+			} else if (op == ERL_URING_OP_CANCEL_POLL && cqe.res < 0) {
+				/* Leave sent_poll set until the wake timeout retries, avoiding a hot loop. */
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG,
+								  "erlang_event poll cancel failed: %s\n", strerror(-cqe.res));
+			}
+		}
+	}
+	if (ctx->poll_armed || ctx->timeout_armed) {
+		/* Incomplete cancel/drain: a pending request may still reference the
+		 * ring or ctx->ts, so intentionally leak context and ring. */
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "erlang_event poll io_uring teardown incomplete; leaking poll context and ring\n");
+		return;
+	}
+	erl_uring_destroy(&ctx->ring);
+	free(ctx);
+}
+
+static int erlang_accept_ctx_create(erlang_accept_ctx_t **out, int listen_fd, int epmd_fd)
+{
+	erlang_accept_ctx_t *ctx;
+
+	if (!out || listen_fd < 0) {
+		return -1;
+	}
+	ctx = calloc(1, sizeof(*ctx));
+	if (!ctx) {
+		return -1;
+	}
+	if (erl_uring_init(&ctx->ring, 16) != 0) {
+		free(ctx);
+		return -1;
+	}
+	ctx->listen_fd = listen_fd;
+	ctx->epmd_fd = epmd_fd;
+	*out = ctx;
+	return 0;
+}
+
+static int erlang_accept_ctx_wait(erlang_accept_ctx_t *ctx, long ms, int *listen_ev, int *epmd_ev)
+{
+	int listen_result = 0, epmd_result = 0, timeout_result = 0;
+	int listen_res = 0, epmd_res = 0;
+
+	if (listen_ev) {
+		*listen_ev = 0;
+	}
+	if (epmd_ev) {
+		*epmd_ev = 0;
+	}
+	if (!ctx || ctx->ring.fd < 0) {
+		return -1;
+	}
+	if (!ctx->listen_armed && ctx->listen_fd >= 0) {
+		struct io_uring_sqe *sqe;
+		uint64_t tag;
+		sqe = erl_uring_get_sqe(&ctx->ring);
+		if (!sqe) {
+			if (ctx->ring.sq_queued && erl_uring_submit_retry(&ctx->ring, 0, 0) < 0) {
+				return -1;
+			}
+			sqe = erl_uring_get_sqe(&ctx->ring);
+			if (!sqe) {
+				return -1;
+			}
+		}
+		tag = ERL_URING_TAG((uint32_t) ++ctx->serial, ERL_URING_OP_POLL, 0);
+		sqe->opcode = ERL_IO_OP_POLL_ADD;
+		sqe->fd = ctx->listen_fd;
+		sqe->poll32_events = (uint32_t) POLLIN;
+		sqe->user_data = tag;
+		ctx->listen_tag = tag;
+		ctx->listen_armed = 1;
+	}
+	if (!ctx->epmd_armed && ctx->epmd_fd >= 0 && !ctx->epmd_disabled) {
+		struct io_uring_sqe *sqe;
+		uint64_t tag;
+		sqe = erl_uring_get_sqe(&ctx->ring);
+		if (!sqe) {
+			if (ctx->ring.sq_queued && erl_uring_submit_retry(&ctx->ring, 0, 0) < 0) {
+				return -1;
+			}
+			sqe = erl_uring_get_sqe(&ctx->ring);
+			if (!sqe) {
+				return -1;
+			}
+		}
+		tag = ERL_URING_TAG((uint32_t) ++ctx->serial, ERL_URING_OP_POLL, 1);
+		sqe->opcode = ERL_IO_OP_POLL_ADD;
+		sqe->fd = ctx->epmd_fd;
+		sqe->poll32_events = (uint32_t) (POLLERR | POLLHUP);
+		sqe->user_data = tag;
+		ctx->epmd_tag = tag;
+		ctx->epmd_armed = 1;
+	}
+	if (!ctx->timeout_armed) {
+		struct io_uring_sqe *sqe;
+		uint64_t tag;
+		sqe = erl_uring_get_sqe(&ctx->ring);
+		if (!sqe) {
+			if (ctx->ring.sq_queued && erl_uring_submit_retry(&ctx->ring, 0, 0) < 0) {
+				return -1;
+			}
+			sqe = erl_uring_get_sqe(&ctx->ring);
+			if (!sqe) {
+				return -1;
+			}
+		}
+		ctx->ts.tv_sec = ms / 1000;
+		ctx->ts.tv_nsec = (ms % 1000) * 1000000L;
+		tag = ERL_URING_TAG((uint32_t) ++ctx->serial, ERL_URING_OP_TIMEOUT, 2);
+		sqe->opcode = ERL_IO_OP_TIMEOUT;
+		sqe->fd = -1;
+		sqe->addr = (unsigned long) &ctx->ts;
+		sqe->len = 1;
+		sqe->timeout_flags = 0;
+		sqe->user_data = tag;
+		ctx->timeout_tag = tag;
+		ctx->timeout_armed = 1;
+	}
+	if (ctx->ring.sq_queued && erl_uring_submit_retry(&ctx->ring, 0, 0) < 0) {
+		return -1;
+	}
+	for (;;) {
+		struct io_uring_cqe cqe;
+		if (erl_uring_has_cqe(&ctx->ring)) {
+			while (erl_uring_reap_one(&ctx->ring, &cqe)) {
+				uint32_t op = ERL_URING_TAG_OP(cqe.user_data);
+				uint32_t slot = ERL_URING_TAG_SLOT(cqe.user_data);
+				if (op == ERL_URING_OP_POLL && slot == 0 && ctx->listen_armed && cqe.user_data == ctx->listen_tag) {
+					ctx->listen_armed = 0;
+					listen_result = 1;
+					listen_res = cqe.res;
+				} else if (op == ERL_URING_OP_POLL && slot == 1 && ctx->epmd_armed && cqe.user_data == ctx->epmd_tag) {
+					ctx->epmd_armed = 0;
+					ctx->epmd_disabled = 1;
+					epmd_result = 1;
+					epmd_res = cqe.res;
+				} else if (op == ERL_URING_OP_TIMEOUT && ctx->timeout_armed && cqe.user_data == ctx->timeout_tag) {
+					ctx->timeout_armed = 0;
+					timeout_result = 1;
+				}
+			}
+			if (listen_result || epmd_result || timeout_result) {
+				break;
+			}
+		}
+		if (erl_uring_wait_complete(&ctx->ring) < 0) {
+			return -1;
+		}
+	}
+	if (listen_result) {
+		if (listen_res < 0) {
+			return -1;
+		}
+		if (listen_ev) {
+			*listen_ev = listen_res;
+		}
+	}
+	if (epmd_result) {
+		if (epmd_res < 0) {
+			return -1;
+		}
+		if (epmd_ev) {
+			*epmd_ev = epmd_res;
+		}
+	}
+	return (listen_result || epmd_result) ? 1 : 0;
+}
+
+static void erlang_accept_ctx_destroy(erlang_accept_ctx_t *ctx)
+{
+	uint64_t deadline;
+	int sent_listen = 0, sent_epmd = 0;
+
+	if (!ctx) {
+		return;
+	}
+	if (ctx->ring.fd < 0) {
+		free(ctx);
+		return;
+	}
+	deadline = switch_micro_time_now() + 2000000;
+	while ((ctx->listen_armed || ctx->epmd_armed || ctx->timeout_armed) && switch_micro_time_now() < deadline) {
+		struct io_uring_cqe cqe;
+
+		if (ctx->listen_armed && !sent_listen &&
+			erl_uring_arm_cancel(&ctx->ring, ctx->listen_tag,
+								 ERL_URING_TAG((uint32_t) ++ctx->serial, ERL_URING_OP_CANCEL_POLL, 0)) == 0) {
+			sent_listen = 1;
+		}
+		if (ctx->epmd_armed && !sent_epmd &&
+			erl_uring_arm_cancel(&ctx->ring, ctx->epmd_tag,
+								 ERL_URING_TAG((uint32_t) ++ctx->serial, ERL_URING_OP_CANCEL_POLL, 1)) == 0) {
+			sent_epmd = 1;
+		}
+		if (!ctx->timeout_armed) {
+			struct io_uring_sqe *sqe = erl_uring_get_sqe(&ctx->ring);
+			if (!sqe) {
+				if (ctx->ring.sq_queued && erl_uring_submit_retry(&ctx->ring, 0, 0) < 0) {
+					break;
+				}
+				sqe = erl_uring_get_sqe(&ctx->ring);
+			}
+			if (!sqe) {
+				break;
+			}
+			{
+				uint64_t tag = ERL_URING_TAG((uint32_t) ++ctx->serial, ERL_URING_OP_TIMEOUT, 2);
+				ctx->ts.tv_sec = 0;
+				ctx->ts.tv_nsec = 50 * 1000000L;
+				sqe->opcode = ERL_IO_OP_TIMEOUT;
+				sqe->fd = -1;
+				sqe->addr = (unsigned long) &ctx->ts;
+				sqe->len = 1;
+				sqe->timeout_flags = 0;
+				sqe->user_data = tag;
+				ctx->timeout_tag = tag;
+				ctx->timeout_armed = 1;
+			}
+		}
+		if (ctx->ring.sq_queued && erl_uring_submit_retry(&ctx->ring, 0, 0) < 0) {
+			break;
+		}
+		if (erl_uring_wait_complete(&ctx->ring) < 0) {
+			break;
+		}
+		while (erl_uring_reap_one(&ctx->ring, &cqe)) {
+			uint32_t op = ERL_URING_TAG_OP(cqe.user_data);
+			if (op == ERL_URING_OP_POLL && cqe.user_data == ctx->listen_tag && ctx->listen_armed) {
+				ctx->listen_armed = 0;
+				sent_listen = 0;
+			} else if (op == ERL_URING_OP_POLL && cqe.user_data == ctx->epmd_tag && ctx->epmd_armed) {
+				ctx->epmd_armed = 0;
+				sent_epmd = 0;
+			} else if (op == ERL_URING_OP_TIMEOUT && cqe.user_data == ctx->timeout_tag && ctx->timeout_armed) {
+				ctx->timeout_armed = 0;
+				if (ctx->listen_armed) {
+					sent_listen = 0;
+				}
+				if (ctx->epmd_armed) {
+					sent_epmd = 0;
+				}
+			} else if (op == ERL_URING_OP_CANCEL_POLL && cqe.res < 0) {
+				/* Retry after the next wake timeout; do not hot-loop here. */
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG,
+								  "erlang_event accept poll cancel failed: %s\n", strerror(-cqe.res));
+			}
+		}
+	}
+	if (ctx->listen_armed || ctx->epmd_armed || ctx->timeout_armed) {
+		/* Incomplete cancel/drain: keep context, ring and timeout storage alive. */
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "erlang_event accept io_uring teardown incomplete; leaking accept context and ring\n");
+		return;
+	}
+	erl_uring_destroy(&ctx->ring);
+	free(ctx);
+}
+#endif /* ERLANG_USE_IO_URING */
+
+int erlang_io_uring_send_raw(int fd, const char *buf, size_t len)
+{
+	if (!prefs.io_uring || fd < 0 || !buf || !len) {
+		return 0;
+	}
+#if defined(ERLANG_USE_IO_URING)
+	if (!erlang_uring_send_mutex) {
+		return 0;
+	}
+	switch_mutex_lock(erlang_uring_send_mutex);
+	if (!erlang_send_ctx.ready && !erlang_send_ctx.failed) {
+		if (erl_uring_init(&erlang_send_ctx.ring, 16) == 0) {
+			erlang_send_ctx.initialized = 1;
+			erlang_send_ctx.ready = 1;
+		} else {
+			erlang_send_ctx.failed = 1;
+		}
+	}
+	{
+		int rc;
+		if (!erlang_send_ctx.ready) {
+			switch_mutex_unlock(erlang_uring_send_mutex);
+			return 0;
+		}
+		rc = erlang_send_all_locked(fd, buf, len);
+		switch_mutex_unlock(erlang_uring_send_mutex);
+		return rc;
+	}
+#else
+	return 0;
+#endif
+}
+
+void erlang_io_uring_shutdown(void)
+{
+#if defined(ERLANG_USE_IO_URING)
+	if (!erlang_uring_send_mutex) {
+		return;
+	}
+	switch_mutex_lock(erlang_uring_send_mutex);
+	if (erlang_send_ctx.leaked) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "erlang_event io_uring send ring left leaked after incomplete teardown\n");
+		erlang_send_ctx.ready = 0;
+	} else {
+		if (erlang_send_ctx.initialized || erlang_send_ctx.ready) {
+			erl_uring_destroy(&erlang_send_ctx.ring);
+		}
+		memset(&erlang_send_ctx, 0, sizeof(erlang_send_ctx));
+	}
+	switch_mutex_unlock(erlang_uring_send_mutex);
+#endif
+}
 
 static switch_status_t socket_logger(const switch_log_node_t *node, switch_log_level_t level)
 {
@@ -970,6 +1897,17 @@ static void listener_main_loop(listener_t *listener)
 	int status = 1;
 	int recv_erl_errno = ETIMEDOUT;
 	int msgs_sent = 0; /* how many messages we sent in a loop */
+	int waited_for_io = 0;
+#if defined(ERLANG_USE_IO_URING)
+	erlang_poll_ctx_t *poll_ctx = NULL;
+
+	if (prefs.io_uring) {
+		if (erlang_poll_ctx_create(&poll_ctx, (int) listener->sockdes) != 0) {
+			poll_ctx = NULL;
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "erlang_event io_uring poll setup failed, using traditional ei receive loop\n");
+		}
+	}
+#endif
 
 	while ((status >= 0 || recv_erl_errno == ETIMEDOUT || recv_erl_errno == EAGAIN) && !prefs.done) {
 		erlang_msg msg;
@@ -980,13 +1918,51 @@ static void listener_main_loop(listener_t *listener)
 		ei_x_new_with_version(&rbuf);
 
 		msgs_sent = 0;
+		waited_for_io = 0;
 
 		/* do we need the mutex when reading? */
 		/*switch_mutex_lock(listener->sock_mutex); */
-		status = ei_xreceive_msg_tmo(listener->sockdes, &msg, &buf, 1);
-		/* snapshot erl_errno before any outbound ei call (queue flushers below)
-		   clobbers this thread-local slot. */
-		recv_erl_errno = erl_errno;
+#if defined(ERLANG_USE_IO_URING)
+		if (poll_ctx) {
+			int revents = 0;
+			int wrc = erlang_poll_ctx_wait(poll_ctx, 10, &revents);
+
+			if (prefs.done) {
+				status = ERL_ERROR;
+				recv_erl_errno = ETIMEDOUT;
+			} else if (wrc < 0) {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+								  "erlang_event io_uring poll failed, falling back to traditional ei receive loop\n");
+				erlang_poll_ctx_destroy(poll_ctx);
+				poll_ctx = NULL;
+			} else if (wrc == 0) {
+				status = ERL_ERROR;
+				recv_erl_errno = ETIMEDOUT;
+				waited_for_io = 1;
+			} else if (revents & POLLNVAL) {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+								  "erlang_event listener socket POLLNVAL, falling back to traditional ei receive loop\n");
+				erlang_poll_ctx_destroy(poll_ctx);
+				poll_ctx = NULL;
+			} else if (revents & (POLLIN | POLLERR | POLLHUP)) {
+				status = ei_xreceive_msg_tmo(listener->sockdes, &msg, &buf, 1);
+				/* snapshot erl_errno before any outbound ei call (queue flushers below)
+				   clobbers this thread-local slot. */
+				recv_erl_errno = erl_errno;
+			} else {
+				status = ERL_ERROR;
+				recv_erl_errno = EAGAIN;
+				waited_for_io = 1;
+			}
+		}
+		if (!poll_ctx)
+#endif
+		{
+			status = ei_xreceive_msg_tmo(listener->sockdes, &msg, &buf, 1);
+			/* snapshot erl_errno before any outbound ei call (queue flushers below)
+			   clobbers this thread-local slot. */
+			recv_erl_errno = erl_errno;
+		}
 		/*switch_mutex_unlock(listener->sock_mutex); */
 
 		switch (status) {
@@ -1007,6 +1983,11 @@ static void listener_main_loop(listener_t *listener)
 					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "handle_msg requested exit\n");
 					ei_x_free(&buf);
 					ei_x_free(&rbuf);
+#if defined(ERLANG_USE_IO_URING)
+					if (poll_ctx) {
+						erlang_poll_ctx_destroy(poll_ctx);
+					}
+#endif
 					return;
 				}
 				break;
@@ -1024,6 +2005,11 @@ static void listener_main_loop(listener_t *listener)
 					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "handle_msg requested exit\n");
 					ei_x_free(&buf);
 					ei_x_free(&rbuf);
+#if defined(ERLANG_USE_IO_URING)
+					if (poll_ctx) {
+						erlang_poll_ctx_destroy(poll_ctx);
+					}
+#endif
 					return;
 				}
 				break;
@@ -1062,6 +2048,11 @@ static void listener_main_loop(listener_t *listener)
 		msgs_sent += check_event_queue(listener);
 		if (check_attached_sessions(listener, &msgs_sent) != SWITCH_STATUS_SUCCESS) {
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "check_attached_sessions requested exit\n");
+#if defined(ERLANG_USE_IO_URING)
+			if (poll_ctx) {
+				erlang_poll_ctx_destroy(poll_ctx);
+			}
+#endif
 			return;
 		}
 
@@ -1071,10 +2062,17 @@ static void listener_main_loop(listener_t *listener)
 #ifdef EI_DEBUG
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "%d messages sent in a loop\n", msgs_sent);
 #endif
+		} else if (waited_for_io) {
+			/* io_uring already waited for the idle interval. */
 		} else { /* no more messages right now, relax */
 			switch_yield(10000);
 		}
 	}
+#if defined(ERLANG_USE_IO_URING)
+	if (poll_ctx) {
+		erlang_poll_ctx_destroy(poll_ctx);
+	}
+#endif
 	if (prefs.done) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "shutting down listener\n");
 	} else {
@@ -1282,11 +2280,29 @@ static int config(void)
 					prefs.max_log_bulk = atoi(val);
 				} else if (!strcasecmp(var, "stop-on-bind-error")) {
 					prefs.stop_on_bind_error = switch_true(val) ? 1 : 0;
+				} else if (!strcasecmp(var, "io-uring")) {
+					prefs.io_uring = switch_true(val) ? 1 : 0;
 				}
 			}
 		}
 		switch_xml_free(xml);
 	}
+
+	{
+		const char *env = getenv(ERLANG_IO_URING_ENV);
+		if (env && *env) {
+			prefs.io_uring = switch_true(env) ? 1 : 0;
+		}
+	}
+#if defined(ERLANG_USE_IO_URING)
+	if (prefs.io_uring) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "erlang_event io_uring socket path enabled\n");
+	}
+#else
+	if (prefs.io_uring) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "erlang_event io_uring requested but not available on this platform; using traditional ei I/O\n");
+	}
+#endif
 
 	if (zstr(prefs.ip)) {
 		set_pref_ip("0.0.0.0");
@@ -1947,6 +2963,7 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_erlang_event_load)
 	module_pool = pool;
 
 	memset(&prefs, 0, sizeof(prefs));
+	switch_mutex_init(&erlang_uring_send_mutex, SWITCH_MUTEX_NESTED, pool);
 
 	switch_thread_rwlock_create(&mod_erlang_event_globals.listener_rwlock, pool);
 	switch_thread_rwlock_create(&mod_erlang_event_globals.bindings_rwlock, pool);
@@ -2007,6 +3024,9 @@ SWITCH_MODULE_RUNTIME_FUNCTION(mod_erlang_event_runtime)
 	int clientfd;
 	switch_os_socket_t epmdfd = SWITCH_SOCK_INVALID;
 	switch_socket_t *epmd_sock = NULL;
+#if defined(ERLANG_USE_IO_URING)
+	erlang_accept_ctx_t *accept_ctx = NULL;
+#endif
 
 	if (switch_core_new_memory_pool(&pool) != SWITCH_STATUS_SUCCESS) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "OH OH no pool\n");
@@ -2100,8 +3120,49 @@ SWITCH_MODULE_RUNTIME_FUNCTION(mod_erlang_event_runtime)
 
 	listen_list.ready = 1;
 
+#if defined(ERLANG_USE_IO_URING)
+	if (prefs.io_uring && !prefs.done) {
+		if (erlang_accept_ctx_create(&accept_ctx, (int) sockdes, (int) epmdfd) != 0) {
+			accept_ctx = NULL;
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "erlang_event io_uring accept setup failed, using traditional ei_accept_tmo loop\n");
+		} else {
+			switch_mutex_lock(listen_list.sock_mutex);
+			erlang_accept_uring_active = 1;
+			switch_mutex_unlock(listen_list.sock_mutex);
+		}
+	}
+#endif
 
 	while (!prefs.done) {
+#if defined(ERLANG_USE_IO_URING)
+		if (accept_ctx) {
+			int listen_ev = 0, epmd_ev = 0;
+			int wrc = erlang_accept_ctx_wait(accept_ctx, 100, &listen_ev, &epmd_ev);
+
+			if (prefs.done) {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "Shutting Down\n");
+				break;
+			}
+			if (wrc < 0) {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+								  "erlang_event io_uring accept poll failed, falling back to traditional ei_accept_tmo loop\n");
+				erlang_accept_ctx_destroy(accept_ctx);
+				accept_ctx = NULL;
+			} else {
+				if (epmd_ev & (POLLERR | POLLHUP | POLLNVAL)) {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "epmd connection error/closed (poll 0x%x)\n", epmd_ev);
+				}
+				if (listen_ev & POLLNVAL) {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+									  "erlang_event listen socket POLLNVAL, falling back to traditional ei_accept_tmo loop\n");
+					erlang_accept_ctx_destroy(accept_ctx);
+					accept_ctx = NULL;
+				} else if (!(listen_ev & (POLLIN | POLLERR | POLLHUP))) {
+					continue;
+				}
+			}
+		}
+#endif
 		/* zero out errno because ei_accept doesn't differentiate between a
 		 * failed authentication or a socket failure, or a client version
 		 * mismatch or a godzilla attack */
@@ -2146,6 +3207,12 @@ SWITCH_MODULE_RUNTIME_FUNCTION(mod_erlang_event_runtime)
 		}
 	}
   end:
+#if defined(ERLANG_USE_IO_URING)
+	if (accept_ctx) {
+		erlang_accept_ctx_destroy(accept_ctx);
+		accept_ctx = NULL;
+	}
+#endif
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Exiting module mod_erlang_event\n");
 
 	/* cleanup epmd registration */
@@ -2154,6 +3221,11 @@ SWITCH_MODULE_RUNTIME_FUNCTION(mod_erlang_event_runtime)
 	epmdfd = -1;
 
 	close_socket(&listen_list.sock);
+#if defined(ERLANG_USE_IO_URING)
+	switch_mutex_lock(listen_list.sock_mutex);
+	erlang_accept_uring_active = 0;
+	switch_mutex_unlock(listen_list.sock_mutex);
+#endif
 
 	if (pool) {
 		switch_core_destroy_memory_pool(&pool);
@@ -2181,7 +3253,19 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_erlang_event_shutdown)
 
 	switch_log_unbind_logger(socket_logger);
 
-	close_socket(&listen_list.sock);
+	{
+		int accept_uring_active;
+
+		switch_mutex_lock(listen_list.sock_mutex);
+		accept_uring_active = erlang_accept_uring_active;
+		switch_mutex_unlock(listen_list.sock_mutex);
+		if (!accept_uring_active) {
+			close_socket(&listen_list.sock);
+		}
+		/* When the io_uring accept loop owns the listen fd, its 100ms timeout
+		 * observes prefs.done, cancels pending poll SQEs, and closes the socket
+		 * itself so the fd is not closed while a poll request is in flight. */
+	}
 
 	while (prefs.threads) {
 		switch_yield(10000);
@@ -2206,6 +3290,8 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_erlang_event_shutdown)
 #endif
 
 	switch_thread_rwlock_unlock(mod_erlang_event_globals.listener_rwlock);
+
+	erlang_io_uring_shutdown();
 
 	switch_sleep(1500000);		/* sleep for 1.5 seconds */
 

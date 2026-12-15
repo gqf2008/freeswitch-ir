@@ -166,7 +166,7 @@ switch_status_t mod_smpp_do_config()
 		for (gateway = switch_xml_child(gateways, "gateway"); gateway; gateway = gateway->next) {
 			mod_smpp_gateway_t *new_gateway = NULL;
 			char *host = NULL, *system_id = NULL, *password = NULL, *profile = NULL, *system_type = NULL;
-			int port = 0, debug = 0;
+			int port = 0, debug = 0, io_uring = 0;
 
 			char *name = (char *)switch_xml_attr_soft(gateway, "name");
 
@@ -188,11 +188,13 @@ switch_status_t mod_smpp_do_config()
 						profile = (char *) switch_xml_attr_soft(param, "value");
 					} else if ( ! strncmp(var, "system_type", 11) ) {
 						system_type = (char *) switch_xml_attr_soft(param, "value");
+					} else if ( ! strncmp(var, "io-uring", 8) ) {
+						io_uring = switch_true(switch_xml_attr_soft(param, "value"));
 					}
 				}
 			}
 
-			if ( mod_smpp_gateway_create(&new_gateway, name, host, port, debug, system_id, password, system_type, profile) == SWITCH_STATUS_SUCCESS) {
+			if ( mod_smpp_gateway_create(&new_gateway, name, host, port, debug, system_id, password, system_type, profile, io_uring) == SWITCH_STATUS_SUCCESS) {
 				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Created gateway[%s]\n", name);
 			} else {
 				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to create gateway[%s]\n", name);

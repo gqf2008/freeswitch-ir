@@ -32,6 +32,13 @@
 #include <switch.h>
 #include "credis.h"
 
+/* Optional Linux io_uring socket transport for credis: set
+ * FS_REDIS_IO_URING=1 (or true/yes/on) in the environment to opt in.  The
+ * default and automatic fallback remain credis's original select()+recv/send()
+ * path.  credis_connect() itself intentionally keeps its original blocking
+ * connect(2); io_uring is initialized only after connect succeeds.  See the
+ * transport documentation in credis.c. */
+
 SWITCH_MODULE_LOAD_FUNCTION(mod_redis_load);
 SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_redis_shutdown);
 SWITCH_MODULE_DEFINITION(mod_redis, mod_redis_load, mod_redis_shutdown, NULL);

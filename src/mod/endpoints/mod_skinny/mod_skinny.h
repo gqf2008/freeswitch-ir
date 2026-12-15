@@ -125,6 +125,10 @@ struct skinny_profile {
 	int debug;
 	int auto_restart;
 	int non_blocking;
+	/* Opt-in Linux io_uring for self-managed accept/read/write; enabled by
+	 * profile param "io-uring" or FS_SKINNY_IO_URING=1. Defaults to the
+	 * traditional APR/switch_socket path. */
+	int io_uring;
 	switch_hash_t *soft_key_set_sets_hash;
 	switch_hash_t *device_type_params_hash;
 	/* lock on device names for multiple connection handling */
@@ -148,6 +152,7 @@ struct skinny_profile {
 	uint32_t ob_failed_calls;
 	/* listener */
 	int listener_threads;
+	volatile int profile_thread_running;
 	switch_mutex_t *listener_mutex;
 	switch_socket_t *sock;
 	switch_mutex_t *sock_mutex;
@@ -198,6 +203,7 @@ typedef enum {
 } listener_flag_t;
 
 #define SKINNY_MAX_LINES 42
+struct skinny_io_uring;
 struct listener {
 	skinny_profile_t *profile;
 	char device_name[16];
@@ -210,6 +216,11 @@ struct listener {
 	switch_socket_t *sock;
 	switch_memory_pool_t *pool;
 	switch_thread_rwlock_t *rwlock;
+	struct skinny_io_uring *io_ring;
+	struct skinny_io_uring *send_ring;
+	switch_mutex_t *send_mutex;
+	int send_ring_failed;
+	int io_traditional_ready;
 	char remote_ip[50];
 	switch_port_t remote_port;
 	char local_ip[50];
@@ -321,6 +332,8 @@ switch_status_t kill_listener(listener_t *listener, void *pvt);
 switch_status_t keepalive_listener(listener_t *listener, void *pvt);
 void skinny_clean_listener_from_db(listener_t *listener);
 void skinny_clean_device_from_db(listener_t *listener, char *device_name);
+switch_status_t skinny_socket_recv(listener_t *listener, char *buf, switch_size_t *len);
+switch_status_t skinny_socket_send(listener_t *listener, const char *buf, switch_size_t *len);
 
 /*****************************************************************************/
 /* DEVICE NAME LOCK FUNCTIONS */

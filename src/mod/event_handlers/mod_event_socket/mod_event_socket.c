@@ -32,6 +32,63 @@
  */
 #include <switch.h>
 
+/*
+ * Optional Linux io_uring path for the self-managed ESL TCP listener and
+ * client sockets (accept, read, write and poll wakeups).
+ *
+ * Feature switch (default off; the traditional threaded/poll path is used
+ * unless explicitly enabled):
+ *   - environment variable: FS_EVENT_SOCKET_IO_URING=1
+ *   - event_socket.conf: <param name="io-uring" value="true"/>
+ *
+ * When enabled, raw io_uring syscalls (io_uring_setup, io_uring_enter) are
+ * used for the listening socket ACCEPT and for per-listener nonblocking RECV,
+ * SEND and POLL wakeups. If the syscall, an opcode or a ring is unavailable,
+ * every operation automatically falls back to switch_socket_* / switch_poll.
+ *
+ * Ownership / lifecycle rules:
+ *   - Kernel-visible buffers belong to the ring until their matching CQE is
+ *     reaped or an ASYNC_CANCEL has completed. They are never reused or freed
+ *     while a request is in flight.
+ *   - sqe->user_data encodes a magic tag, op kind, sequence and ring
+ *     generation. CQEs with a mismatched generation/kind/sequence are ignored.
+ *   - EAGAIN/EINTR and partial reads/writes are handled explicitly; a partial
+ *     write advances the owned buffer and SEND resumes from the new offset.
+ *   - Ring teardown cancels any remaining in-flight request, tracks and
+ *     drains the ASYNC_CANCEL SQEs/CQEs themselves, and only then frees
+ *     buffers. If completion of any request, cancel or timeout cannot be
+ *     confirmed, the ring, its mappings and kernel-visible buffers are
+ *     intentionally leaked instead of being unmapped/freed or reused (avoids
+ *     a use-after-free in the kernel).
+ */
+#if defined(__linux__) && defined(__has_include)
+# if __has_include(<linux/io_uring.h>) && __has_include(<sys/syscall.h>)
+#  include <linux/io_uring.h>
+#  include <sys/syscall.h>
+#  if defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter) && \
+	  defined(IORING_ENTER_GETEVENTS) && defined(IORING_FEAT_SINGLE_MMAP) && \
+	  defined(IORING_FEAT_EXT_ARG)
+#   define FS_ES_IO_URING_SUPPORTED 1
+#  endif
+# endif
+#endif
+#ifndef FS_ES_IO_URING_SUPPORTED
+#define FS_ES_IO_URING_SUPPORTED 0
+#endif
+
+#if FS_ES_IO_URING_SUPPORTED
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <poll.h>
+#include <unistd.h>
+#include <time.h>
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+#endif
+
 #define CMD_BUFLEN 1024 * 1000
 #define MAX_QUEUE_LEN 100000
 #define MAX_MISSED 500
@@ -103,6 +160,11 @@ struct listener {
 	switch_pollfd_t *pollfd;
 	uint8_t lock_acquired;
 	uint8_t finished;
+#if FS_ES_IO_URING_SUPPORTED
+	struct es_uring *ring_in;
+	struct es_uring *ring_out;
+	switch_mutex_t *send_mutex;
+#endif
 };
 
 typedef struct listener listener_t;
@@ -134,8 +196,1106 @@ static struct {
 	uint32_t id;
 	int nat_map;
 	int stop_on_bind_error;
+	/* Opt-in io_uring transport; default 0 preserves traditional IO.
+	   Enabled by FS_EVENT_SOCKET_IO_URING=1 or event_socket.conf io-uring=true. */
+	int io_uring;
 } prefs;
 
+
+/*
+ * Optional io_uring transport for ESL listener sockets.
+ *
+ * Events on a listener are handled by one listener thread, while replies from
+ * api_exec(), send_disconnect() and kill_listener() may come from other
+ * threads. ring_in (recv + poll wakeups) is owned exclusively by the listener
+ * thread; ring_out (send) is serialized by listener->send_mutex.
+ */
+#if FS_ES_IO_URING_SUPPORTED
+
+#define ES_URING_ENTRIES 8
+#define ES_URING_RECV_BUF 16384
+#define ES_URING_UD_MAGIC 0xA5u
+#define ES_URING_INTERNAL_ERR (-1000000)
+
+typedef enum {
+	ES_URING_OP_RECV = 1,
+	ES_URING_OP_SEND,
+	ES_URING_OP_POLL,
+	ES_URING_OP_TIMEOUT,
+	ES_URING_OP_ACCEPT,
+	ES_URING_OP_CANCEL
+} es_uring_op_t;
+
+typedef struct es_uring_expect {
+	es_uring_op_t op;
+	uint32_t seq;
+	uint64_t ud;
+	int seen;
+	int res;
+} es_uring_expect_t;
+
+typedef struct es_uring {
+	int ring_fd;
+	struct io_uring_params params;
+	void *sq_ring;
+	size_t sq_ring_sz;
+	void *cq_ring;
+	size_t cq_ring_sz;
+	int single_mmap;
+	struct io_uring_sqe *sqes;
+	size_t sqes_sz;
+	unsigned *sq_head;
+	unsigned *sq_tail;
+	unsigned *sq_mask;
+	unsigned *sq_array;
+	unsigned *cq_head;
+	unsigned *cq_tail;
+	unsigned *cq_mask;
+	struct io_uring_cqe *cqes;
+	uint8_t generation;
+	uint8_t broken;
+	uint8_t op_unsupported;
+	uint32_t seq;
+	uint64_t inflight_ud[2];
+	uint8_t inflight_count;
+	uint64_t aux_ud;
+	uint8_t aux_pending;
+	/* ASYNC_CANCEL SQEs are kernel-owned requests too: track both the cancel
+	   request's own user_data and the target it cancels until its CQE is
+	   reaped. */
+	uint64_t cancel_ud[ES_URING_ENTRIES];
+	uint64_t cancel_target_ud[ES_URING_ENTRIES];
+	uint8_t cancel_count;
+	char *recv_buf;
+	char *pending_send_buf;
+	size_t pending_send_len;
+	struct timespec timeout_ts;
+	struct timespec abort_ts;
+	struct sockaddr_storage accept_ss;
+	socklen_t accept_slen;
+} es_uring_t;
+
+static uint64_t es_uring_make_ud(es_uring_t *r, es_uring_op_t op, uint32_t seq)
+{
+	return ((uint64_t)ES_URING_UD_MAGIC << 56) |
+		((uint64_t)(seq & 0xFFFFFFFFu) << 16) |
+		((uint64_t)((unsigned)op & 0xFFu) << 8) |
+		(uint64_t)(r->generation & 0xFFu);
+}
+
+static int es_uring_parse_ud(uint64_t ud, uint8_t *op, uint32_t *seq, uint8_t *generation)
+{
+	if ((ud >> 56) != ES_URING_UD_MAGIC) {
+		return 0;
+	}
+	*generation = (uint8_t)(ud & 0xFFu);
+	*op = (uint8_t)((ud >> 8) & 0xFFu);
+	*seq = (uint32_t)((ud >> 16) & 0xFFFFFFFFu);
+	return 1;
+}
+
+static void es_uring_close_unmap(es_uring_t *r)
+{
+	if (!r) {
+		return;
+	}
+	if (r->sqes) {
+		munmap(r->sqes, r->sqes_sz);
+		r->sqes = NULL;
+	}
+	if (r->sq_ring) {
+		munmap(r->sq_ring, r->sq_ring_sz);
+		r->sq_ring = NULL;
+	}
+	if (!r->single_mmap && r->cq_ring) {
+		munmap(r->cq_ring, r->cq_ring_sz);
+		r->cq_ring = NULL;
+	}
+	r->cq_ring = NULL;
+	if (r->ring_fd >= 0) {
+		close(r->ring_fd);
+		r->ring_fd = -1;
+	}
+}
+
+static es_uring_t *es_uring_create(unsigned entries)
+{
+	es_uring_t *r;
+	struct io_uring_params *p;
+	unsigned sq_ring_sz, cq_ring_sz;
+	void *sq = NULL, *cq = NULL;
+	int fd;
+	int saved_errno;
+
+	r = (es_uring_t *)calloc(1, sizeof(*r));
+	if (!r) {
+		errno = ENOMEM;
+		return NULL;
+	}
+	r->ring_fd = -1;
+	r->generation = 1;
+	p = &r->params;
+	memset(p, 0, sizeof(*p));
+
+	fd = (int)syscall(__NR_io_uring_setup, entries, p);
+	if (fd < 0) {
+		saved_errno = errno;
+		free(r);
+		errno = saved_errno;
+		return NULL;
+	}
+	r->ring_fd = fd;
+
+	sq_ring_sz = p->sq_off.array + p->sq_entries * (unsigned)sizeof(unsigned);
+	cq_ring_sz = p->cq_off.cqes + p->cq_entries * (unsigned)sizeof(struct io_uring_cqe);
+
+	if (p->features & IORING_FEAT_SINGLE_MMAP) {
+		unsigned sz = sq_ring_sz > cq_ring_sz ? sq_ring_sz : cq_ring_sz;
+		sq = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, IORING_OFF_SQ_RING);
+		if (sq == MAP_FAILED) {
+			sq = NULL;
+			goto fail;
+		}
+		r->sq_ring = sq;
+		r->cq_ring = sq;
+		r->sq_ring_sz = sz;
+		r->cq_ring_sz = sz;
+		r->single_mmap = 1;
+	} else {
+		sq = mmap(NULL, sq_ring_sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, IORING_OFF_SQ_RING);
+		if (sq == MAP_FAILED) {
+			sq = NULL;
+			goto fail;
+		}
+		r->sq_ring = sq;
+		r->sq_ring_sz = sq_ring_sz;
+		cq = mmap(NULL, cq_ring_sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, IORING_OFF_CQ_RING);
+		if (cq == MAP_FAILED) {
+			cq = NULL;
+			goto fail;
+		}
+		r->cq_ring = cq;
+		r->cq_ring_sz = cq_ring_sz;
+	}
+
+	r->sqes_sz = p->sq_entries * sizeof(struct io_uring_sqe);
+	r->sqes = (struct io_uring_sqe *)mmap(NULL, r->sqes_sz, PROT_READ | PROT_WRITE,
+										   MAP_SHARED, fd, IORING_OFF_SQES);
+	if (r->sqes == MAP_FAILED) {
+		r->sqes = NULL;
+		goto fail;
+	}
+
+	r->sq_head = (unsigned *)((char *)r->sq_ring + p->sq_off.head);
+	r->sq_tail = (unsigned *)((char *)r->sq_ring + p->sq_off.tail);
+	r->sq_mask = (unsigned *)((char *)r->sq_ring + p->sq_off.ring_mask);
+	r->sq_array = (unsigned *)((char *)r->sq_ring + p->sq_off.array);
+	r->cq_head = (unsigned *)((char *)r->cq_ring + p->cq_off.head);
+	r->cq_tail = (unsigned *)((char *)r->cq_ring + p->cq_off.tail);
+	r->cq_mask = (unsigned *)((char *)r->cq_ring + p->cq_off.ring_mask);
+	r->cqes = (struct io_uring_cqe *)((char *)r->cq_ring + p->cq_off.cqes);
+
+	r->recv_buf = (char *)malloc(ES_URING_RECV_BUF);
+	if (!r->recv_buf) {
+		errno = ENOMEM;
+		goto fail;
+	}
+	return r;
+
+  fail:
+	saved_errno = errno ? errno : EIO;
+	es_uring_close_unmap(r);
+	free(r);
+	errno = saved_errno;
+	return NULL;
+}
+
+static unsigned es_uring_pending_sq(es_uring_t *r)
+{
+	unsigned head = __atomic_load_n(r->sq_head, __ATOMIC_ACQUIRE);
+	unsigned tail = __atomic_load_n(r->sq_tail, __ATOMIC_RELAXED);
+	return tail - head;
+}
+
+static struct io_uring_sqe *es_uring_prep_sqe(es_uring_t *r, es_uring_op_t op,
+											  es_uring_expect_t *exp, unsigned *tail)
+{
+	unsigned head;
+	unsigned idx;
+	uint32_t seq;
+	struct io_uring_sqe *sqe;
+
+	if (!r || !exp || !tail || r->ring_fd < 0 || !r->sqes) {
+		return NULL;
+	}
+	head = __atomic_load_n(r->sq_head, __ATOMIC_ACQUIRE);
+	if ((unsigned)(*tail - head) >= r->params.sq_entries) {
+		return NULL;
+	}
+	idx = (*tail) & *r->sq_mask;
+	sqe = &r->sqes[idx];
+	memset(sqe, 0, sizeof(*sqe));
+	r->sq_array[idx] = idx;
+
+	seq = ++r->seq;
+	if (!seq) {
+		seq = ++r->seq;
+	}
+	exp->op = op;
+	exp->seq = seq;
+	exp->ud = es_uring_make_ud(r, op, seq);
+	exp->seen = 0;
+	exp->res = 0;
+	sqe->user_data = exp->ud;
+	*tail = *tail + 1;
+	return sqe;
+}
+
+static void es_uring_commit_sq(es_uring_t *r, unsigned tail)
+{
+	__atomic_store_n(r->sq_tail, tail, __ATOMIC_RELEASE);
+}
+
+static int es_uring_pop_cqe(es_uring_t *r, struct io_uring_cqe *out)
+{
+	unsigned head, tail;
+
+	head = __atomic_load_n(r->cq_head, __ATOMIC_RELAXED);
+	tail = __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE);
+	if (head == tail) {
+		return 0;
+	}
+	*out = r->cqes[head & *r->cq_mask];
+	__atomic_store_n(r->cq_head, head + 1, __ATOMIC_RELEASE);
+	return 1;
+}
+
+static int es_uring_enter(es_uring_t *r, unsigned to_submit, unsigned min_complete, unsigned flags)
+{
+	long ret;
+
+	do {
+		ret = syscall(__NR_io_uring_enter, r->ring_fd, to_submit, min_complete, flags, NULL, 0);
+	} while (ret < 0 && errno == EINTR);
+	if (ret < 0) {
+		return -errno;
+	}
+	return (int)ret;
+}
+
+static int es_uring_pending_count(es_uring_t *r)
+{
+	if (!r) {
+		return 0;
+	}
+	return (int)r->inflight_count + (int)r->aux_pending + (int)r->cancel_count;
+}
+
+static void es_uring_clear_inflight(es_uring_t *r, uint64_t ud)
+{
+	uint8_t i;
+
+	for (i = 0; i < r->inflight_count; i++) {
+		if (r->inflight_ud[i] == ud) {
+			for (; (uint8_t)(i + 1) < r->inflight_count; i++) {
+				r->inflight_ud[i] = r->inflight_ud[i + 1];
+			}
+			r->inflight_count--;
+			return;
+		}
+	}
+}
+
+static int es_uring_clear_cancel(es_uring_t *r, uint64_t ud)
+{
+	uint8_t i;
+
+	for (i = 0; i < r->cancel_count; i++) {
+		if (r->cancel_ud[i] == ud) {
+			for (; (uint8_t)(i + 1) < r->cancel_count; i++) {
+				r->cancel_ud[i] = r->cancel_ud[i + 1];
+				r->cancel_target_ud[i] = r->cancel_target_ud[i + 1];
+			}
+			r->cancel_count--;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int es_uring_cancel_target_pending(es_uring_t *r, uint64_t target_ud)
+{
+	uint8_t i;
+
+	for (i = 0; i < r->cancel_count; i++) {
+		if (r->cancel_target_ud[i] == target_ud) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static void es_uring_drain_inflight(es_uring_t *r)
+{
+	struct io_uring_cqe cqe;
+
+	while (es_uring_pop_cqe(r, &cqe)) {
+		uint8_t cop, cgen;
+		uint32_t cseq;
+		if (!es_uring_parse_ud(cqe.user_data, &cop, &cseq, &cgen) || cgen != (r->generation & 0xFFu)) {
+			continue;
+		}
+		if (es_uring_clear_cancel(r, cqe.user_data)) {
+			continue;
+		}
+		if (r->aux_pending && cqe.user_data == r->aux_ud) {
+			r->aux_pending = 0;
+			continue;
+		}
+		/* Abort/destroy paths discard request results. A successful ACCEPT
+		   CQE still owns a new socket fd, so close it rather than leak it. */
+		if (cop == ES_URING_OP_ACCEPT && cqe.res >= 0) {
+			close(cqe.res);
+		}
+		es_uring_clear_inflight(r, cqe.user_data);
+	}
+}
+
+/*
+ * Best-effort cancellation for an already broken ring. All requests issued by
+ * this module are either nonblocking (RECV/SEND on nonblocking sockets) or
+ * carry a linked timeout (POLL/ACCEPT), so this normally finishes quickly.
+ * Returns the number of requests whose CQE was not confirmed.
+ */
+static int es_uring_abort(es_uring_t *r)
+{
+	unsigned orig_tail, tail, pending;
+	es_uring_expect_t cancel_exp, timeout_exp;
+	struct io_uring_sqe *sqe;
+	uint8_t i;
+	int ret;
+	int rounds;
+
+	if (!r) {
+		return 0;
+	}
+	if (r->ring_fd < 0) {
+		return es_uring_pending_count(r);
+	}
+	r->broken = 1;
+	if (!es_uring_pending_count(r)) {
+		return 0;
+	}
+
+	tail = __atomic_load_n(r->sq_tail, __ATOMIC_RELAXED);
+	orig_tail = tail;
+	/* Cancel every live request, including both halves of a linked
+	   POLL/ACCEPT + LINK_TIMEOUT pair. A target that already completed (or
+	   was not submitted) simply returns -ENOENT from its cancel. Cancel SQEs
+	   themselves are kernel-owned once submitted, so track their user_data
+	   until the corresponding cancel CQE is reaped. */
+	for (i = 0; i < r->inflight_count; i++) {
+		if (r->cancel_count >= ES_URING_ENTRIES) {
+			break;
+		}
+		if (es_uring_cancel_target_pending(r, r->inflight_ud[i])) {
+			continue;
+		}
+		sqe = es_uring_prep_sqe(r, ES_URING_OP_CANCEL, &cancel_exp, &tail);
+		if (!sqe) {
+			break;
+		}
+		sqe->opcode = IORING_OP_ASYNC_CANCEL;
+		sqe->fd = -1;
+		sqe->addr = r->inflight_ud[i];
+		/* Default cancel key is user_data; the explicit USERDATA flag is
+		   rejected by older kernels (pre-5.19). */
+		sqe->cancel_flags = 0;
+		r->cancel_ud[r->cancel_count] = cancel_exp.ud;
+		r->cancel_target_ud[r->cancel_count] = r->inflight_ud[i];
+		r->cancel_count++;
+	}
+	if (!r->aux_pending) {
+		r->abort_ts.tv_sec = 0;
+		r->abort_ts.tv_nsec = 250 * 1000 * 1000;
+		sqe = es_uring_prep_sqe(r, ES_URING_OP_TIMEOUT, &timeout_exp, &tail);
+		if (sqe) {
+			sqe->opcode = IORING_OP_TIMEOUT;
+			sqe->fd = -1;
+			sqe->addr = (uint64_t)(uintptr_t)&r->abort_ts;
+			sqe->len = 1;
+			sqe->timeout_flags = 0;
+			r->aux_ud = timeout_exp.ud;
+			r->aux_pending = 1;
+		}
+	}
+	if (tail != orig_tail) {
+		es_uring_commit_sq(r, tail);
+	}
+
+	for (rounds = 0; rounds < 64; rounds++) {
+		es_uring_drain_inflight(r);
+		if (!es_uring_pending_count(r)) {
+			break;
+		}
+		pending = es_uring_pending_sq(r);
+		if (pending) {
+			/* Submit unsubmitted SQEs (including cancels) even if the
+			   bounded timeout could not be armed; only block in GETEVENTS
+			   when that timeout exists to bound the wait. */
+			ret = es_uring_enter(r, pending,
+								 r->aux_pending ? 1 : 0,
+								 r->aux_pending ? IORING_ENTER_GETEVENTS : 0);
+			if (ret < 0) {
+				break;
+			}
+			continue;
+		}
+		if (!r->aux_pending) {
+			/* Our bounded auxiliary timeout is gone while a request or
+			   cancel is still unconfirmed; do not wait unbounded in
+			   GETEVENTS. */
+			break;
+		}
+		ret = es_uring_enter(r, 0, 1, IORING_ENTER_GETEVENTS);
+		if (ret < 0) {
+			break;
+		}
+	}
+	es_uring_drain_inflight(r);
+	return es_uring_pending_count(r);
+}
+
+static int es_uring_submit_and_wait(es_uring_t *r, es_uring_expect_t *exp, int n)
+{
+	struct io_uring_cqe cqe;
+	int ret, i;
+
+	if (!r || !exp || n < 1 || n > 2) {
+		return -EINVAL;
+	}
+	if (r->broken || r->ring_fd < 0) {
+		return -EIO;
+	}
+	if (es_uring_pending_count(r) || n > 2) {
+		r->broken = 1;
+		return -EBUSY;
+	}
+	for (i = 0; i < n; i++) {
+		r->inflight_ud[r->inflight_count++] = exp[i].ud;
+	}
+
+	ret = es_uring_enter(r, es_uring_pending_sq(r), (unsigned)n, IORING_ENTER_GETEVENTS);
+	if (ret < 0) {
+		r->broken = 1;
+		es_uring_abort(r);
+		return ret;
+	}
+
+	for (;;) {
+		int remaining = 0;
+		while (es_uring_pop_cqe(r, &cqe)) {
+			uint8_t cop, cgen;
+			uint32_t cseq;
+			if (!es_uring_parse_ud(cqe.user_data, &cop, &cseq, &cgen) || cgen != (r->generation & 0xFFu)) {
+				continue;
+			}
+			for (i = 0; i < n; i++) {
+				if (!exp[i].seen && (uint8_t)exp[i].op == cop && exp[i].seq == cseq) {
+					exp[i].seen = 1;
+					exp[i].res = cqe.res;
+					es_uring_clear_inflight(r, cqe.user_data);
+					break;
+				}
+			}
+		}
+		for (i = 0; i < n; i++) {
+			if (!exp[i].seen) {
+				remaining++;
+			}
+		}
+		if (!remaining) {
+			return 0;
+		}
+		ret = es_uring_enter(r, 0, (unsigned)remaining, IORING_ENTER_GETEVENTS);
+		if (ret < 0) {
+			r->broken = 1;
+			es_uring_abort(r);
+			return ret;
+		}
+	}
+}
+
+static int es_uring_poll_wait(es_uring_t *r, int fd, unsigned events, unsigned timeout_ms, int *revents)
+{
+	unsigned tail;
+	es_uring_expect_t exp[2];
+	struct io_uring_sqe *sqe;
+	int ret;
+
+	if (!r || r->broken || r->ring_fd < 0) {
+		return -ENOTSUP;
+	}
+	if (es_uring_pending_count(r)) {
+		return -EBUSY;
+	}
+	if (!timeout_ms) {
+		timeout_ms = 1;
+	}
+	r->timeout_ts.tv_sec = (long)(timeout_ms / 1000);
+	r->timeout_ts.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
+	tail = __atomic_load_n(r->sq_tail, __ATOMIC_RELAXED);
+
+	sqe = es_uring_prep_sqe(r, ES_URING_OP_POLL, &exp[0], &tail);
+	if (!sqe) {
+		r->broken = 1;
+		return -EIO;
+	}
+	sqe->opcode = IORING_OP_POLL_ADD;
+	sqe->fd = fd;
+	sqe->poll32_events = events;
+	sqe->flags = IOSQE_IO_LINK;
+
+	sqe = es_uring_prep_sqe(r, ES_URING_OP_TIMEOUT, &exp[1], &tail);
+	if (!sqe) {
+		r->broken = 1;
+		return -EIO;
+	}
+	/* Both SQEs are tracked in inflight_ud; timeout_ts stays owned until
+	   submit_and_wait has reaped both CQEs (or abort has cancelled both). */
+	sqe->opcode = IORING_OP_LINK_TIMEOUT;
+	sqe->fd = -1;
+	sqe->addr = (uint64_t)(uintptr_t)&r->timeout_ts;
+	sqe->len = 1;
+	sqe->timeout_flags = 0;
+	es_uring_commit_sq(r, tail);
+
+	ret = es_uring_submit_and_wait(r, exp, 2);
+	if (ret < 0) {
+		return ret;
+	}
+	if (exp[0].res >= 0) {
+		if (revents) {
+			*revents = exp[0].res;
+		}
+		return 0;
+	}
+	if (exp[0].res == -ECANCELED) {
+		if (exp[1].res == -EINVAL || exp[1].res == -EOPNOTSUPP || exp[1].res == -ENOSYS) {
+			/* Linked timeout itself is not supported by this kernel. */
+			return exp[1].res;
+		}
+		if (revents) {
+			*revents = 0;
+		}
+		return 1;
+	}
+	return exp[0].res;
+}
+
+static int es_uring_accept_wait(es_uring_t *r, int listen_fd, unsigned timeout_ms,
+								struct sockaddr_storage *peer, socklen_t *peerlen, int *new_fd)
+{
+	unsigned tail;
+	es_uring_expect_t exp[2];
+	struct io_uring_sqe *sqe;
+	int ret;
+
+	if (!r || r->broken || r->ring_fd < 0 || !new_fd) {
+		return -ENOTSUP;
+	}
+	if (es_uring_pending_count(r)) {
+		return -EBUSY;
+	}
+	if (!timeout_ms) {
+		timeout_ms = 1;
+	}
+	r->timeout_ts.tv_sec = (long)(timeout_ms / 1000);
+	r->timeout_ts.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
+	memset(&r->accept_ss, 0, sizeof(r->accept_ss));
+	r->accept_slen = sizeof(r->accept_ss);
+	tail = __atomic_load_n(r->sq_tail, __ATOMIC_RELAXED);
+
+	sqe = es_uring_prep_sqe(r, ES_URING_OP_ACCEPT, &exp[0], &tail);
+	if (!sqe) {
+		r->broken = 1;
+		return -EIO;
+	}
+	sqe->opcode = IORING_OP_ACCEPT;
+	sqe->fd = listen_fd;
+	sqe->addr = (uint64_t)(uintptr_t)&r->accept_ss;
+	sqe->addr2 = (uint64_t)(uintptr_t)&r->accept_slen;
+#ifdef SOCK_NONBLOCK
+	sqe->accept_flags = SOCK_CLOEXEC | SOCK_NONBLOCK;
+#else
+	sqe->accept_flags = 0;
+#endif
+	sqe->flags = IOSQE_IO_LINK;
+
+	sqe = es_uring_prep_sqe(r, ES_URING_OP_TIMEOUT, &exp[1], &tail);
+	if (!sqe) {
+		r->broken = 1;
+		return -EIO;
+	}
+	/* Both SQEs are tracked in inflight_ud; accept_ss/accept_slen and
+	   timeout_ts stay owned until submit_and_wait has reaped both CQEs (or
+	   abort has cancelled both). */
+	sqe->opcode = IORING_OP_LINK_TIMEOUT;
+	sqe->fd = -1;
+	sqe->addr = (uint64_t)(uintptr_t)&r->timeout_ts;
+	sqe->len = 1;
+	sqe->timeout_flags = 0;
+	es_uring_commit_sq(r, tail);
+
+	ret = es_uring_submit_and_wait(r, exp, 2);
+	if (ret < 0) {
+		/* ACCEPT ownership is only transferred to the caller on full success;
+		   close an fd completed before a later wait/abort failure. */
+		if (exp[0].seen && exp[0].op == ES_URING_OP_ACCEPT && exp[0].res >= 0) {
+			close(exp[0].res);
+		}
+		return ret;
+	}
+	if (exp[0].res >= 0) {
+		*new_fd = exp[0].res;
+		if (peer && peerlen) {
+			socklen_t len = r->accept_slen;
+			if (len > (socklen_t)sizeof(*peer)) {
+				len = sizeof(*peer);
+			}
+			memcpy(peer, &r->accept_ss, len);
+			*peerlen = len;
+		}
+		return 0;
+	}
+	if (exp[0].res == -ECANCELED) {
+		if (exp[1].res == -EINVAL || exp[1].res == -EOPNOTSUPP || exp[1].res == -ENOSYS) {
+			/* Linked timeout itself is not supported by this kernel. */
+			return exp[1].res;
+		}
+		return 1;
+	}
+	return exp[0].res;
+}
+
+/*
+ * Returns: 1 if bytes were read into dst (len updated), 0 on EOF with len 0,
+ * -errno from the RECV CQE for socket errors, or <= ES_URING_INTERNAL_ERR for
+ * an internal/enter failure (the caller must not transparently retry the same
+ * request through the legacy path in that case).
+ */
+static int es_uring_recv(es_uring_t *r, int fd, char *dst, switch_size_t *len)
+{
+	unsigned tail;
+	es_uring_expect_t exp;
+	struct io_uring_sqe *sqe;
+	size_t want;
+	int ret;
+
+	if (!r || !r->recv_buf || r->broken || r->ring_fd < 0) {
+		*len = 0;
+		return ES_URING_INTERNAL_ERR - EIO;
+	}
+	if (es_uring_pending_count(r)) {
+		*len = 0;
+		return ES_URING_INTERNAL_ERR - EBUSY;
+	}
+	want = (size_t)*len;
+	if (!want) {
+		return 0;
+	}
+	if (want > ES_URING_RECV_BUF) {
+		want = ES_URING_RECV_BUF;
+	}
+	tail = __atomic_load_n(r->sq_tail, __ATOMIC_RELAXED);
+	sqe = es_uring_prep_sqe(r, ES_URING_OP_RECV, &exp, &tail);
+	if (!sqe) {
+		r->broken = 1;
+		return ES_URING_INTERNAL_ERR - EIO;
+	}
+	sqe->opcode = IORING_OP_RECV;
+	sqe->fd = fd;
+	sqe->addr = (uint64_t)(uintptr_t)r->recv_buf;
+	sqe->len = (uint32_t)want;
+	/* MSG_DONTWAIT marks the request REQ_F_NOWAIT in io_uring: an empty
+	   nonblocking socket then completes with -EAGAIN instead of arming an
+	   internal poll, preserving read_packet()'s nonblocking semantics. */
+	sqe->msg_flags = MSG_DONTWAIT;
+	es_uring_commit_sq(r, tail);
+
+	ret = es_uring_submit_and_wait(r, &exp, 1);
+	if (ret < 0) {
+		*len = 0;
+		return ES_URING_INTERNAL_ERR + ret;
+	}
+	if (exp.res > 0) {
+		size_t got = (size_t)exp.res;
+		if (got > want) {
+			got = want;
+		}
+		memcpy(dst, r->recv_buf, got);
+		*len = (switch_size_t)got;
+		return 1;
+	}
+	*len = 0;
+	return exp.res;
+}
+
+static void es_uring_destroy(es_uring_t **ringp)
+{
+	es_uring_t *r;
+
+	if (!ringp || !*ringp) {
+		return;
+	}
+	r = *ringp;
+	*ringp = NULL;
+
+	if (es_uring_pending_count(r)) {
+		es_uring_abort(r);
+	}
+	if (es_uring_pending_count(r)) {
+		/* Kernel may still reference ring mappings, a cancel SQE or user
+		   buffers. Deliberately leak the ring, its mappings, fd and buffers
+		   rather than unmapping or freeing memory the kernel may still own. */
+		return;
+	}
+	if (r->recv_buf) {
+		free(r->recv_buf);
+		r->recv_buf = NULL;
+	}
+	if (r->pending_send_buf) {
+		free(r->pending_send_buf);
+		r->pending_send_buf = NULL;
+		r->pending_send_len = 0;
+	}
+	es_uring_close_unmap(r);
+	free(r);
+}
+
+/*
+ * Free the owned SEND buffer only when no request can still reference it.
+ * If cancellation could not be confirmed, retain pending_send_buf so teardown
+ * intentionally leaks it instead of handing freed memory back to the kernel.
+ */
+static void es_uring_clear_send_buf_if_idle(es_uring_t *r)
+{
+	if (!r || es_uring_pending_count(r)) {
+		return;
+	}
+	if (r->pending_send_buf) {
+		free(r->pending_send_buf);
+	}
+	r->pending_send_buf = NULL;
+	r->pending_send_len = 0;
+}
+
+#endif /* FS_ES_IO_URING_SUPPORTED */
+
+static void es_listener_io_init(listener_t *listener)
+{
+#if FS_ES_IO_URING_SUPPORTED
+	if (!prefs.io_uring || !listener || !listener->sock || !listener->pool) {
+		return;
+	}
+	if (!listener->send_mutex) {
+		switch_mutex_init(&listener->send_mutex, SWITCH_MUTEX_NESTED, listener->pool);
+	}
+	if (!listener->ring_in) {
+		listener->ring_in = es_uring_create(ES_URING_ENTRIES);
+	}
+	if (!listener->ring_out && listener->send_mutex) {
+		listener->ring_out = es_uring_create(ES_URING_ENTRIES);
+	}
+#else
+	(void)listener;
+#endif
+}
+
+static void es_listener_io_destroy(listener_t *listener)
+{
+#if FS_ES_IO_URING_SUPPORTED
+	if (!listener) {
+		return;
+	}
+	if (listener->send_mutex) {
+		switch_mutex_lock(listener->send_mutex);
+		es_uring_destroy(&listener->ring_out);
+		switch_mutex_unlock(listener->send_mutex);
+	} else {
+		es_uring_destroy(&listener->ring_out);
+	}
+	es_uring_destroy(&listener->ring_in);
+#else
+	(void)listener;
+#endif
+}
+
+static switch_status_t es_listener_recv(listener_t *listener, char *buf, switch_size_t *len)
+{
+#if FS_ES_IO_URING_SUPPORTED
+	if (prefs.io_uring && listener && listener->ring_in && !listener->ring_in->broken) {
+		int fd;
+		if (!listener->sock) {
+			*len = 0;
+			return SWITCH_STATUS_FALSE;
+		}
+		fd = switch_socket_fd_get(listener->sock);
+		if (fd >= 0) {
+			for (;;) {
+				int ret = es_uring_recv(listener->ring_in, fd, buf, len);
+				if (ret == -EINTR) {
+					continue;
+				}
+				if (ret == 1) {
+					return SWITCH_STATUS_SUCCESS;
+				}
+				if (ret == 0) {
+					/* EOF: match APR's APR_EOF (non-success) behaviour. */
+					return SWITCH_STATUS_FALSE;
+				}
+				if (ret == -EAGAIN || ret == -EWOULDBLOCK) {
+					*len = 0;
+					return SWITCH_STATUS_BREAK;
+				}
+				if (ret <= ES_URING_INTERNAL_ERR) {
+					/* Request ownership was not resolved cleanly; do not re-issue. */
+					listener->ring_in->broken = 1;
+					*len = 0;
+					return SWITCH_STATUS_FALSE;
+				}
+				if (ret == -EINVAL || ret == -EOPNOTSUPP || ret == -ENOSYS || ret == -EPERM) {
+					/* Opcode not supported/blocked by this kernel; fall back. */
+					listener->ring_in->broken = 1;
+					break;
+				}
+				*len = 0;
+				return SWITCH_STATUS_FALSE;
+			}
+		} else {
+			listener->ring_in->broken = 1;
+		}
+	}
+#endif
+	if (!listener || !listener->sock) {
+		*len = 0;
+		return SWITCH_STATUS_FALSE;
+	}
+	return switch_socket_recv(listener->sock, buf, len);
+}
+
+#if FS_ES_IO_URING_SUPPORTED
+static void es_listener_rebuild_send_ring_locked(listener_t *listener)
+{
+	es_uring_t *old = listener->ring_out;
+	es_uring_t *fresh;
+
+	if (!old || !old->broken) {
+		return;
+	}
+	if (es_uring_pending_count(old)) {
+		/* Retry confirmation so a transient enter failure does not leave the
+		   send path permanently unable to reclaim its owned buffer. */
+		es_uring_abort(old);
+	}
+	if (!es_uring_pending_count(old)) {
+		es_uring_clear_send_buf_if_idle(old);
+	}
+	if (es_uring_pending_count(old) || old->pending_send_buf) {
+		/* The kernel may still reference a request, its cancel or its buffer.
+		   Keep the broken ring so teardown can cancel it or intentionally
+		   leak it. */
+		return;
+	}
+	if (old->op_unsupported) {
+		/* This kernel rejected an opcode; use traditional IO from now on. */
+		es_uring_destroy(&listener->ring_out);
+		return;
+	}
+	fresh = es_uring_create(ES_URING_ENTRIES);
+	if (fresh) {
+		listener->ring_out = fresh;
+		es_uring_destroy(&old);
+		return;
+	}
+	/* No replacement ring: drop the idle broken one and fall back. */
+	es_uring_destroy(&listener->ring_out);
+}
+
+static switch_status_t es_listener_send_uring(listener_t *listener, const char *buf, switch_size_t *len)
+{
+	es_uring_t *r = listener->ring_out;
+	switch_size_t total = *len, off = 0;
+	char *owned;
+	size_t waits = 0;
+	int fd;
+	int can_fallback = 0;
+
+	fd = switch_socket_fd_get(listener->sock);
+	if (fd < 0) {
+		return SWITCH_STATUS_FALSE;
+	}
+	if (!total) {
+		return SWITCH_STATUS_SUCCESS;
+	}
+	owned = (char *)malloc((size_t)total);
+	if (!owned) {
+		*len = 0;
+		return SWITCH_STATUS_GENERR;
+	}
+	memcpy(owned, buf, (size_t)total);
+	r->pending_send_buf = owned;
+	r->pending_send_len = (size_t)total;
+	*len = 0;
+
+	while (off < total && !prefs.done && !r->broken) {
+		unsigned tail;
+		es_uring_expect_t exp;
+		struct io_uring_sqe *sqe;
+		size_t chunk = (size_t)(total - off);
+		int ret;
+
+		if (chunk > 0x7fffffffU) {
+			chunk = 0x7fffffffU;
+		}
+		tail = __atomic_load_n(r->sq_tail, __ATOMIC_RELAXED);
+		sqe = es_uring_prep_sqe(r, ES_URING_OP_SEND, &exp, &tail);
+		if (!sqe) {
+			r->broken = 1;
+			can_fallback = 1;
+			break;
+		}
+		sqe->opcode = IORING_OP_SEND;
+		sqe->fd = fd;
+		sqe->addr = (uint64_t)(uintptr_t)(owned + off);
+		sqe->len = (uint32_t)chunk;
+		/* MSG_DONTWAIT keeps EAGAIN as a CQE result so we can drive the
+		   POLLOUT wait / shutdown checks explicitly. */
+		sqe->msg_flags = MSG_NOSIGNAL | MSG_DONTWAIT;
+		es_uring_commit_sq(r, tail);
+
+		ret = es_uring_submit_and_wait(r, &exp, 1);
+		if (ret < 0) {
+			/* Enter failure aborts in-flight ownership; do not duplicate. */
+			if (ret == -EINVAL || ret == -EOPNOTSUPP || ret == -ENOSYS || ret == -EPERM) {
+				r->op_unsupported = 1;
+			}
+			break;
+		}
+		if (exp.res > 0) {
+			off += (switch_size_t)exp.res;
+			waits = 0;
+			continue;
+		}
+		if (exp.res == -EINTR) {
+			continue;
+		}
+		if (exp.res == -EAGAIN || exp.res == -EWOULDBLOCK) {
+			int revents = 0;
+			if (++waits > 30000) {
+				break;
+			}
+			ret = es_uring_poll_wait(r, fd, POLLOUT, 20, &revents);
+			if (ret < 0) {
+				r->broken = 1;
+				if (ret == -EINVAL || ret == -EOPNOTSUPP || ret == -ENOSYS || ret == -EPERM) {
+					r->op_unsupported = 1;
+				}
+				can_fallback = 1;
+				break;
+			}
+			if (ret == 0 && (revents & (POLLERR | POLLHUP | POLLNVAL))) {
+				break;
+			}
+			continue;
+		}
+		if (exp.res == -EINVAL || exp.res == -EOPNOTSUPP || exp.res == -ENOSYS || exp.res == -EPERM) {
+			r->broken = 1;
+			r->op_unsupported = 1;
+			can_fallback = 1;
+			break;
+		}
+		break;
+	}
+
+	if (can_fallback && off < total && !prefs.done && !es_uring_pending_count(r)) {
+		switch_size_t remaining = total - off;
+		switch_socket_send(listener->sock, owned + off, &remaining);
+		off += remaining;
+	}
+
+	*len = off;
+	/* Release the owned buffer if every submitted request was reaped. If
+	   cancellation could not be confirmed, leave pending_send_buf set so the
+	   broken ring's teardown intentionally leaks it instead of freeing it. */
+	es_uring_clear_send_buf_if_idle(r);
+	return (off == total) ? SWITCH_STATUS_SUCCESS : SWITCH_STATUS_FALSE;
+}
+#endif /* FS_ES_IO_URING_SUPPORTED */
+
+static switch_status_t es_listener_send(listener_t *listener, const char *buf, switch_size_t *len)
+{
+	if (!listener || !listener->sock) {
+		if (len) {
+			*len = 0;
+		}
+		return SWITCH_STATUS_FALSE;
+	}
+#if FS_ES_IO_URING_SUPPORTED
+	if (prefs.io_uring) {
+		if (listener->send_mutex) {
+			switch_status_t status;
+			switch_mutex_lock(listener->send_mutex);
+			if (!listener->sock) {
+				switch_mutex_unlock(listener->send_mutex);
+				*len = 0;
+				return SWITCH_STATUS_FALSE;
+			}
+			es_listener_rebuild_send_ring_locked(listener);
+			if (listener->ring_out && !listener->ring_out->broken &&
+				!es_uring_pending_count(listener->ring_out) &&
+				!listener->ring_out->pending_send_buf) {
+				status = es_listener_send_uring(listener, buf, len);
+				switch_mutex_unlock(listener->send_mutex);
+				return status;
+			}
+			if (listener->ring_out &&
+				(es_uring_pending_count(listener->ring_out) || listener->ring_out->pending_send_buf)) {
+				/* Kernel still owns a previous buffer; never reorder/duplicate it. */
+				switch_mutex_unlock(listener->send_mutex);
+				*len = 0;
+				return SWITCH_STATUS_FALSE;
+			}
+			status = switch_socket_send(listener->sock, buf, len);
+			switch_mutex_unlock(listener->send_mutex);
+			return status;
+		}
+	}
+#endif
+	return switch_socket_send(listener->sock, buf, len);
+}
+
+static void es_listener_poll(listener_t *listener, switch_interval_time_t timeout)
+{
+#if FS_ES_IO_URING_SUPPORTED
+	if (prefs.io_uring && listener && listener->sock && listener->ring_in && !listener->ring_in->broken) {
+		int fd = switch_socket_fd_get(listener->sock);
+		if (fd >= 0) {
+			int revents = 0;
+			unsigned ms = (unsigned)((timeout + 999) / 1000);
+			int ret = es_uring_poll_wait(listener->ring_in, fd, POLLIN, ms ? ms : 1, &revents);
+			if (ret == 0 || ret == 1) {
+				return;
+			}
+			listener->ring_in->broken = 1;
+		}
+	}
+#endif
+	{
+		int fdr = 0;
+		switch_poll(listener->pollfd, 1, &fdr, timeout);
+	}
+}
 
 static const char *format2str(event_format_t format)
 {
@@ -651,10 +1811,10 @@ static void send_disconnect(listener_t *listener, const char *message)
 	if (!listener->sock) return;
 
 	len = strlen(disco_buf);
-	switch_socket_send(listener->sock, disco_buf, &len);
+	es_listener_send(listener, disco_buf, &len);
 	if (len > 0) {
 		len = mlen;
-		switch_socket_send(listener->sock, message, &len);
+		es_listener_send(listener, message, &len);
 	}
 }
 
@@ -1257,7 +2417,7 @@ static switch_status_t read_packet(listener_t *listener, switch_event_t **event,
 
 		}
 
-		status = switch_socket_recv(listener->sock, ptr, &mlen);
+		status = es_listener_recv(listener, ptr, &mlen);
 
 		if (prefs.done || (!SWITCH_STATUS_IS_BREAK(status) && status != SWITCH_STATUS_SUCCESS)) {
 			switch_goto_status(SWITCH_STATUS_FALSE, end);
@@ -1331,7 +2491,7 @@ static switch_status_t read_packet(listener_t *listener, switch_event_t **event,
 										while (clen > 0) {
 											mlen = clen;
 
-											status = switch_socket_recv(listener->sock, p, &mlen);
+											status = es_listener_recv(listener, p, &mlen);
 
 											if (prefs.done || (!SWITCH_STATUS_IS_BREAK(status) && status != SWITCH_STATUS_SUCCESS)) {
 												free(body);
@@ -1392,9 +2552,9 @@ static switch_status_t read_packet(listener_t *listener, switch_event_t **event,
 										dnode->level, dnode->channel, dnode->file, dnode->func, dnode->line, switch_str_nil(dnode->userdata)
 							);
 						len = strlen(buf);
-						switch_socket_send(listener->sock, buf, &len);
+						es_listener_send(listener, buf, &len);
 						len = strlen(dnode->data);
-						switch_socket_send(listener->sock, dnode->data, &len);
+						es_listener_send(listener, dnode->data, &len);
 					}
 
 					switch_log_node_free(&dnode);
@@ -1449,10 +2609,10 @@ static switch_status_t read_packet(listener_t *listener, switch_event_t **event,
 					switch_snprintf(hbuf, sizeof(hbuf), "Content-Length: %" SWITCH_SSIZE_T_FMT "\n" "Content-Type: text/event-%s\n" "\n", len, etype);
 
 					len = strlen(hbuf);
-					switch_socket_send(listener->sock, hbuf, &len);
+					es_listener_send(listener, hbuf, &len);
 
 					len = strlen(listener->ebuf);
-					switch_socket_send(listener->sock, listener->ebuf, &len);
+					es_listener_send(listener, listener->ebuf, &len);
 
 					switch_safe_free(listener->ebuf);
 
@@ -1492,7 +2652,7 @@ static switch_status_t read_packet(listener_t *listener, switch_event_t **event,
 				}
 
 				len = strlen(disco_buf);
-				switch_socket_send(listener->sock, disco_buf, &len);
+				es_listener_send(listener, disco_buf, &len);
 			} else {
 				status = SWITCH_STATUS_FALSE;
 				break;
@@ -1500,8 +2660,7 @@ static switch_status_t read_packet(listener_t *listener, switch_event_t **event,
 		}
 
 		if (do_sleep) {
-			int fdr = 0;
-			switch_poll(listener->pollfd, 1, &fdr, 20000);
+			es_listener_poll(listener, 20000);
 		} else {
 			switch_os_yield();
 		}
@@ -1598,8 +2757,8 @@ static void *SWITCH_THREAD_FUNC api_exec(switch_thread_t *thread, void *obj)
 
 		switch_snprintf(buf, sizeof(buf), "Content-Type: api/response\nContent-Length: %" SWITCH_SSIZE_T_FMT "\n\n", rlen);
 		blen = strlen(buf);
-		switch_socket_send(acs->listener->sock, buf, &blen);
-		switch_socket_send(acs->listener->sock, reply, &rlen);
+		es_listener_send(acs->listener, buf, &blen);
+		es_listener_send(acs->listener, reply, &rlen);
 	}
 
 	switch_safe_free(stream.data);
@@ -2040,7 +3199,7 @@ static switch_status_t parse_command(listener_t *listener, switch_event_t **even
 			switch_event_serialize(call_event, &event_str, SWITCH_TRUE);
 			switch_assert(event_str);
 			len = strlen(event_str);
-			switch_socket_send(listener->sock, event_str, &len);
+			es_listener_send(listener, event_str, &len);
 			switch_safe_free(event_str);
 			switch_event_destroy(&call_event);
 			//switch_snprintf(reply, reply_len, "+OK");
@@ -2670,6 +3829,7 @@ static void *SWITCH_THREAD_FUNC listener_run(switch_thread_t *thread, void *obj)
 
 	switch_socket_opt_set(listener->sock, SWITCH_SO_TCP_NODELAY, TRUE);
 	switch_socket_opt_set(listener->sock, SWITCH_SO_NONBLOCK, TRUE);
+	es_listener_io_init(listener);
 
 	if (prefs.acl_count && listener->sa && !zstr(listener->remote_ip)) {
 		uint32_t x = 0;
@@ -2684,9 +3844,9 @@ static void *SWITCH_THREAD_FUNC listener_run(switch_thread_t *thread, void *obj)
 
 				switch_snprintf(buf, sizeof(buf), "Content-Type: text/rude-rejection\nContent-Length: %d\n\n", mlen);
 				len = strlen(buf);
-				switch_socket_send(listener->sock, buf, &len);
+				es_listener_send(listener, buf, &len);
 				len = mlen;
-				switch_socket_send(listener->sock, message, &len);
+				es_listener_send(listener, message, &len);
 				goto done;
 			}
 		}
@@ -2728,7 +3888,7 @@ static void *SWITCH_THREAD_FUNC listener_run(switch_thread_t *thread, void *obj)
 		switch_snprintf(buf, sizeof(buf), "Content-Type: auth/request\n\n");
 
 		len = strlen(buf);
-		switch_socket_send(listener->sock, buf, &len);
+		es_listener_send(listener, buf, &len);
 
 		while (!switch_test_flag(listener, LFLAG_AUTHED)) {
 			status = read_packet(listener, &event, 25);
@@ -2750,7 +3910,7 @@ static void *SWITCH_THREAD_FUNC listener_run(switch_thread_t *thread, void *obj)
 					switch_snprintf(buf, sizeof(buf), "Content-Type: command/reply\nReply-Text: %s\n\n", reply);
 				}
 				len = strlen(buf);
-				switch_socket_send(listener->sock, buf, &len);
+				es_listener_send(listener, buf, &len);
 			}
 			break;
 		}
@@ -2785,7 +3945,7 @@ static void *SWITCH_THREAD_FUNC listener_run(switch_thread_t *thread, void *obj)
 				switch_snprintf(buf, sizeof(buf), "Content-Type: command/reply\nReply-Text: %s\n\n", reply);
 			}
 			len = strlen(buf);
-			switch_socket_send(listener->sock, buf, &len);
+			es_listener_send(listener, buf, &len);
 		}
 
 	}
@@ -2822,9 +3982,16 @@ static void *SWITCH_THREAD_FUNC listener_run(switch_thread_t *thread, void *obj)
 
 	if (listener->sock) {
 		send_disconnect(listener, "Disconnected, goodbye.\nSee you at ClueCon! http://www.cluecon.com/\n");
-		close_socket(&listener->sock);
 	}
 
+	/* Tear down the io_uring rings (cancelling/draining any in-flight
+	   requests, or intentionally leaking them if unconfirmed) before the
+	   listener socket is closed. */
+	es_listener_io_destroy(listener);
+
+	if (listener->sock) {
+		close_socket(&listener->sock);
+	}
 	switch_thread_rwlock_unlock(listener->rwlock);
 
 	if (globals.debug > 0) {
@@ -2880,8 +4047,16 @@ static int config(void)
 {
 	char *cf = "event_socket.conf";
 	switch_xml_t cfg, xml, settings, param;
+	const char *env_uring;
 
 	memset(&prefs, 0, sizeof(prefs));
+
+	/* Opt-in io_uring transport (default off). The XML param, if present,
+	   overrides the environment variable. */
+	env_uring = getenv("FS_EVENT_SOCKET_IO_URING");
+	if (env_uring && !zstr(env_uring)) {
+		prefs.io_uring = switch_true(env_uring) ? 1 : 0;
+	}
 
 	if (!(xml = switch_xml_open_cfg(cf, &cfg, NULL))) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Open of %s failed\n", cf);
@@ -2911,6 +4086,8 @@ static int config(void)
 					}
 				} else if (!strcasecmp(var, "stop-on-bind-error")) {
 					prefs.stop_on_bind_error = switch_true(val) ? 1 : 0;
+				} else if (!strcasecmp(var, "io-uring")) {
+					prefs.io_uring = switch_true(val) ? 1 : 0;
 				}
 			}
 		}
@@ -2954,6 +4131,9 @@ SWITCH_MODULE_RUNTIME_FUNCTION(mod_event_socket_runtime)
 	listener_t *listener;
 	uint32_t x = 0;
 	uint32_t errs = 0;
+#if FS_ES_IO_URING_SUPPORTED
+	es_uring_t *accept_ring = NULL;
+#endif
 
 	if (switch_core_new_memory_pool(&pool) != SWITCH_STATUS_SUCCESS) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "OH OH no pool\n");
@@ -2961,6 +4141,25 @@ SWITCH_MODULE_RUNTIME_FUNCTION(mod_event_socket_runtime)
 	}
 
 	config();
+
+	if (prefs.io_uring) {
+#if FS_ES_IO_URING_SUPPORTED
+		es_uring_t *probe = es_uring_create(ES_URING_ENTRIES);
+		if (probe) {
+			es_uring_destroy(&probe);
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
+							  "event_socket: io_uring enabled for listener sockets (traditional IO remains fallback)\n");
+		} else {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "event_socket: io_uring requested but unavailable (%s); using traditional IO\n", strerror(errno));
+			prefs.io_uring = 0;
+		}
+#else
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "event_socket: io_uring requested but not supported on this build/platform; using traditional IO\n");
+		prefs.io_uring = 0;
+#endif
+	}
 
 	while (!prefs.done) {
 		rv = switch_sockaddr_info_get(&sa, prefs.ip, SWITCH_UNSPEC, prefs.port, 0, pool);
@@ -3005,27 +4204,88 @@ SWITCH_MODULE_RUNTIME_FUNCTION(mod_event_socket_runtime)
 
 	listen_list.ready = 1;
 
+#if FS_ES_IO_URING_SUPPORTED
+	if (prefs.io_uring) {
+		accept_ring = es_uring_create(ES_URING_ENTRIES);
+		if (!accept_ring) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "event_socket: io_uring accept ring unavailable (%s); using traditional accept\n", strerror(errno));
+		}
+	}
+#endif
 
 	while (!prefs.done) {
+		int accepted_via_uring = 0;
+#if FS_ES_IO_URING_SUPPORTED
+		struct sockaddr_storage uring_peer;
+		socklen_t uring_peerlen = 0;
+		int uring_fd = -1;
+		memset(&uring_peer, 0, sizeof(uring_peer));
+#endif
+
 		if (switch_core_new_memory_pool(&listener_pool) != SWITCH_STATUS_SUCCESS) {
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "OH OH no pool\n");
-			goto fail;
+			goto end;
 		}
 
-
-		if (switch_socket_accept(&inbound_socket, listen_list.sock, listener_pool)) {
-			if (prefs.done) {
-				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "Shutting Down\n");
-				goto end;
+#if FS_ES_IO_URING_SUPPORTED
+		if (prefs.io_uring && accept_ring && !accept_ring->broken) {
+			int listen_fd = switch_socket_fd_get(listen_list.sock);
+			int ar = listen_fd >= 0 ? es_uring_accept_wait(accept_ring, listen_fd, 200, &uring_peer, &uring_peerlen, &uring_fd) : -EBADF;
+			if (ar == 0 && uring_fd >= 0) {
+				switch_os_socket_t osfd = uring_fd;
+				if (switch_os_sock_put(&inbound_socket, &osfd, listener_pool) == SWITCH_STATUS_SUCCESS && inbound_socket) {
+					accepted_via_uring = 1;
+					uring_fd = -1;
+					errs = 0;
+				} else {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "event_socket: failed to wrap accepted socket\n");
+					if (uring_fd >= 0) {
+						close(uring_fd);
+					}
+					switch_core_destroy_memory_pool(&listener_pool);
+					continue;
+				}
+			} else if (ar == 1) {
+				/* 200ms idle wakeup: re-check prefs.done without creating a session. */
+				switch_core_destroy_memory_pool(&listener_pool);
+				continue;
+			} else if (ar == -EINTR) {
+				switch_core_destroy_memory_pool(&listener_pool);
+				continue;
+			} else if (ar == -EINVAL || ar == -EOPNOTSUPP || ar == -ENOSYS || ar == -EPERM || ar == -ENOTSUP || ar == -EBUSY) {
+				accept_ring->broken = 1;
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+								  "event_socket: io_uring accept unavailable (%d); falling back to traditional accept\n", ar);
 			} else {
-				/* I wish we could use strerror_r here but its not defined everywhere =/ */
-				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Socket Error [%s]\n", strerror(errno));
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "io_uring accept error [%s]\n", strerror(-ar));
+				switch_core_destroy_memory_pool(&listener_pool);
 				if (++errs > 100) {
 					goto end;
 				}
+				continue;
 			}
-		} else {
-			errs = 0;
+		}
+#endif
+
+		if (!accepted_via_uring) {
+			if (switch_socket_accept(&inbound_socket, listen_list.sock, listener_pool)) {
+				if (prefs.done) {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "Shutting Down\n");
+					switch_core_destroy_memory_pool(&listener_pool);
+					goto end;
+				} else {
+					/* I wish we could use strerror_r here but its not defined everywhere =/ */
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Socket Error [%s]\n", strerror(errno));
+					switch_core_destroy_memory_pool(&listener_pool);
+					if (++errs > 100) {
+						goto end;
+					}
+					continue;
+				}
+			} else {
+				errs = 0;
+			}
 		}
 
 
@@ -3039,6 +4299,7 @@ SWITCH_MODULE_RUNTIME_FUNCTION(mod_event_socket_runtime)
 		switch_queue_create(&listener->log_queue, MAX_QUEUE_LEN, listener_pool);
 
 		listener->sock = inbound_socket;
+		inbound_socket = NULL;
 		listener->pool = listener_pool;
 		listener_pool = NULL;
 		listener->format = EVENT_FORMAT_PLAIN;
@@ -3053,6 +4314,44 @@ SWITCH_MODULE_RUNTIME_FUNCTION(mod_event_socket_runtime)
 
 
 
+#if FS_ES_IO_URING_SUPPORTED
+		if (accepted_via_uring) {
+			char ipbuf[64] = "";
+			switch_port_t port = 0;
+
+			if (uring_peer.ss_family == AF_INET && uring_peerlen >= (socklen_t)sizeof(struct sockaddr_in)) {
+				struct sockaddr_in *sin = (struct sockaddr_in *)&uring_peer;
+				inet_ntop(AF_INET, &sin->sin_addr, ipbuf, sizeof(ipbuf));
+				port = (switch_port_t)ntohs(sin->sin_port);
+			}
+#if defined(AF_INET6)
+			else if (uring_peer.ss_family == AF_INET6 && uring_peerlen >= (socklen_t)sizeof(struct sockaddr_in6)) {
+				struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&uring_peer;
+				inet_ntop(AF_INET6, &sin6->sin6_addr, ipbuf, sizeof(ipbuf));
+				port = (switch_port_t)ntohs(sin6->sin6_port);
+			}
+#endif
+			switch_snprintf(listener->remote_ip, sizeof(listener->remote_ip), "%s", ipbuf);
+			listener->remote_port = port;
+			if (!zstr(ipbuf)) {
+				switch_sockaddr_new(&listener->sa, ipbuf, port, listener->pool);
+			}
+			if (!listener->sa &&
+				switch_socket_addr_get(&listener->sa, SWITCH_TRUE, listener->sock) == SWITCH_STATUS_SUCCESS &&
+				listener->sa) {
+				if (!listener->remote_port) {
+					listener->remote_port = switch_sockaddr_get_port(listener->sa);
+				}
+				if (zstr(listener->remote_ip)) {
+					switch_get_addr(listener->remote_ip, sizeof(listener->remote_ip), listener->sa);
+				}
+			}
+			if (listener->sa && listener->remote_port) {
+				if (launch_listener_thread(listener) == SWITCH_STATUS_SUCCESS)
+					continue;
+			}
+		} else
+#endif
 		if (switch_socket_addr_get(&listener->sa, SWITCH_TRUE, listener->sock) == SWITCH_STATUS_SUCCESS && listener->sa) {
 			switch_get_addr(listener->remote_ip, sizeof(listener->remote_ip), listener->sa);
 			if ((listener->remote_port = switch_sockaddr_get_port(listener->sa))) {
@@ -3068,6 +4367,12 @@ SWITCH_MODULE_RUNTIME_FUNCTION(mod_event_socket_runtime)
 	}
 
   end:
+
+#if FS_ES_IO_URING_SUPPORTED
+	if (accept_ring) {
+		es_uring_destroy(&accept_ring);
+	}
+#endif
 
 	close_socket(&listen_list.sock);
 
@@ -3102,3 +4407,4 @@ SWITCH_MODULE_RUNTIME_FUNCTION(mod_event_socket_runtime)
  * For VIM:
  * vim:set softtabstop=4 shiftwidth=4 tabstop=4 noet:
  */
+#include <time.h>

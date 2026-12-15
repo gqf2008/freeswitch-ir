@@ -53,6 +53,8 @@ typedef struct mod_smpp_globals_s {
 
 extern mod_smpp_globals_t mod_smpp_globals;
 
+struct mod_smpp_uring;
+
 typedef struct mod_smpp_gateway_s {
 	char *name;
 	char *host;
@@ -70,6 +72,15 @@ typedef struct mod_smpp_gateway_s {
 	switch_thread_t *thread;
 	switch_threadattr_t *thd_attr;
 	switch_mutex_t *conn_mutex;
+	/* Opt-in Linux io_uring for self-managed connect/send/recv; enabled by
+	 * gateway param "io-uring" or FS_SMPP_IO_URING=1. The traditional
+	 * blocking socket path remains the default fallback. */
+	int io_uring;
+	struct mod_smpp_uring *recv_ring;
+	struct mod_smpp_uring *send_ring;
+	switch_mutex_t *io_mutex;
+	switch_mutex_t *send_mutex;
+	volatile int thread_running;
 	switch_memory_pool_t *pool;
 } mod_smpp_gateway_t;
 
@@ -83,8 +94,8 @@ typedef struct mod_smpp_message_s {
 /* mod_smpp_gateway.c */
 switch_status_t mod_smpp_gateway_authenticate(mod_smpp_gateway_t *gateway);
 switch_status_t mod_smpp_gateway_connect(mod_smpp_gateway_t *gateway);
-switch_status_t mod_smpp_gateway_create(mod_smpp_gateway_t **gw, char *name, char*host, int port, int debug, char *system_id,
-										char *password, char *system_type, char *profile);
+switch_status_t mod_smpp_gateway_create(mod_smpp_gateway_t **gw, char *name, char *host, int port, int debug, char *system_id,
+										char *password, char *system_type, char *profile, int io_uring);
 switch_status_t mod_smpp_gateway_destroy(mod_smpp_gateway_t **gateway);
 switch_status_t mod_smpp_gateway_send_message(mod_smpp_gateway_t *gateway, switch_event_t *message);
 switch_status_t mod_smpp_gateway_get_next_sequence(mod_smpp_gateway_t *gateway, uint32_t *seq);
