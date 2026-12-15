@@ -43,6 +43,7 @@
 #include <private/switch_rtp_pump.h>
 #include <private/switch_rtp_pvt.h>
 #include "switch_media_plane.h"
+#include "private/switch_media_plane_wake.h"
 
 SWITCH_DECLARE(int) smp_rtcp_validate_datagram(const unsigned char *data, uint32_t len, uint32_t *fresh_out);
 
@@ -607,6 +608,27 @@ struct switch_rtp {
 	uint32_t media_plane_pending;
 	uint32_t media_plane_timeout;
 	uint64_t media_plane_reset_ns;
+	void *media_plane_leg_handle;
+	int mp_rtcp_deferred;
+	int mp_rtcp_deferred_rate;
+	switch_port_t mp_rtcp_deferred_port;
+	int mp_rtcp_deferred_mux;
+	uint64_t mp_rtcp_deferred_seq;
+	int mp_local_deferred;
+	char mp_local_deferred_host[256];
+	switch_port_t mp_local_deferred_port;
+	uint64_t mp_local_deferred_seq;
+	int mp_remote_deferred;
+	char mp_remote_deferred_host[256];
+	switch_port_t mp_remote_deferred_port;
+	uint16_t mp_remote_deferred_rtcp_port;
+	switch_bool_t mp_remote_deferred_change_adv;
+	uint64_t mp_remote_deferred_seq;
+	int mp_udptl_deferred;
+	uint64_t mp_udptl_deferred_seq;
+	uint64_t mp_deferred_seq;
+	uint64_t media_plane_sync_seq;
+	uint64_t media_plane_sync_rtcp_seq;
 	uint64_t media_plane_sync_in_packets;
 	uint64_t media_plane_sync_in_bytes;
 	uint64_t media_plane_sync_out_packets;
@@ -3358,70 +3380,80 @@ static switch_status_t enable_remote_rtcp_socket(switch_rtp_t *rtp_session, cons
 
 }
 
-static switch_status_t enable_local_rtcp_socket(switch_rtp_t *rtp_session, const char **err) {
-
+static switch_status_t enable_local_rtcp_socket(switch_rtp_t *rtp_session, const char **err, int force_new) {
 	const char *host = rtp_session->local_host_str;
 	switch_port_t port = rtp_session->local_port;
+	switch_sockaddr_t *new_local_addr = NULL, *new_from_addr = NULL;
 	switch_socket_t *rtcp_new_sock = NULL, *rtcp_old_sock = NULL;
 	switch_status_t status = SWITCH_STATUS_SUCCESS;
 	char bufa[50];
 
-	if (rtp_session->flags[SWITCH_RTP_FLAG_ENABLE_RTCP]) {
-		if (switch_sockaddr_info_get(&rtp_session->rtcp_local_addr, host, SWITCH_UNSPEC, port+1, 0, rtp_session->pool) != SWITCH_STATUS_SUCCESS) {
-			*err = "RTCP Local Address Error!";
-			goto done;
-		}
-
-		if (switch_socket_create(&rtcp_new_sock, switch_sockaddr_get_family(rtp_session->rtcp_local_addr), SOCK_DGRAM, 0, rtp_session->pool) != SWITCH_STATUS_SUCCESS) {
-			*err = "RTCP Socket Error!";
-			goto done;
-		}
-
-		if (switch_socket_opt_set(rtcp_new_sock, SWITCH_SO_REUSEADDR, 1) != SWITCH_STATUS_SUCCESS) {
-			*err = "RTCP Socket Error!";
-			goto done;
-		}
-
-		if (switch_socket_bind(rtcp_new_sock, rtp_session->rtcp_local_addr) != SWITCH_STATUS_SUCCESS) {
-			*err = "RTCP Bind Error!";
-			goto done;
-		}
-
-		if (switch_sockaddr_info_get(&rtp_session->rtcp_from_addr, switch_get_addr(bufa, sizeof(bufa), rtp_session->from_addr),
-											 SWITCH_UNSPEC, switch_sockaddr_get_port(rtp_session->from_addr) + 1, 0, rtp_session->pool) != SWITCH_STATUS_SUCCESS) {
+	if (!rtp_session->flags[SWITCH_RTP_FLAG_ENABLE_RTCP]) {
+		*err = "RTCP NOT ACTIVE!";
+		return SWITCH_STATUS_FALSE;
+	}
+	if (switch_sockaddr_info_get(&new_local_addr, host, SWITCH_UNSPEC, port + 1, 0, rtp_session->pool) != SWITCH_STATUS_SUCCESS) {
+		*err = "RTCP Local Address Error!";
+		goto done;
+	}
+	/* Same endpoint already bound to a dedicated RTCP socket: keep it, unless
+	 * the caller shut the old sockets down (local-address replacement). */
+	if (!force_new && rtp_session->rtcp_sock_input && rtp_session->rtcp_local_addr &&
+		rtp_session->rtcp_sock_input != rtp_session->sock_input &&
+		rtp_session->rtcp_sock_input != rtp_session->sock_output &&
+		switch_cmp_addr(new_local_addr, rtp_session->rtcp_local_addr, SWITCH_FALSE)) {
+		if (switch_sockaddr_info_get(&new_from_addr, switch_get_addr(bufa, sizeof(bufa), rtp_session->from_addr),
+									 SWITCH_UNSPEC, switch_sockaddr_get_port(rtp_session->from_addr) + 1, 0, rtp_session->pool) != SWITCH_STATUS_SUCCESS) {
 			*err = "RTCP From Address Error!";
 			goto done;
 		}
-
-		rtcp_old_sock = rtp_session->rtcp_sock_input;
-		rtp_session->rtcp_sock_input = rtcp_new_sock;
-		rtcp_new_sock = NULL;
-
-		switch_socket_create_pollset(&rtp_session->rtcp_read_pollfd, rtp_session->rtcp_sock_input, SWITCH_POLLIN | SWITCH_POLLERR, rtp_session->pool);
+		rtp_session->rtcp_local_addr = new_local_addr;
+		rtp_session->rtcp_from_addr = new_from_addr;
+		goto done;
+	}
+	if (switch_socket_create(&rtcp_new_sock, switch_sockaddr_get_family(new_local_addr), SOCK_DGRAM, 0, rtp_session->pool) != SWITCH_STATUS_SUCCESS) {
+		*err = "RTCP Socket Error!";
+		goto done;
+	}
+	if (switch_socket_opt_set(rtcp_new_sock, SWITCH_SO_REUSEADDR, 1) != SWITCH_STATUS_SUCCESS) {
+		*err = "RTCP Socket Error!";
+		goto done;
+	}
+	if (switch_socket_bind(rtcp_new_sock, new_local_addr) != SWITCH_STATUS_SUCCESS) {
+		*err = "RTCP Bind Error!";
+		goto done;
+	}
+	if (switch_sockaddr_info_get(&new_from_addr, switch_get_addr(bufa, sizeof(bufa), rtp_session->from_addr),
+								 SWITCH_UNSPEC, switch_sockaddr_get_port(rtp_session->from_addr) + 1, 0, rtp_session->pool) != SWITCH_STATUS_SUCCESS) {
+		*err = "RTCP From Address Error!";
+		goto done;
+	}
+	/* Swap only after every new resource is ready; then close the old input. */
+	rtcp_old_sock = rtp_session->rtcp_sock_input;
+	rtp_session->rtcp_local_addr = new_local_addr;
+	rtp_session->rtcp_from_addr = new_from_addr;
+	rtp_session->rtcp_sock_input = rtcp_new_sock;
+	rtcp_new_sock = NULL;
+	if (rtp_session->rtcp_sock_output == rtcp_old_sock) rtp_session->rtcp_sock_output = NULL;
+	switch_socket_create_pollset(&rtp_session->rtcp_read_pollfd, rtp_session->rtcp_sock_input, SWITCH_POLLIN | SWITCH_POLLERR, rtp_session->pool);
+	if (rtcp_old_sock && rtcp_old_sock != rtp_session->sock_input && rtcp_old_sock != rtp_session->sock_output) {
+		switch_socket_close(rtcp_old_sock);
+	}
+	rtcp_old_sock = NULL;
 
  done:
-
-		if (*err) {
-
-			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_ERROR, "Error allocating rtcp [%s]\n", *err);
-			status = SWITCH_STATUS_FALSE;
-		}
-
-		if (rtcp_new_sock) {
-			switch_socket_close(rtcp_new_sock);
-		}
-
-		if (rtcp_old_sock) {
-			switch_socket_close(rtcp_old_sock);
-		}
-	} else {
+	if (*err) {
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_ERROR, "Error allocating rtcp [%s]\n", *err);
 		status = SWITCH_STATUS_FALSE;
 	}
-
+	if (rtcp_new_sock) switch_socket_close(rtcp_new_sock);
+	if (rtcp_old_sock && rtcp_old_sock != rtp_session->sock_input && rtcp_old_sock != rtp_session->sock_output) {
+		switch_socket_close(rtcp_old_sock);
+	}
 	return status;
 }
 
-SWITCH_DECLARE(switch_status_t) switch_rtp_set_local_address(switch_rtp_t *rtp_session, const char *host, switch_port_t port, const char **err)
+static switch_status_t mp_rtp_set_local_address_owned(switch_rtp_t *rtp_session, const char *host, switch_port_t port, const char **err)
 {
 	switch_socket_t *new_sock = NULL, *old_sock = NULL;
 	switch_status_t status = SWITCH_STATUS_FALSE;
@@ -3557,6 +3589,9 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_set_local_address(switch_rtp_t *rtp_s
 	old_sock = rtp_session->sock_input;
 	rtp_session->sock_input = new_sock;
 	new_sock = NULL;
+	if (rtp_session->sock_output == old_sock) {
+		rtp_session->sock_output = rtp_session->sock_input;
+	}
 
 	if (rtp_session->flags[SWITCH_RTP_FLAG_USE_TIMER] || rtp_session->flags[SWITCH_RTP_FLAG_NOBLOCK] || rtp_session->flags[SWITCH_RTP_FLAG_VIDEO]) {
 		switch_socket_opt_set(rtp_session->sock_input, SWITCH_SO_NONBLOCK, TRUE);
@@ -3566,8 +3601,22 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_set_local_address(switch_rtp_t *rtp_s
 	switch_socket_create_pollset(&rtp_session->read_pollfd, rtp_session->sock_input, SWITCH_POLLIN | SWITCH_POLLERR, rtp_session->pool);
 
 	if (rtp_session->flags[SWITCH_RTP_FLAG_ENABLE_RTCP]) {
-		if ((status = enable_local_rtcp_socket(rtp_session, err)) == SWITCH_STATUS_SUCCESS) {
+		if (rtp_session->flags[SWITCH_RTP_FLAG_RTCP_MUX]) {
+			rtp_session->rtcp_local_addr = rtp_session->local_addr;
+			rtp_session->rtcp_from_addr = rtp_session->from_addr;
+			rtp_session->rtcp_sock_input = rtp_session->sock_input;
+			rtp_session->rtcp_sock_output = rtp_session->sock_output;
+			switch_socket_create_pollset(&rtp_session->rtcp_read_pollfd, rtp_session->rtcp_sock_input, SWITCH_POLLIN | SWITCH_POLLERR, rtp_session->pool);
+			status = SWITCH_STATUS_SUCCESS;
 			*err = "Success";
+		} else if ((status = enable_local_rtcp_socket(rtp_session, err, 1)) == SWITCH_STATUS_SUCCESS) {
+			const char *rerr = NULL;
+			if (enable_remote_rtcp_socket(rtp_session, &rerr) != SWITCH_STATUS_SUCCESS) {
+				*err = rerr ? rerr : "RTCP Remote Socket Error!";
+				status = SWITCH_STATUS_FALSE;
+			} else {
+				*err = "Success";
+			}
 		}
 	} else {
 		status = SWITCH_STATUS_SUCCESS;
@@ -3595,6 +3644,48 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_set_local_address(switch_rtp_t *rtp_s
 	return status;
 }
 
+SWITCH_DECLARE(switch_status_t) switch_rtp_set_local_address(switch_rtp_t *rtp_session, const char *host, switch_port_t port, const char **err)
+{
+	int state;
+	switch_status_t st;
+	if (!rtp_session) return SWITCH_STATUS_FALSE;
+	if (zstr(host) || !port) {
+		if (err) *err = "Address Error";
+		return SWITCH_STATUS_FALSE;
+	}
+	if (rtp_session->read_mutex) switch_mutex_lock(rtp_session->read_mutex);
+	if (rtp_session->write_mutex) switch_mutex_lock(rtp_session->write_mutex);
+	if (rtp_session->flag_mutex) switch_mutex_lock(rtp_session->flag_mutex);
+	state = __atomic_load_n(&rtp_session->media_plane_state, __ATOMIC_ACQUIRE);
+	if (state == SWITCH_RTP_MEDIA_PLANE_DESTROYING) {
+		if (rtp_session->flag_mutex) switch_mutex_unlock(rtp_session->flag_mutex);
+		if (rtp_session->write_mutex) switch_mutex_unlock(rtp_session->write_mutex);
+		if (rtp_session->read_mutex) switch_mutex_unlock(rtp_session->read_mutex);
+		if (err) *err = "RTP Destroying";
+		return SWITCH_STATUS_FALSE;
+	}
+	if (state != SWITCH_RTP_MEDIA_PLANE_SESSION_OWNED) {
+		rtp_session->mp_local_deferred = 1;
+		switch_copy_string(rtp_session->mp_local_deferred_host, host, sizeof(rtp_session->mp_local_deferred_host));
+		rtp_session->mp_local_deferred_port = port;
+		rtp_session->mp_local_deferred_seq = ++rtp_session->mp_deferred_seq;
+		__atomic_fetch_or(&rtp_session->media_plane_pending,
+						  SWITCH_RTP_MEDIA_PLANE_PENDING_LOCAL_ADDR, __ATOMIC_RELEASE);
+		if (rtp_session->flag_mutex) switch_mutex_unlock(rtp_session->flag_mutex);
+		if (rtp_session->write_mutex) switch_mutex_unlock(rtp_session->write_mutex);
+		if (rtp_session->read_mutex) switch_mutex_unlock(rtp_session->read_mutex);
+		if (rtp_session->session)
+			switch_core_session_media_plane_wake_signal(rtp_session->session, SMP_PENDING_CONTROL, 0);
+		if (err) *err = "Success";
+		return SWITCH_STATUS_SUCCESS;
+	}
+	st = mp_rtp_set_local_address_owned(rtp_session, host, port, err);
+	if (rtp_session->flag_mutex) switch_mutex_unlock(rtp_session->flag_mutex);
+	if (rtp_session->write_mutex) switch_mutex_unlock(rtp_session->write_mutex);
+	if (rtp_session->read_mutex) switch_mutex_unlock(rtp_session->read_mutex);
+	return st;
+}
+
 SWITCH_DECLARE(void) switch_rtp_set_media_timeout(switch_rtp_t *rtp_session, uint32_t ms)
 {
 	if (!switch_rtp_ready(rtp_session) || rtp_session->flags[SWITCH_RTP_FLAG_UDPTL]) {
@@ -3606,6 +3697,8 @@ SWITCH_DECLARE(void) switch_rtp_set_media_timeout(switch_rtp_t *rtp_session, uin
 	rtp_session->media_timeout = ms;
 	__atomic_store_n(&rtp_session->media_plane_timeout, ms, __ATOMIC_RELEASE);
 	switch_rtp_reset_media_timer(rtp_session);
+	if (rtp_session->session)
+		switch_core_session_media_plane_wake_signal(rtp_session->session, SMP_PENDING_CONTROL, 0);
 }
 
 SWITCH_DECLARE(void) switch_rtp_set_max_missed_packets(switch_rtp_t *rtp_session, uint32_t max)
@@ -3717,7 +3810,7 @@ static void ping_socket(switch_rtp_t *rtp_session)
 	}
 }
 
-SWITCH_DECLARE(switch_status_t) switch_rtp_udptl_mode(switch_rtp_t *rtp_session)
+static switch_status_t mp_rtp_udptl_mode_owned(switch_rtp_t *rtp_session)
 {
 	switch_socket_t *sock;
 
@@ -3790,7 +3883,41 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_udptl_mode(switch_rtp_t *rtp_session)
 }
 
 
-SWITCH_DECLARE(switch_status_t) switch_rtp_set_remote_address(switch_rtp_t *rtp_session, const char *host, switch_port_t port, switch_port_t remote_rtcp_port,
+SWITCH_DECLARE(switch_status_t) switch_rtp_udptl_mode(switch_rtp_t *rtp_session)
+{
+	int state;
+	switch_status_t st;
+	if (!rtp_session) return SWITCH_STATUS_FALSE;
+	if (rtp_session->read_mutex) switch_mutex_lock(rtp_session->read_mutex);
+	if (rtp_session->write_mutex) switch_mutex_lock(rtp_session->write_mutex);
+	if (rtp_session->flag_mutex) switch_mutex_lock(rtp_session->flag_mutex);
+	state = __atomic_load_n(&rtp_session->media_plane_state, __ATOMIC_ACQUIRE);
+	if (state == SWITCH_RTP_MEDIA_PLANE_DESTROYING) {
+		if (rtp_session->flag_mutex) switch_mutex_unlock(rtp_session->flag_mutex);
+		if (rtp_session->write_mutex) switch_mutex_unlock(rtp_session->write_mutex);
+		if (rtp_session->read_mutex) switch_mutex_unlock(rtp_session->read_mutex);
+		return SWITCH_STATUS_FALSE;
+	}
+	if (state != SWITCH_RTP_MEDIA_PLANE_SESSION_OWNED) {
+		rtp_session->mp_udptl_deferred = 1;
+		rtp_session->mp_udptl_deferred_seq = ++rtp_session->mp_deferred_seq;
+		__atomic_fetch_or(&rtp_session->media_plane_pending,
+						  SWITCH_RTP_MEDIA_PLANE_PENDING_UDPTL_MODE, __ATOMIC_RELEASE);
+		if (rtp_session->flag_mutex) switch_mutex_unlock(rtp_session->flag_mutex);
+		if (rtp_session->write_mutex) switch_mutex_unlock(rtp_session->write_mutex);
+		if (rtp_session->read_mutex) switch_mutex_unlock(rtp_session->read_mutex);
+		if (rtp_session->session)
+			switch_core_session_media_plane_wake_signal(rtp_session->session, SMP_PENDING_CONTROL, 0);
+		return SWITCH_STATUS_SUCCESS;
+	}
+	st = mp_rtp_udptl_mode_owned(rtp_session);
+	if (rtp_session->flag_mutex) switch_mutex_unlock(rtp_session->flag_mutex);
+	if (rtp_session->write_mutex) switch_mutex_unlock(rtp_session->write_mutex);
+	if (rtp_session->read_mutex) switch_mutex_unlock(rtp_session->read_mutex);
+	return st;
+}
+
+static switch_status_t mp_rtp_set_remote_address_owned(switch_rtp_t *rtp_session, const char *host, switch_port_t port, switch_port_t remote_rtcp_port,
 															  switch_bool_t change_adv_addr, const char **err)
 {
 	switch_sockaddr_t *remote_addr;
@@ -3876,6 +4003,47 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_set_remote_address(switch_rtp_t *rtp_
 	return status;
 }
 
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_set_remote_address(switch_rtp_t *rtp_session, const char *host, switch_port_t port, switch_port_t remote_rtcp_port,
+															  switch_bool_t change_adv_addr, const char **err)
+{
+	int state;
+	switch_status_t st;
+	if (!rtp_session) return SWITCH_STATUS_FALSE;
+	if (zstr(host)) {
+		if (err) *err = "Remote Address Error!";
+		return SWITCH_STATUS_FALSE;
+	}
+	if (rtp_session->write_mutex) switch_mutex_lock(rtp_session->write_mutex);
+	if (rtp_session->flag_mutex) switch_mutex_lock(rtp_session->flag_mutex);
+	state = __atomic_load_n(&rtp_session->media_plane_state, __ATOMIC_ACQUIRE);
+	if (state == SWITCH_RTP_MEDIA_PLANE_DESTROYING) {
+		if (rtp_session->flag_mutex) switch_mutex_unlock(rtp_session->flag_mutex);
+		if (rtp_session->write_mutex) switch_mutex_unlock(rtp_session->write_mutex);
+		if (err) *err = "RTP Destroying";
+		return SWITCH_STATUS_FALSE;
+	}
+	if (state != SWITCH_RTP_MEDIA_PLANE_SESSION_OWNED) {
+		rtp_session->mp_remote_deferred = 1;
+		switch_copy_string(rtp_session->mp_remote_deferred_host, host, sizeof(rtp_session->mp_remote_deferred_host));
+		rtp_session->mp_remote_deferred_port = port;
+		rtp_session->mp_remote_deferred_rtcp_port = remote_rtcp_port;
+		rtp_session->mp_remote_deferred_change_adv = change_adv_addr;
+		rtp_session->mp_remote_deferred_seq = ++rtp_session->mp_deferred_seq;
+		__atomic_fetch_or(&rtp_session->media_plane_pending,
+						  SWITCH_RTP_MEDIA_PLANE_PENDING_REMOTE_ADDR, __ATOMIC_RELEASE);
+		if (rtp_session->flag_mutex) switch_mutex_unlock(rtp_session->flag_mutex);
+		if (rtp_session->write_mutex) switch_mutex_unlock(rtp_session->write_mutex);
+		if (rtp_session->session)
+			switch_core_session_media_plane_wake_signal(rtp_session->session, SMP_PENDING_CONTROL, 0);
+		if (err) *err = "Success";
+		return SWITCH_STATUS_SUCCESS;
+	}
+	st = mp_rtp_set_remote_address_owned(rtp_session, host, port, remote_rtcp_port, change_adv_addr, err);
+	if (rtp_session->flag_mutex) switch_mutex_unlock(rtp_session->flag_mutex);
+	if (rtp_session->write_mutex) switch_mutex_unlock(rtp_session->write_mutex);
+	return st;
+}
 
 static const char *dtls_state_names_t[] = {"OFF", "HANDSHAKE", "SETUP", "READY", "FAIL", "INVALID"};
 static const char *dtls_state_names(dtls_state_t s)
@@ -5220,6 +5388,27 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_create(switch_rtp_t **new_rtp_session
 	__atomic_store_n(&rtp_session->media_plane_pending, 0, __ATOMIC_RELAXED);
 	__atomic_store_n(&rtp_session->media_plane_timeout, 0, __ATOMIC_RELAXED);
 	__atomic_store_n(&rtp_session->media_plane_reset_ns, 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&rtp_session->media_plane_leg_handle, NULL, __ATOMIC_RELAXED);
+	rtp_session->mp_rtcp_deferred = 0;
+	rtp_session->mp_rtcp_deferred_rate = 0;
+	rtp_session->mp_rtcp_deferred_port = 0;
+	rtp_session->mp_rtcp_deferred_mux = 0;
+	rtp_session->mp_rtcp_deferred_seq = 0;
+	rtp_session->mp_local_deferred = 0;
+	rtp_session->mp_local_deferred_host[0] = '\0';
+	rtp_session->mp_local_deferred_port = 0;
+	rtp_session->mp_local_deferred_seq = 0;
+	rtp_session->mp_remote_deferred = 0;
+	rtp_session->mp_remote_deferred_host[0] = '\0';
+	rtp_session->mp_remote_deferred_port = 0;
+	rtp_session->mp_remote_deferred_rtcp_port = 0;
+	rtp_session->mp_remote_deferred_change_adv = SWITCH_FALSE;
+	rtp_session->mp_remote_deferred_seq = 0;
+	rtp_session->mp_udptl_deferred = 0;
+	rtp_session->mp_udptl_deferred_seq = 0;
+	rtp_session->mp_deferred_seq = 0;
+	rtp_session->media_plane_sync_seq = 0;
+	rtp_session->media_plane_sync_rtcp_seq = 0;
 	rtp_session->rtcp_jitter_reprime = 0;
 	rtp_session->rtcp_tx_drops = 0;
 	rtp_session->media_plane_sync_in_packets = 0;
@@ -5639,12 +5828,22 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_activate_jitter_buffer(switch_rtp_t *
 	return status;
 }
 
-SWITCH_DECLARE(switch_status_t) switch_rtp_activate_rtcp(switch_rtp_t *rtp_session, int send_rate, switch_port_t remote_port, switch_bool_t mux)
+static switch_status_t mp_rtp_activate_rtcp_owned(switch_rtp_t *rtp_session, int send_rate, switch_port_t remote_port, switch_bool_t mux)
 {
 	const char *err = NULL;
+	switch_sockaddr_t *mux_remote_addr = NULL;
+	switch_port_t target_rtcp_port;
 
 	if (!rtp_session->ms_per_packet) {
 		return SWITCH_STATUS_FALSE;
+	}
+	target_rtcp_port = remote_port ? remote_port : (switch_port_t) (rtp_session->remote_port + 1);
+	if (mux) {
+		if (switch_sockaddr_info_get(&mux_remote_addr, rtp_session->eff_remote_host_str, SWITCH_UNSPEC,
+									 target_rtcp_port, 0, rtp_session->pool) != SWITCH_STATUS_SUCCESS || !mux_remote_addr) {
+			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_ERROR, "RTCP MUX Remote Address Error!\n");
+			return SWITCH_STATUS_FALSE;
+		}
 	}
 
 	/* A real RTCP input socket is created (or aliased for mux) below; let the next
@@ -5652,50 +5851,93 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_activate_rtcp(switch_rtp_t *rtp_sessi
 	switch_rtp_pump_detach_session(rtp_session);
 
 	rtp_session->flags[SWITCH_RTP_FLAG_ENABLE_RTCP] = 1;
-
-	if (!(rtp_session->remote_rtcp_port = remote_port)) {
-		rtp_session->remote_rtcp_port = rtp_session->remote_port + 1;
-	}
+	rtp_session->remote_rtcp_port = target_rtcp_port;
 
 	if (mux) {
-		rtp_session->flags[SWITCH_RTP_FLAG_RTCP_MUX]++;
+		switch_socket_t *old_in = rtp_session->rtcp_sock_input;
+		switch_socket_t *old_out = rtp_session->rtcp_sock_output;
+		if (old_in && old_in != rtp_session->sock_input && old_in != rtp_session->sock_output) {
+			switch_socket_close(old_in);
+		}
+		if (old_out && old_out != old_in && old_out != rtp_session->sock_input && old_out != rtp_session->sock_output) {
+			switch_socket_close(old_out);
+		}
+		rtp_session->rtcp_sock_input = NULL;
+		rtp_session->rtcp_sock_output = NULL;
+		rtp_session->flags[SWITCH_RTP_FLAG_RTCP_MUX] = 1;
+	} else if (rtp_session->flags[SWITCH_RTP_FLAG_RTCP_MUX]) {
+		if (rtp_session->rtcp_sock_input == rtp_session->sock_input) rtp_session->rtcp_sock_input = NULL;
+		if (rtp_session->rtcp_sock_output == rtp_session->sock_output) rtp_session->rtcp_sock_output = NULL;
+		rtp_session->flags[SWITCH_RTP_FLAG_RTCP_MUX] = 0;
 	}
 
-
 	if (send_rate == -1) {
-
 		rtp_session->flags[SWITCH_RTP_FLAG_RTCP_PASSTHRU] = 1;
 		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_DEBUG, "RTCP passthru enabled. Remote Port: %d\n", rtp_session->remote_rtcp_port);
 	} else {
-		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_DEBUG, "RTCP send rate is: %d and packet rate is: %d Remote Port: %d\n", 						  send_rate, rtp_session->ms_per_packet, rtp_session->remote_rtcp_port);
-
+		rtp_session->flags[SWITCH_RTP_FLAG_RTCP_PASSTHRU] = 0;
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_DEBUG, "RTCP send rate is: %d and packet rate is: %d Remote Port: %d\n", send_rate, rtp_session->ms_per_packet, rtp_session->remote_rtcp_port);
 		rtp_session->rtcp_interval = send_rate;
 	}
 
 	if (rtp_session->flags[SWITCH_RTP_FLAG_RTCP_MUX]) {
-
-		if (switch_sockaddr_info_get(&rtp_session->rtcp_remote_addr, rtp_session->eff_remote_host_str, SWITCH_UNSPEC,
-									 rtp_session->remote_rtcp_port, 0, rtp_session->pool) != SWITCH_STATUS_SUCCESS || !rtp_session->rtcp_remote_addr) {
-			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_ERROR, "RTCP MUX Remote Address Error!");
-			return SWITCH_STATUS_FALSE;
-		}
-
+		rtp_session->rtcp_remote_addr = mux_remote_addr;
 		rtp_session->rtcp_local_addr = rtp_session->local_addr;
 		rtp_session->rtcp_from_addr = rtp_session->from_addr;
 		rtp_session->rtcp_sock_input = rtp_session->sock_input;
 		rtp_session->rtcp_sock_output = rtp_session->sock_output;
-
+		switch_socket_create_pollset(&rtp_session->rtcp_read_pollfd, rtp_session->rtcp_sock_input, SWITCH_POLLIN | SWITCH_POLLERR, rtp_session->pool);
 		rtp_session->rtcp_recv_msg_p = (rtcp_msg_t *) &rtp_session->recv_msg;
-
 		return SWITCH_STATUS_SUCCESS;
-
-		//return enable_remote_rtcp_socket(rtp_session, &err);
-	} else {
-		rtp_session->rtcp_recv_msg_p = (rtcp_msg_t *) &rtp_session->rtcp_recv_msg;
 	}
 
-	return enable_local_rtcp_socket(rtp_session, &err) || enable_remote_rtcp_socket(rtp_session, &err);
+	rtp_session->rtcp_recv_msg_p = (rtcp_msg_t *) &rtp_session->rtcp_recv_msg;
+	if (enable_local_rtcp_socket(rtp_session, &err, 0) != SWITCH_STATUS_SUCCESS) {
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_ERROR, "RTCP Local Socket Error: %s\n", err ? err : "unknown");
+		return SWITCH_STATUS_FALSE;
+	}
+	if (enable_remote_rtcp_socket(rtp_session, &err) != SWITCH_STATUS_SUCCESS) {
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_ERROR, "RTCP Remote Socket Error: %s\n", err ? err : "unknown");
+		return SWITCH_STATUS_FALSE;
+	}
+	return SWITCH_STATUS_SUCCESS;
+}
 
+SWITCH_DECLARE(switch_status_t) switch_rtp_activate_rtcp(switch_rtp_t *rtp_session, int send_rate, switch_port_t remote_port, switch_bool_t mux)
+{
+	switch_status_t st;
+	int state;
+	if (!rtp_session) return SWITCH_STATUS_FALSE;
+	if (rtp_session->read_mutex) switch_mutex_lock(rtp_session->read_mutex);
+	if (rtp_session->write_mutex) switch_mutex_lock(rtp_session->write_mutex);
+	if (rtp_session->flag_mutex) switch_mutex_lock(rtp_session->flag_mutex);
+	state = __atomic_load_n(&rtp_session->media_plane_state, __ATOMIC_ACQUIRE);
+	if (state == SWITCH_RTP_MEDIA_PLANE_DESTROYING) {
+		if (rtp_session->flag_mutex) switch_mutex_unlock(rtp_session->flag_mutex);
+		if (rtp_session->write_mutex) switch_mutex_unlock(rtp_session->write_mutex);
+		if (rtp_session->read_mutex) switch_mutex_unlock(rtp_session->read_mutex);
+		return SWITCH_STATUS_FALSE;
+	}
+	if (state != SWITCH_RTP_MEDIA_PLANE_SESSION_OWNED) {
+		rtp_session->mp_rtcp_deferred = 1;
+		rtp_session->mp_rtcp_deferred_rate = send_rate;
+		rtp_session->mp_rtcp_deferred_port = remote_port;
+		rtp_session->mp_rtcp_deferred_mux = mux ? 1 : 0;
+		rtp_session->mp_rtcp_deferred_seq = ++rtp_session->mp_deferred_seq;
+		__atomic_fetch_or(&rtp_session->media_plane_pending,
+						  SWITCH_RTP_MEDIA_PLANE_PENDING_RTCP_CHANGE, __ATOMIC_RELEASE);
+		if (rtp_session->flag_mutex) switch_mutex_unlock(rtp_session->flag_mutex);
+		if (rtp_session->write_mutex) switch_mutex_unlock(rtp_session->write_mutex);
+		if (rtp_session->read_mutex) switch_mutex_unlock(rtp_session->read_mutex);
+		if (rtp_session->session)
+			switch_core_session_media_plane_wake_signal(rtp_session->session, SMP_PENDING_CONTROL, 0);
+		return SWITCH_STATUS_SUCCESS;
+	}
+	st = mp_rtp_activate_rtcp_owned(rtp_session, send_rate, remote_port, mux);
+	if (rtp_session->flag_mutex) switch_mutex_unlock(rtp_session->flag_mutex);
+	if (rtp_session->write_mutex) switch_mutex_unlock(rtp_session->write_mutex);
+	if (rtp_session->read_mutex) switch_mutex_unlock(rtp_session->read_mutex);
+	return st;
 }
 
 SWITCH_DECLARE(switch_status_t) switch_rtp_activate_ice(switch_rtp_t *rtp_session, char *login, char *rlogin,
@@ -5880,6 +6122,8 @@ SWITCH_DECLARE(void) switch_rtp_break(switch_rtp_t *rtp_session)
 	switch_mutex_lock(rtp_session->flag_mutex);
 	if (__atomic_load_n(&rtp_session->media_plane_state, __ATOMIC_ACQUIRE) != SWITCH_RTP_MEDIA_PLANE_SESSION_OWNED) {
 		__atomic_fetch_or(&rtp_session->media_plane_pending, SWITCH_RTP_MEDIA_PLANE_PENDING_BREAK, __ATOMIC_RELEASE);
+		if (rtp_session->session)
+			switch_core_session_media_plane_wake_signal(rtp_session->session, SMP_PENDING_BREAK, 0);
 		switch_mutex_unlock(rtp_session->flag_mutex);
 		return;
 	}
@@ -5916,6 +6160,8 @@ SWITCH_DECLARE(void) switch_rtp_kill_socket(switch_rtp_t *rtp_session)
 	st = __atomic_load_n(&rtp_session->media_plane_state, __ATOMIC_ACQUIRE);
 	if (st != SWITCH_RTP_MEDIA_PLANE_SESSION_OWNED && st != SWITCH_RTP_MEDIA_PLANE_DESTROYING) {
 		__atomic_fetch_or(&rtp_session->media_plane_pending, SWITCH_RTP_MEDIA_PLANE_PENDING_KILL, __ATOMIC_RELEASE);
+		if (rtp_session->session)
+			switch_core_session_media_plane_wake_signal(rtp_session->session, SMP_PENDING_KILL, 0);
 		switch_mutex_unlock(rtp_session->flag_mutex);
 		return;
 	}
@@ -10317,6 +10563,8 @@ SWITCH_DECLARE(int) switch_rtp_write_frame(switch_rtp_t *rtp_session, switch_fra
 
 }
 
+static void mp_rtp_sync_stats_locked(switch_rtp_t *rtp_session, const switch_rtp_media_plane_snapshot_t *snapshot);
+
 SWITCH_DECLARE(switch_rtp_stats_t *) switch_rtp_get_stats(switch_rtp_t *rtp_session, switch_memory_pool_t *pool)
 {
 	switch_rtp_stats_t *s;
@@ -10326,6 +10574,16 @@ SWITCH_DECLARE(switch_rtp_stats_t *) switch_rtp_get_stats(switch_rtp_t *rtp_sess
 	}
 
 	switch_mutex_lock(rtp_session->flag_mutex);
+	if (__atomic_load_n(&rtp_session->media_plane_state, __ATOMIC_ACQUIRE) ==
+		SWITCH_RTP_MEDIA_PLANE_LANE_OWNED) {
+		void *leg_handle = __atomic_load_n(&rtp_session->media_plane_leg_handle, __ATOMIC_ACQUIRE);
+		if (leg_handle) {
+			switch_rtp_media_plane_snapshot_t snap;
+			if (switch_media_plane_leg_snapshot(leg_handle, &snap) == SWITCH_STATUS_SUCCESS &&
+				snap.valid)
+				mp_rtp_sync_stats_locked(rtp_session, &snap);
+		}
+	}
 	if (pool) {
 		s = switch_core_alloc(pool, sizeof(*s));
 		*s = rtp_session->stats;
@@ -10672,32 +10930,56 @@ static void mp_rtp_sync_stats_locked(switch_rtp_t *rtp_session, const switch_rtp
 	uint64_t in_dp = 0, in_db = 0, out_dp = 0, out_db = 0;
 	uint64_t new_in_pk, new_out_pk;
 	if (!rtp_session || !snapshot || !snapshot->valid) return;
-	new_in_pk = snapshot->inbound_packets;
-	new_out_pk = snapshot->outbound_packets;
-	if (new_in_pk > rtp_session->media_plane_sync_in_packets) {
-		in_dp = new_in_pk - rtp_session->media_plane_sync_in_packets;
-		in_db = snapshot->inbound_bytes > rtp_session->media_plane_sync_in_bytes ?
-			snapshot->inbound_bytes - rtp_session->media_plane_sync_in_bytes : 0;
-		mp_rtp_add_stats(&rtp_session->stats.inbound, in_dp, in_db);
+	{
+		int apply_leg = 1;
+		if (snapshot->publish_seq) {
+			if (snapshot->publish_seq <= rtp_session->media_plane_sync_seq) {
+				apply_leg = 0;
+			} else {
+				rtp_session->media_plane_sync_seq = snapshot->publish_seq;
+			}
+		}
+		if (apply_leg) {
+			new_in_pk = snapshot->inbound_packets;
+			new_out_pk = snapshot->outbound_packets;
+			if (new_in_pk > rtp_session->media_plane_sync_in_packets) {
+				in_dp = new_in_pk - rtp_session->media_plane_sync_in_packets;
+				in_db = snapshot->inbound_bytes > rtp_session->media_plane_sync_in_bytes ?
+					snapshot->inbound_bytes - rtp_session->media_plane_sync_in_bytes : 0;
+				mp_rtp_add_stats(&rtp_session->stats.inbound, in_dp, in_db);
+				rtp_session->media_plane_sync_in_packets = new_in_pk;
+				if (snapshot->inbound_bytes > rtp_session->media_plane_sync_in_bytes)
+					rtp_session->media_plane_sync_in_bytes = snapshot->inbound_bytes;
+			}
+			if (new_out_pk > rtp_session->media_plane_sync_out_packets) {
+				out_dp = new_out_pk - rtp_session->media_plane_sync_out_packets;
+				out_db = snapshot->outbound_bytes > rtp_session->media_plane_sync_out_bytes ?
+					snapshot->outbound_bytes - rtp_session->media_plane_sync_out_bytes : 0;
+				mp_rtp_add_stats(&rtp_session->stats.outbound, out_dp, out_db);
+				rtp_session->media_plane_sync_out_packets = new_out_pk;
+				if (snapshot->outbound_bytes > rtp_session->media_plane_sync_out_bytes)
+					rtp_session->media_plane_sync_out_bytes = snapshot->outbound_bytes;
+			}
+			if (snapshot->last_sent_ts) rtp_session->last_write_ts = snapshot->last_sent_ts;
+		}
 	}
-	if (new_out_pk > rtp_session->media_plane_sync_out_packets) {
-		out_dp = new_out_pk - rtp_session->media_plane_sync_out_packets;
-		out_db = snapshot->outbound_bytes > rtp_session->media_plane_sync_out_bytes ?
-			snapshot->outbound_bytes - rtp_session->media_plane_sync_out_bytes : 0;
-		mp_rtp_add_stats(&rtp_session->stats.outbound, out_dp, out_db);
-	}
-	if (snapshot->last_sent_ts) rtp_session->last_write_ts = snapshot->last_sent_ts;
 	if (snapshot->rtcp_enabled) {
-		rtp_session->stats.rtcp = snapshot->rtcp;
-		rtp_session->rtcp_sent_packets = (int) snapshot->rtcp_sent_packets;
-		rtp_session->rtcp_last_sent = (switch_time_t) snapshot->rtcp_last_sent_us;
-		rtp_session->rtcp_jitter_reprime = 1;
-		rtp_session->rtcp_tx_drops = snapshot->rtcp_tx_drops;
+		int apply_rtcp = 1;
+		if (snapshot->rtcp_publish_seq) {
+			if (snapshot->rtcp_publish_seq <= rtp_session->media_plane_sync_rtcp_seq) {
+				apply_rtcp = 0;
+			} else {
+				rtp_session->media_plane_sync_rtcp_seq = snapshot->rtcp_publish_seq;
+			}
+		}
+		if (apply_rtcp) {
+			rtp_session->stats.rtcp = snapshot->rtcp;
+			rtp_session->rtcp_sent_packets = (int) snapshot->rtcp_sent_packets;
+			rtp_session->rtcp_last_sent = (switch_time_t) snapshot->rtcp_last_sent_us;
+			rtp_session->rtcp_jitter_reprime = 1;
+			rtp_session->rtcp_tx_drops = snapshot->rtcp_tx_drops;
+		}
 	}
-	rtp_session->media_plane_sync_in_packets = new_in_pk;
-	rtp_session->media_plane_sync_in_bytes = snapshot->inbound_bytes;
-	rtp_session->media_plane_sync_out_packets = new_out_pk;
-	rtp_session->media_plane_sync_out_bytes = snapshot->outbound_bytes;
 }
 
 SWITCH_DECLARE(void) switch_rtp_media_plane_sync_stats(switch_rtp_t *rtp_session, const switch_rtp_media_plane_snapshot_t *snapshot)
@@ -10804,38 +11086,162 @@ SWITCH_DECLARE(void) switch_rtp_media_plane_import(switch_rtp_t *rtp_session, co
 	if (locked) switch_mutex_unlock(rtp_session->flag_mutex);
 }
 
+uint32_t switch_rtp_media_plane_pending(switch_rtp_t *rtp_session)
+{
+	if (!rtp_session) return 0;
+	return __atomic_load_n(&rtp_session->media_plane_pending, __ATOMIC_ACQUIRE);
+}
+
+void switch_rtp_media_plane_bind_leg_handle(switch_rtp_t *rtp_session, void *leg_handle)
+{
+	if (!rtp_session) return;
+	if (rtp_session->flag_mutex) switch_mutex_lock(rtp_session->flag_mutex);
+	__atomic_store_n(&rtp_session->media_plane_leg_handle, leg_handle, __ATOMIC_RELEASE);
+	if (rtp_session->flag_mutex) switch_mutex_unlock(rtp_session->flag_mutex);
+}
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_media_plane_export_and_wait(switch_rtp_t *rtp_session,
+																	 switch_rtp_media_plane_info_t *info)
+{
+	switch_status_t st;
+	if (!rtp_session || !info) return SWITCH_STATUS_FALSE;
+	if (rtp_session->read_mutex) switch_mutex_lock(rtp_session->read_mutex);
+	if (rtp_session->write_mutex) switch_mutex_lock(rtp_session->write_mutex);
+	if (rtp_session->flag_mutex) switch_mutex_lock(rtp_session->flag_mutex);
+	st = switch_rtp_media_plane_export(rtp_session, info);
+	if (st == SWITCH_STATUS_SUCCESS)
+		switch_rtp_media_plane_set_state(rtp_session, SWITCH_RTP_MEDIA_PLANE_WAIT_CONTROL);
+	if (rtp_session->flag_mutex) switch_mutex_unlock(rtp_session->flag_mutex);
+	if (rtp_session->write_mutex) switch_mutex_unlock(rtp_session->write_mutex);
+	if (rtp_session->read_mutex) switch_mutex_unlock(rtp_session->read_mutex);
+	return st;
+}
+
 SWITCH_DECLARE(void) switch_rtp_media_plane_set_state(switch_rtp_t *rtp_session, int new_state)
 {
+	typedef struct {
+		int kind;
+		uint64_t seq;
+		int rate;
+		int mux;
+		switch_port_t port;
+		switch_port_t rtcp_port;
+		switch_bool_t change_adv;
+		char host[256];
+	} mp_def_op_t;
 	uint32_t pending = 0;
 	int cur;
+	int nops = 0, oi, oj;
+	mp_def_op_t ops[4];
 	if (!rtp_session) return;
+	if (rtp_session->read_mutex) switch_mutex_lock(rtp_session->read_mutex);
+	if (rtp_session->write_mutex) switch_mutex_lock(rtp_session->write_mutex);
 	if (rtp_session->flag_mutex) switch_mutex_lock(rtp_session->flag_mutex);
 	cur = __atomic_load_n(&rtp_session->media_plane_state, __ATOMIC_ACQUIRE);
 	if (cur == SWITCH_RTP_MEDIA_PLANE_DESTROYING && new_state != SWITCH_RTP_MEDIA_PLANE_DESTROYING) {
-		if (rtp_session->flag_mutex) switch_mutex_unlock(rtp_session->flag_mutex);
-		return;
+		goto unlock_all;
 	}
 	if (new_state == SWITCH_RTP_MEDIA_PLANE_LANE_OWNED) {
 		__atomic_add_fetch(&rtp_session->media_plane_generation, 1, __ATOMIC_RELAXED);
 		rtp_session->rtcp_fresh_frame = 0;
+		rtp_session->media_plane_sync_seq = 0;
+		rtp_session->media_plane_sync_rtcp_seq = 0;
 		rtp_session->media_plane_sync_in_packets = 0;
 		rtp_session->media_plane_sync_in_bytes = 0;
 		rtp_session->media_plane_sync_out_packets = 0;
 		rtp_session->media_plane_sync_out_bytes = 0;
+		__atomic_store_n(&rtp_session->media_plane_state, new_state, __ATOMIC_RELEASE);
+		goto unlock_all;
 	}
-	__atomic_store_n(&rtp_session->media_plane_state, new_state, __ATOMIC_RELEASE);
-	if (new_state == SWITCH_RTP_MEDIA_PLANE_SESSION_OWNED) {
-		pending = __atomic_exchange_n(&rtp_session->media_plane_pending, 0, __ATOMIC_ACQ_REL);
-		__atomic_store_n(&rtp_session->media_plane_reset_ns, 0, __ATOMIC_RELAXED);
+	if (new_state != SWITCH_RTP_MEDIA_PLANE_SESSION_OWNED) {
+		__atomic_store_n(&rtp_session->media_plane_state, new_state, __ATOMIC_RELEASE);
+		goto unlock_all;
 	}
-	if (rtp_session->flag_mutex) switch_mutex_unlock(rtp_session->flag_mutex);
-	if (pending) {
-		if (pending & SWITCH_RTP_MEDIA_PLANE_PENDING_KILL) {
-			switch_rtp_kill_socket(rtp_session);
-		} else if (pending & SWITCH_RTP_MEDIA_PLANE_PENDING_BREAK) {
+	pending = __atomic_exchange_n(&rtp_session->media_plane_pending, 0, __ATOMIC_ACQ_REL);
+	__atomic_store_n(&rtp_session->media_plane_reset_ns, 0, __ATOMIC_RELAXED);
+	memset(ops, 0, sizeof(ops));
+	if (rtp_session->mp_rtcp_deferred) {
+		ops[nops].kind = 0;
+		ops[nops].seq = rtp_session->mp_rtcp_deferred_seq;
+		ops[nops].rate = rtp_session->mp_rtcp_deferred_rate;
+		ops[nops].port = rtp_session->mp_rtcp_deferred_port;
+		ops[nops].mux = rtp_session->mp_rtcp_deferred_mux;
+		nops++;
+		rtp_session->mp_rtcp_deferred = 0;
+	}
+	if (rtp_session->mp_local_deferred) {
+		ops[nops].kind = 1;
+		ops[nops].seq = rtp_session->mp_local_deferred_seq;
+		ops[nops].port = rtp_session->mp_local_deferred_port;
+		switch_copy_string(ops[nops].host, rtp_session->mp_local_deferred_host, sizeof(ops[nops].host));
+		nops++;
+		rtp_session->mp_local_deferred = 0;
+	}
+	if (rtp_session->mp_remote_deferred) {
+		ops[nops].kind = 2;
+		ops[nops].seq = rtp_session->mp_remote_deferred_seq;
+		ops[nops].port = rtp_session->mp_remote_deferred_port;
+		ops[nops].rtcp_port = rtp_session->mp_remote_deferred_rtcp_port;
+		ops[nops].change_adv = rtp_session->mp_remote_deferred_change_adv;
+		switch_copy_string(ops[nops].host, rtp_session->mp_remote_deferred_host, sizeof(ops[nops].host));
+		nops++;
+		rtp_session->mp_remote_deferred = 0;
+	}
+	if (rtp_session->mp_udptl_deferred) {
+		ops[nops].kind = 3;
+		ops[nops].seq = rtp_session->mp_udptl_deferred_seq;
+		nops++;
+		rtp_session->mp_udptl_deferred = 0;
+	}
+	for (oi = 1; oi < nops; oi++) {
+		mp_def_op_t tmp = ops[oi];
+		for (oj = oi; oj > 0 && ops[oj - 1].seq > tmp.seq; oj--) {
+			ops[oj] = ops[oj - 1];
+		}
+		ops[oj] = tmp;
+	}
+	__atomic_store_n(&rtp_session->media_plane_state, SWITCH_RTP_MEDIA_PLANE_SESSION_OWNED, __ATOMIC_RELEASE);
+	if (pending & SWITCH_RTP_MEDIA_PLANE_PENDING_KILL) {
+		switch_rtp_kill_socket(rtp_session);
+	} else {
+		if (pending & SWITCH_RTP_MEDIA_PLANE_PENDING_BREAK) {
 			switch_rtp_break(rtp_session);
 		}
+		for (oi = 0; oi < nops; oi++) {
+			const char *err = NULL;
+			switch (ops[oi].kind) {
+			case 0:
+				if (mp_rtp_activate_rtcp_owned(rtp_session, ops[oi].rate, ops[oi].port, ops[oi].mux ? SWITCH_TRUE : SWITCH_FALSE) != SWITCH_STATUS_SUCCESS) {
+					switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_ERROR,
+									  "Deferred RTCP activation failed (rate=%d port=%u mux=%d)\n",
+									  ops[oi].rate, (unsigned int) ops[oi].port, ops[oi].mux);
+				}
+				break;
+			case 1:
+				if (mp_rtp_set_local_address_owned(rtp_session, ops[oi].host, ops[oi].port, &err) != SWITCH_STATUS_SUCCESS) {
+					switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_ERROR,
+									  "Deferred local address update failed: %s\n", err ? err : "unknown");
+				}
+				break;
+			case 2:
+				if (mp_rtp_set_remote_address_owned(rtp_session, ops[oi].host, ops[oi].port, ops[oi].rtcp_port, ops[oi].change_adv, &err) != SWITCH_STATUS_SUCCESS) {
+					switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_ERROR,
+									  "Deferred remote address update failed: %s\n", err ? err : "unknown");
+				}
+				break;
+			case 3:
+				if (mp_rtp_udptl_mode_owned(rtp_session) != SWITCH_STATUS_SUCCESS) {
+					switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_ERROR,
+									  "Deferred UDPTL mode switch failed\n");
+				}
+				break;
+			}
+		}
 	}
+ unlock_all:
+	if (rtp_session->flag_mutex) switch_mutex_unlock(rtp_session->flag_mutex);
+	if (rtp_session->write_mutex) switch_mutex_unlock(rtp_session->write_mutex);
+	if (rtp_session->read_mutex) switch_mutex_unlock(rtp_session->read_mutex);
 }
 
 SWITCH_DECLARE(int) switch_rtp_media_plane_get_state(switch_rtp_t *rtp_session)

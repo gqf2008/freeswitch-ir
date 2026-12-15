@@ -1,0 +1,38 @@
+date_utc: 2026-12-15T19:09:46Z
+host: lima-siptest
+kernel: 6.8.0-100-generic
+command: ./tools/media-plane-bench/fs_stage0 --calls 22 --mode proxy --timer ticking --seconds 1 --warmup 1 --idle 0 --pps 50 --rtcp off --conf tools/media-plane-bench/conf-stage1-verify-epoll --verify-control
+harness_binary_sha256: 7217c0eb8e24bd87b8ccb4c81b85442784a0b1956548b25548b1164f2af616ab
+libfreeswitch_sha256: 03a83cd1affe5c1797d8dfece53fb6b5c1d0984338c0a49e2a8cb70bef8d2499
+conf_sha256: 3f8eb76a1bdf66024d8367c619fe24ade249ab368a4c0bfc74276e60f3420ce8
+---
+ok live stats 208 -> 212
+ok control wake transfer-coordinator 142.5ms
+ok control wake hangup-a 1.5ms
+ok control wake hangup-b 1.5ms
+ok control wake transfer-wake 1.5ms
+ok control wake rtp-break 1.7ms
+ok rtp-break effect flag=1
+ok control wake rtp-kill 1.2ms
+ok rtp-kill effect flag=0
+ok control wake message-queue 1.5ms
+ok control wake private-event 1.1ms
+ok control wake event-queue 1.7ms
+ok control wake signal-data 1.4ms
+ok control wake rtcp-activate 1.6ms
+ok rtcp-activate effect flag=1
+ok control wake remote-addr 1.4ms
+ok remote-addr effect port=41001
+ok control wake udptl-mode 1.8ms
+ok udptl-mode effect flag=1
+ok control wake local-addr 1.5ms
+ok local-addr effect old port freed new port bound (59322)
+ok control wake rtp-break-b 1.2ms
+ok rtp-break-b effect flag=1
+ok control wake message-queue-b 1.4ms
+ok control wake downgrade-bad-pt 2.5ms
+skip fault-socket-fatal (non-io_uring backend)
+ok stale stats snapshot guarded
+ok media_timeout wake elapsed=113ms
+PASS stage1 control wake verification
+exit_code: 0

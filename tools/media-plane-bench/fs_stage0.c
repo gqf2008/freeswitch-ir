@@ -97,6 +97,16 @@ typedef struct {
 	volatile int measure_epoch;
 	volatile uint32_t trim_start_us;
 	volatile uint32_t trim_len_us;
+	volatile int inject_bad_pt_leg; /* gi + 1; peer sends 3 wrong-PT packets */
+	volatile int inject_bad_pt_done;
+	volatile int inject_close_leg;  /* gi + 1; peer closes its socket */
+	volatile int inject_close_done;
+	volatile int inject_burst_leg;  /* gi + 1; peer sends a burst of valid RTP */
+	volatile int inject_burst_done;
+	volatile int inject_rtcp_leg;   /* gi + 1; peer sends one RTCP RR */
+	volatile int inject_rtcp_done;
+	volatile int inject_rtcp_burst_leg; /* gi + 1; peer sends an RR burst */
+	volatile int inject_rtcp_burst_done;
 	unsigned long long tx_total;
 	unsigned long long tx_errors;
 	unsigned long long rx_total;
@@ -144,6 +154,7 @@ typedef struct {
 	int proxy;
 	int ticking;
 	const char *rtcp_mode;
+	int verify_control;
 	const char *json_path;
 	const char *conf_dir;
 } cfg_t;
@@ -505,6 +516,7 @@ static int child_run(int start_idx, int count)
 	double t0, next_tick;
 	unsigned char rbuf[2048];
 	int rtcp_on = g_cfg.rtcp_mode && !strcmp(g_cfg.rtcp_mode, "on");
+	int burst_sent = 0;
 
 	if (payload_len < 12) {
 		payload_len = 12;
@@ -514,6 +526,18 @@ static int child_run(int start_idx, int count)
 		return 1;
 	}
 	memset(pfds, 0, sizeof(*pfds) * (size_t) (count * 2));
+	for (i = 0; i < MAX_LEGS; i++) {
+		if (i < start_idx || i >= start_idx + count) {
+			if (g_peer_legs[i].fd >= 0) {
+				close(g_peer_legs[i].fd);
+				g_peer_legs[i].fd = -1;
+			}
+			if (g_peer_legs[i].rtcp_fd >= 0) {
+				close(g_peer_legs[i].rtcp_fd);
+				g_peer_legs[i].rtcp_fd = -1;
+			}
+		}
+	}
 	for (i = 0; i < count; i++) {
 		int gi = start_idx + i;
 		peer_leg_t *leg = &g_peer_legs[gi];
@@ -693,6 +717,90 @@ static int child_run(int start_idx, int count)
 			if (next_tick < now) {
 				next_tick = now + 0.001;
 			}
+			/* Test-only deterministic injections (verify-control mode). */
+			for (i = 0; i < count; i++) {
+				int gi = start_idx + i;
+				peer_leg_t *leg = &g_peer_legs[gi];
+				unsigned char *p = pkt_buf + (size_t) i * 2048;
+				if (__atomic_load_n(&g_shared->inject_close_leg, __ATOMIC_ACQUIRE) == gi + 1 &&
+					(leg->fd >= 0 || leg->rtcp_fd >= 0)) {
+					if (leg->fd >= 0) {
+						close(leg->fd);
+						leg->fd = -1;
+						pfds[i].fd = -1;
+					}
+					if (leg->rtcp_fd >= 0) {
+						close(leg->rtcp_fd);
+						leg->rtcp_fd = -1;
+						pfds[count + i].fd = -1;
+					}
+					__atomic_store_n(&g_shared->inject_close_done, gi + 1, __ATOMIC_RELEASE);
+				}
+				if (__atomic_load_n(&g_shared->inject_bad_pt_leg, __ATOMIC_ACQUIRE) == gi + 1 &&
+					leg->fd >= 0 &&
+					__atomic_exchange_n(&g_shared->inject_bad_pt_done, 3, __ATOMIC_ACQ_REL) == 0) {
+					int k;
+					for (k = 0; k < 3; k++) {
+						uint16_t s16 = htons((uint16_t) (seq[i] & 0xffff));
+						uint32_t ts32 = htonl((uint32_t) (seq[i] * (uint32_t) samples));
+						uint32_t ssrc32 = htonl(0x10000000u + (uint32_t) gi);
+						memcpy(p + 2, &s16, 2);
+						memcpy(p + 4, &ts32, 4);
+						memcpy(p + 8, &ssrc32, 4);
+						p[1] = 9;
+						(void) sendto(leg->fd, p, (size_t) pkt_len, 0,
+									  (struct sockaddr *) &g_shared->fs_addr[gi], sizeof(g_shared->fs_addr[gi]));
+						p[1] = 0;
+						seq[i]++;
+					}
+				}
+				if (__atomic_load_n(&g_shared->inject_burst_leg, __ATOMIC_ACQUIRE) == gi + 1 &&
+					leg->fd >= 0 && burst_sent < 128) {
+					uint16_t s16 = htons((uint16_t) (seq[i] & 0xffff));
+					uint32_t ts32 = htonl((uint32_t) (seq[i] * (uint32_t) samples));
+					uint32_t ssrc32 = htonl(0x10000000u + (uint32_t) gi);
+					uint32_t ep32 = 0;
+					uint32_t tsend = (uint32_t) (mono_ns() / 1000ULL);
+					memcpy(p + 2, &s16, 2);
+					memcpy(p + 4, &ts32, 4);
+					memcpy(p + 8, &ssrc32, 4);
+					memcpy(p + 12, &tsend, 4);
+					memcpy(p + 16, &ep32, 4);
+					(void) sendto(leg->fd, p, (size_t) pkt_len, 0,
+								  (struct sockaddr *) &g_shared->fs_addr[gi], sizeof(g_shared->fs_addr[gi]));
+					seq[i]++;
+					burst_sent++;
+					if (burst_sent >= 128) {
+						__atomic_store_n(&g_shared->inject_burst_done, 1, __ATOMIC_RELEASE);
+					}
+				}
+				if (rtcp_on && leg->rtcp_fd >= 0) {
+					struct sockaddr_in dst = g_shared->fs_addr[gi];
+					unsigned char rr[12];
+					unsigned long long tag;
+					dst.sin_port = htons((uint16_t) (ntohs(dst.sin_port) + 1));
+					memset(rr, 0, sizeof(rr));
+					rr[0] = 0x80;
+					rr[1] = 201;
+					rr[2] = 0;
+					rr[3] = 2;
+					tag = 0x55000000u + (unsigned long long) (unsigned int) gi;
+					memcpy(rr + 4, &tag, 4);
+					if (__atomic_load_n(&g_shared->inject_rtcp_leg, __ATOMIC_ACQUIRE) == gi + 1 &&
+						__atomic_exchange_n(&g_shared->inject_rtcp_done, 1, __ATOMIC_ACQ_REL) == 0) {
+						(void) sendto(leg->rtcp_fd, rr, sizeof(rr), 0,
+									  (struct sockaddr *) &dst, sizeof(dst));
+					}
+					if (__atomic_load_n(&g_shared->inject_rtcp_burst_leg, __ATOMIC_ACQUIRE) == gi + 1 &&
+						__atomic_exchange_n(&g_shared->inject_rtcp_burst_done, 1, __ATOMIC_ACQ_REL) == 0) {
+						int k;
+						for (k = 0; k < 512; k++) {
+							(void) sendto(leg->rtcp_fd, rr, sizeof(rr), 0,
+										  (struct sockaddr *) &dst, sizeof(dst));
+						}
+					}
+				}
+			}
 			if (!__atomic_load_n(&g_shared->stop_tx, __ATOMIC_ACQUIRE)) {
 				for (i = 0; i < count; i++) {
 					int gi = start_idx + i;
@@ -701,7 +809,7 @@ static int child_run(int start_idx, int count)
 						uint16_t s16 = htons((uint16_t) (seq[i] & 0xffff));
 						uint32_t ts32 = htonl((uint32_t) (seq[i] * (uint32_t) samples));
 						uint32_t ssrc32 = htonl(0x10000000u + (uint32_t) gi);
-						ssize_t n;
+						ssize_t n = -1;
 						uint32_t tsend = (uint32_t) (mono_ns() / 1000ULL);
 						int ep = __atomic_load_n(&g_shared->measure_epoch, __ATOMIC_ACQUIRE);
 						uint32_t ep32 = (uint32_t) ep;
@@ -710,7 +818,7 @@ static int child_run(int start_idx, int count)
 						memcpy(p + 8, &ssrc32, 4);
 						memcpy(p + 12, &tsend, 4);
 						memcpy(p + 16, &ep32, 4);
-						{
+						if (g_peer_legs[gi].fd >= 0) {
 							int tries;
 							for (tries = 0; tries < 4; tries++) {
 								n = sendto(g_peer_legs[gi].fd, p, (size_t) pkt_len, 0,
@@ -724,7 +832,7 @@ static int child_run(int start_idx, int count)
 							__atomic_fetch_add(&g_shared->wstats[g_worker_idx & 31].tx, 1, __ATOMIC_RELAXED);
 							if (ep == 1 && tlen > 0u && (uint32_t) (tsend - tstart) < tlen)
 								__atomic_fetch_add(&g_shared->wstats[g_worker_idx & 31].tx_m, 1, __ATOMIC_RELAXED);
-						} else {
+						} else if (g_peer_legs[gi].fd >= 0) {
 							int e = errno;
 							__atomic_fetch_add(&g_shared->wstats[g_worker_idx & 31].tx_errors, 1, __ATOMIC_RELAXED);
 							fprintf(stderr, "fs_stage0: peer send error gi=%d errno=%d\n", gi, e);
@@ -768,7 +876,7 @@ static void usage(void)
 {
 	fprintf(stderr,
 			"Usage: fs_stage0 [--cthis] --calls N --mode proxy|normal --timer ticking|notick "
-			"--seconds S --warmup S --idle S --pps P --json FILE --conf DIR [--peer-workers N] [--rtcp off|on]\n");
+			"--seconds S --warmup S --idle S --pps P --json FILE --conf DIR [--peer-workers N] [--rtcp off|on] [--verify-control]\n");
 }
 
 static unsigned long long peer_stat_sum(int which, int n)
@@ -818,6 +926,666 @@ static void sum_fs_rtp_stats(unsigned long long *in, unsigned long long *out)
 	}
 	*in = si;
 	*out = so;
+}
+
+static int conf_is_io_uring(void)
+{
+	char path[1024];
+	char buf[65536];
+	int fd;
+	ssize_t n;
+	if (!g_cfg.conf_dir) return 0;
+	snprintf(path, sizeof(path), "%s/freeswitch.xml", g_cfg.conf_dir);
+	fd = open(path, O_RDONLY);
+	if (fd < 0) return 0;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0) return 0;
+	buf[n] = '\0';
+	return strstr(buf, "rtp-dataplane-backend") != NULL && strstr(buf, "io_uring") != NULL;
+}
+
+static int conf_coordinator_tick_ms(void)
+{
+	char path[1024];
+	char buf[65536];
+	char *p;
+	int fd;
+	ssize_t n;
+	int ms = 50;
+	if (!g_cfg.conf_dir) return ms;
+	snprintf(path, sizeof(path), "%s/freeswitch.xml", g_cfg.conf_dir);
+	fd = open(path, O_RDONLY);
+	if (fd < 0) return ms;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0) return ms;
+	buf[n] = '\0';
+	p = strstr(buf, "rtp-dataplane-coordinator-tick-ms");
+	if (p) {
+		char *v = strstr(p, "value=");
+		if (v) {
+			v = strchr(v, '"');
+			if (v) ms = atoi(v + 1);
+		}
+	}
+	return ms;
+}
+
+static int g_setup_signal_token;
+static volatile int g_rtcp_event_count;
+static uint64_t g_direct_t0_ns;
+#define DIRECT_WINDOW_MS 400
+
+static void test_rtcp_event_cb(switch_event_t *event)
+{
+	(void) event;
+	__atomic_fetch_add(&g_rtcp_event_count, 1, __ATOMIC_RELAXED);
+}
+
+static int wait_active_drop(uint32_t before, int max_ms, const char *name)
+{
+	uint64_t t0 = mono_ns();
+	uint32_t pairs;
+	for (;;) {
+		pairs = switch_media_plane_active_pairs();
+		if (pairs < before) break;
+		if ((double) (mono_ns() - t0) / 1e6 > (double) max_ms) {
+			fprintf(stderr, "FAIL control wake %s waited %.1fms (pairs=%u before=%u)\n",
+					name, (double) (mono_ns() - t0) / 1e6,
+					(unsigned int) pairs, (unsigned int) before);
+			return 0;
+		}
+		usleep(200);
+	}
+	if (pairs != before - 1) {
+		fprintf(stderr, "FAIL control wake %s unexpected pairs=%u before=%u\n",
+				name, (unsigned int) pairs, (unsigned int) before);
+		return 0;
+	}
+	fprintf(stderr, "ok control wake %s %.1fms\n", name, (double) (mono_ns() - t0) / 1e6);
+	return 1;
+}
+
+static int wait_direct_drop(uint32_t before, int max_ms, const char *name)
+{
+	double elapsed = (double) (mono_ns() - g_direct_t0_ns) / 1e6;
+	int remaining;
+	if (elapsed >= (double) DIRECT_WINDOW_MS) {
+		fprintf(stderr, "FAIL direct wake %s started after coordinator window (%.1fms)\n",
+				name, elapsed);
+		return 0;
+	}
+	remaining = DIRECT_WINDOW_MS - (int) elapsed;
+	if (remaining < 1) remaining = 1;
+	if (max_ms > remaining) max_ms = remaining;
+	return wait_active_drop(before, max_ms, name);
+}
+
+static int wait_rtp_flag(switch_rtp_t *rtp, switch_rtp_flag_t flag, int want,
+						 int max_ms, const char *name)
+{
+	uint64_t t0 = mono_ns();
+	for (;;) {
+		int got = switch_rtp_test_flag(rtp, flag) ? 1 : 0;
+		if (got == want) {
+			fprintf(stderr, "ok %s effect flag=%d\n", name, want);
+			return 1;
+		}
+		if ((double) (mono_ns() - t0) / 1e6 > (double) max_ms) {
+			fprintf(stderr, "FAIL %s effect expected flag=%d got=%d after %dms\n",
+					name, want, got, max_ms);
+			return 0;
+		}
+		usleep(100);
+	}
+}
+
+static int wait_channel_down(switch_channel_t *ch, int max_ms, const char *name)
+{
+	uint64_t t0 = mono_ns();
+	for (;;) {
+		if (switch_channel_down_nosig(ch)) {
+			fprintf(stderr, "ok %s channel-down %.1fms\n", name,
+					(double) (mono_ns() - t0) / 1e6);
+			return 1;
+		}
+		if ((double) (mono_ns() - t0) / 1e6 > (double) max_ms) {
+			fprintf(stderr, "FAIL %s channel not down after %dms\n", name, max_ms);
+			return 0;
+		}
+		usleep(200);
+	}
+}
+
+static switch_port_t pick_free_udp_port(void)
+{
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	struct sockaddr_in sa;
+	socklen_t sl = sizeof(sa);
+	switch_port_t port = 0;
+	if (fd < 0) return 0;
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_addr.s_addr = htonl(0x7f000001);
+	if (bind(fd, (struct sockaddr *) &sa, sizeof(sa)) == 0 &&
+		getsockname(fd, (struct sockaddr *) &sa, &sl) == 0) {
+		port = ntohs(sa.sin_port);
+	}
+	close(fd);
+	return port;
+}
+
+static int wait_rtp_owned_and_remote(switch_rtp_t *rtp, switch_port_t want_port, int max_ms, const char *name)
+{
+	uint64_t t0 = mono_ns();
+	for (;;) {
+		int state = switch_rtp_media_plane_get_state(rtp);
+		if (state == SWITCH_RTP_MEDIA_PLANE_SESSION_OWNED &&
+			switch_rtp_get_remote_port(rtp) == want_port) {
+			fprintf(stderr, "ok %s effect port=%u\n", name, (unsigned int) want_port);
+			return 1;
+		}
+		if ((double) (mono_ns() - t0) / 1e6 > (double) max_ms) {
+			fprintf(stderr, "FAIL %s effect state=%d port=%u after %dms\n",
+					name, state, (unsigned int) switch_rtp_get_remote_port(rtp), max_ms);
+			return 0;
+		}
+		usleep(100);
+	}
+}
+
+static int test_local_addr_effect(switch_rtp_t *rtp, switch_port_t old_port, switch_port_t new_port,
+								  int rtcp_on, int max_ms, const char *name)
+{
+	uint64_t t0 = mono_ns();
+	int fd;
+	struct sockaddr_in sa;
+	for (;;) {
+		if (switch_rtp_media_plane_get_state(rtp) == SWITCH_RTP_MEDIA_PLANE_SESSION_OWNED &&
+			switch_rtp_ready(rtp)) break;
+		if ((double) (mono_ns() - t0) / 1e6 > (double) max_ms) {
+			fprintf(stderr, "FAIL %s effect rtp not ready/owned\n", name);
+			return 0;
+		}
+		usleep(100);
+	}
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_addr.s_addr = htonl(0x7f000001);
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd < 0) return 0;
+	sa.sin_port = htons(old_port);
+	if (bind(fd, (struct sockaddr *) &sa, sizeof(sa)) != 0) {
+		fprintf(stderr, "FAIL %s effect old port %u still bound errno=%d\n",
+				name, (unsigned int) old_port, errno);
+		close(fd);
+		return 0;
+	}
+	close(fd);
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd < 0) return 0;
+	sa.sin_port = htons(new_port);
+	if (bind(fd, (struct sockaddr *) &sa, sizeof(sa)) == 0) {
+		fprintf(stderr, "FAIL %s effect new port %u not bound\n", name, (unsigned int) new_port);
+		close(fd);
+		return 0;
+	}
+	close(fd);
+	if (rtcp_on) {
+		fd = socket(AF_INET, SOCK_DGRAM, 0);
+		if (fd < 0) return 0;
+		sa.sin_port = htons((switch_port_t) (old_port + 1));
+		if (bind(fd, (struct sockaddr *) &sa, sizeof(sa)) != 0) {
+			fprintf(stderr, "FAIL %s effect old rtcp port %u still bound errno=%d\n",
+					name, (unsigned int) (old_port + 1), errno);
+			close(fd);
+			return 0;
+		}
+		close(fd);
+		fd = socket(AF_INET, SOCK_DGRAM, 0);
+		if (fd < 0) return 0;
+		sa.sin_port = htons((switch_port_t) (new_port + 1));
+		if (bind(fd, (struct sockaddr *) &sa, sizeof(sa)) == 0) {
+			fprintf(stderr, "FAIL %s effect new rtcp port %u not bound\n",
+					name, (unsigned int) (new_port + 1));
+			close(fd);
+			return 0;
+		}
+		close(fd);
+	}
+	fprintf(stderr, "ok %s effect old port freed new port bound (%u%s)\n", name,
+			(unsigned int) new_port, rtcp_on ? " + rtcp" : "");
+	return 1;
+}
+
+static int wait_shared_int(volatile int *p, int want, int max_ms, const char *name)
+{
+	uint64_t t0 = mono_ns();
+	for (;;) {
+		if (__atomic_load_n(p, __ATOMIC_ACQUIRE) == want) return 1;
+		if ((double) (mono_ns() - t0) / 1e6 > (double) max_ms) {
+			fprintf(stderr, "FAIL %s waited for %d got %d after %dms\n",
+					name, want, __atomic_load_n(p, __ATOMIC_ACQUIRE), max_ms);
+			return 0;
+		}
+		usleep(100);
+	}
+}
+
+static int test_stale_stats_snapshot(switch_rtp_t *rtp)
+{
+	switch_rtp_media_plane_snapshot_t snap;
+	switch_rtp_stats_t *st;
+	uint64_t p1, p2;
+	memset(&snap, 0, sizeof(snap));
+	snap.valid = 1;
+	snap.publish_seq = 1000000;
+	snap.inbound_packets = 1000000;
+	snap.inbound_bytes = 100000000;
+	snap.outbound_packets = 1000000;
+	snap.outbound_bytes = 100000000;
+	switch_rtp_media_plane_sync_stats(rtp, &snap);
+	st = switch_rtp_get_stats(rtp, NULL);
+	if (!st) return 0;
+	p1 = st->inbound.packet_count;
+	/* Older published snapshot must be ignored, not regress the baseline. */
+	memset(&snap, 0, sizeof(snap));
+	snap.valid = 1;
+	snap.publish_seq = 999999;
+	snap.inbound_packets = 500000;
+	snap.inbound_bytes = 50000000;
+	snap.outbound_packets = 500000;
+	snap.outbound_bytes = 50000000;
+	switch_rtp_media_plane_sync_stats(rtp, &snap);
+	/* Next new publication must add only its 1-packet delta. */
+	memset(&snap, 0, sizeof(snap));
+	snap.valid = 1;
+	snap.publish_seq = 1000001;
+	snap.inbound_packets = 1000001;
+	snap.inbound_bytes = 100000100;
+	snap.outbound_packets = 1000001;
+	snap.outbound_bytes = 100000100;
+	switch_rtp_media_plane_sync_stats(rtp, &snap);
+	st = switch_rtp_get_stats(rtp, NULL);
+	if (!st) return 0;
+	p2 = st->inbound.packet_count;
+	if (p2 - p1 != 1) {
+		fprintf(stderr, "FAIL stale stats snapshot delta=%llu expected 1\n",
+				(unsigned long long) (p2 - p1));
+		return 0;
+	}
+	fprintf(stderr, "ok stale stats snapshot guarded\n");
+	return 1;
+}
+
+static int queue_test_private_event(switch_core_session_t *session)
+{
+	switch_event_t *ev = NULL;
+	if (switch_event_create(&ev, SWITCH_EVENT_PRIVATE_COMMAND) != SWITCH_STATUS_SUCCESS || !ev)
+		return 0;
+	switch_event_add_header_string(ev, SWITCH_STACK_BOTTOM, "call-command", "hangup");
+	return switch_core_session_queue_private_event(session, &ev, SWITCH_FALSE) == SWITCH_STATUS_SUCCESS;
+}
+
+static int queue_test_event(switch_core_session_t *session)
+{
+	switch_event_t *ev = NULL;
+	if (switch_event_create(&ev, SWITCH_EVENT_CUSTOM) != SWITCH_STATUS_SUCCESS || !ev)
+		return 0;
+	switch_event_add_header_string(ev, SWITCH_STACK_BOTTOM, "Event-Subclass", "bench::control");
+	switch_event_add_header_string(ev, SWITCH_STACK_BOTTOM, "bench-control", "1");
+	return switch_core_session_queue_event(session, &ev) == SWITCH_STATUS_SUCCESS;
+}
+
+static unsigned long long call_stats_sum(call_t *c)
+{
+	unsigned long long sum = 0;
+	switch_core_session_t *ss[2] = { c->sa, c->sb };
+	int j;
+	for (j = 0; j < 2; j++) {
+		switch_rtp_stats_t *st = switch_core_media_get_stats(ss[j], SWITCH_MEDIA_TYPE_AUDIO, NULL);
+		if (st) sum += (unsigned long long) st->inbound.packet_count + st->outbound.packet_count;
+	}
+	return sum;
+}
+
+static int run_control_tests(void)
+{
+	uint32_t before;
+	unsigned long long st0, st1;
+	uint64_t t0;
+	int ok = 1;
+	int rtcp_on = g_cfg.rtcp_mode && !strcmp(g_cfg.rtcp_mode, "on");
+	int event_bound = 0;
+	int tick_ms = conf_coordinator_tick_ms();
+
+	if (g_cfg.calls < 22) {
+		fprintf(stderr, "FAIL verify-control needs --calls >= 22\n");
+		return 0;
+	}
+	if (tick_ms < 400) {
+		fprintf(stderr, "FAIL verify-control requires rtp-dataplane-coordinator-tick-ms >= 400 "
+				"(got %d); use tools/media-plane-bench/conf-stage1-verify-*\n", tick_ms);
+		return 0;
+	}
+	if (!g_setup_signal_token) {
+		fprintf(stderr, "FAIL verify-control setup backlog token missing\n");
+		return 0;
+	}
+	if (switch_media_plane_active_pairs() != (uint32_t) g_cfg.calls) {
+		fprintf(stderr, "FAIL verify-control initial active_pairs=%u calls=%d\n",
+				(unsigned int) switch_media_plane_active_pairs(), g_cfg.calls);
+		return 0;
+	}
+
+	/* Live stats while LANE_OWNED: get_stats must sync from leg snapshot. */
+	st0 = call_stats_sum(&g_calls[0]);
+	st1 = st0;
+	{
+		int tries;
+		for (tries = 0; tries < 50; tries++) {
+			usleep(10000);
+			st1 = call_stats_sum(&g_calls[0]);
+			if (st1 > st0) break;
+		}
+	}
+	if (st1 <= st0) {
+		fprintf(stderr, "FAIL live stats did not advance %llu -> %llu states=%d/%d\n",
+				st0, st1,
+				switch_rtp_media_plane_get_state(g_calls[0].rtpa),
+				switch_rtp_media_plane_get_state(g_calls[0].rtpb));
+		ok = 0;
+	} else {
+		fprintf(stderr, "ok live stats %llu -> %llu\n", st0, st1);
+	}
+
+	/* RTCP receive event wake while LANE_OWNED: one injected RR must be
+	 * processed into a RECV_RTCP_MESSAGE event without leaving the lane. */
+	if (rtcp_on && ok) {
+		int ev0, ev1;
+		int tries;
+		if (switch_event_bind("fs_stage0_verify", SWITCH_EVENT_RECV_RTCP_MESSAGE, NULL,
+							  test_rtcp_event_cb, NULL) == SWITCH_STATUS_SUCCESS)
+			event_bound = 1;
+		if (!event_bound) {
+			fprintf(stderr, "FAIL rtcp-event bind\n");
+			ok = 0;
+		} else {
+			usleep(20000);
+			ev0 = __atomic_load_n(&g_rtcp_event_count, __ATOMIC_ACQUIRE);
+			__atomic_store_n(&g_shared->inject_rtcp_done, 0, __ATOMIC_RELEASE);
+			__atomic_store_n(&g_shared->inject_rtcp_leg, 0 * 2 + 1, __ATOMIC_RELEASE);
+			ev1 = ev0;
+			for (tries = 0; tries < 60; tries++) {
+				usleep(5000);
+				ev1 = __atomic_load_n(&g_rtcp_event_count, __ATOMIC_ACQUIRE);
+				if (ev1 > ev0) break;
+			}
+			if (ev1 <= ev0) {
+				fprintf(stderr, "FAIL rtcp-event wake no event after 300ms\n");
+				ok = 0;
+			} else {
+				fprintf(stderr, "ok rtcp-event wake events=%u\n",
+						(unsigned int) (ev1 - ev0));
+				if (switch_media_plane_active_pairs() != (uint32_t) g_cfg.calls) {
+					fprintf(stderr, "FAIL rtcp-event changed active pairs\n");
+					ok = 0;
+				}
+			}
+		}
+	}
+
+	/* Coordinator fallback first (no direct wake).  With the verify config
+	 * (tick=500ms), the coordinator pass that drops this pair establishes a
+	 * known phase: all direct-wake tests below must complete within 400ms,
+	 * before the next coordinator pass, so they cannot be masked by fallback. */
+	if (ok) {
+		before = switch_media_plane_active_pairs();
+		switch_channel_set_flag(g_calls[11].cha, CF_TRANSFER);
+		if (!wait_active_drop(before, 900, "transfer-coordinator")) {
+			ok = 0;
+			g_direct_t0_ns = mono_ns();
+		} else {
+			g_direct_t0_ns = mono_ns();
+		}
+	}
+
+	if (ok) {
+		before = switch_media_plane_active_pairs();
+		switch_channel_hangup(g_calls[1].cha, SWITCH_CAUSE_NORMAL_CLEARING);
+		if (!wait_direct_drop(before, 50, "hangup-a")) ok = 0;
+	}
+	if (ok) {
+		before = switch_media_plane_active_pairs();
+		switch_channel_hangup(g_calls[2].chb, SWITCH_CAUSE_NORMAL_CLEARING);
+		if (!wait_direct_drop(before, 50, "hangup-b")) ok = 0;
+	}
+	if (ok) {
+		before = switch_media_plane_active_pairs();
+		switch_channel_set_flag(g_calls[3].cha, CF_TRANSFER);
+		switch_channel_set_state(g_calls[3].cha, CS_PARK);
+		if (!wait_direct_drop(before, 50, "transfer-wake")) ok = 0;
+	}
+	if (ok) {
+		before = switch_media_plane_active_pairs();
+		/* Preserve the transient BREAK flag for inspection: CF_TRANSFER makes the
+		 * outer bridge exit after handoff before a legacy read can consume it. */
+		switch_channel_set_flag(g_calls[4].cha, CF_TRANSFER);
+		switch_rtp_break(g_calls[4].rtpa);
+		if (!wait_direct_drop(before, 50, "rtp-break")) ok = 0;
+		else if (!wait_rtp_flag(g_calls[4].rtpa, SWITCH_RTP_FLAG_BREAK, 1, 200, "rtp-break")) ok = 0;
+	}
+	if (ok) {
+		before = switch_media_plane_active_pairs();
+		switch_rtp_kill_socket(g_calls[5].rtpa);
+		if (!wait_direct_drop(before, 50, "rtp-kill")) ok = 0;
+		else if (!wait_rtp_flag(g_calls[5].rtpa, SWITCH_RTP_FLAG_IO, 0, 200, "rtp-kill")) ok = 0;
+	}
+	if (ok) {
+		before = switch_media_plane_active_pairs();
+		if (switch_core_session_queue_indication(g_calls[6].sa, SWITCH_MESSAGE_INDICATE_HOLD) != SWITCH_STATUS_SUCCESS) {
+			fprintf(stderr, "FAIL queue message\n");
+			ok = 0;
+		} else if (!wait_direct_drop(before, 50, "message-queue")) ok = 0;
+	}
+	if (ok) {
+		before = switch_media_plane_active_pairs();
+		if (!queue_test_private_event(g_calls[7].sa)) {
+			fprintf(stderr, "FAIL queue private event\n");
+			ok = 0;
+		} else if (!wait_direct_drop(before, 50, "private-event")) ok = 0;
+	}
+	if (ok) {
+		before = switch_media_plane_active_pairs();
+		if (!queue_test_event(g_calls[8].sa)) {
+			fprintf(stderr, "FAIL queue event\n");
+			ok = 0;
+		} else if (!wait_direct_drop(before, 50, "event-queue")) ok = 0;
+	}
+	if (ok) {
+		before = switch_media_plane_active_pairs();
+		if (switch_core_session_queue_signal_data(g_calls[16].sa, &g_setup_signal_token) != SWITCH_STATUS_SUCCESS) {
+			fprintf(stderr, "FAIL queue signal data\n");
+			ok = 0;
+		} else if (!wait_direct_drop(before, 50, "signal-data")) ok = 0;
+	}
+	if (ok && !rtcp_on) {
+		before = switch_media_plane_active_pairs();
+		if (switch_rtp_activate_rtcp(g_calls[9].rtpa, 100, 0, SWITCH_FALSE) != SWITCH_STATUS_SUCCESS) {
+			fprintf(stderr, "FAIL runtime activate_rtcp\n");
+			ok = 0;
+		} else if (!wait_direct_drop(before, 50, "rtcp-activate")) {
+			ok = 0;
+		} else if (!wait_rtp_flag(g_calls[9].rtpa, SWITCH_RTP_FLAG_ENABLE_RTCP, 1, 200, "rtcp-activate")) {
+			ok = 0;
+		}
+	}
+	if (ok) {
+		const char *err = NULL;
+		before = switch_media_plane_active_pairs();
+		if (switch_rtp_set_remote_address(g_calls[17].rtpa, "127.0.0.1", 41001, 0, SWITCH_TRUE, &err) != SWITCH_STATUS_SUCCESS) {
+			fprintf(stderr, "FAIL deferred remote-addr call: %s\n", err ? err : "unknown");
+			ok = 0;
+		} else if (!wait_direct_drop(before, 50, "remote-addr")) {
+			ok = 0;
+		} else if (!wait_rtp_owned_and_remote(g_calls[17].rtpa, 41001, 200, "remote-addr")) {
+			ok = 0;
+		}
+	}
+	if (ok) {
+		before = switch_media_plane_active_pairs();
+		if (switch_rtp_udptl_mode(g_calls[18].rtpa) != SWITCH_STATUS_SUCCESS) {
+			fprintf(stderr, "FAIL deferred udptl-mode call\n");
+			ok = 0;
+		} else if (!wait_direct_drop(before, 50, "udptl-mode")) {
+			ok = 0;
+		} else if (!wait_rtp_flag(g_calls[18].rtpa, SWITCH_RTP_FLAG_UDPTL, 1, 200, "udptl-mode")) {
+			ok = 0;
+		}
+	}
+	if (ok) {
+		const char *err = NULL;
+		switch_port_t old_port = g_peer_legs[19 * 2].fs_port;
+		switch_port_t new_port = pick_free_udp_port();
+		before = switch_media_plane_active_pairs();
+		if (!old_port) {
+			fprintf(stderr, "FAIL deferred local-addr missing local port\n");
+			ok = 0;
+		} else if (!new_port || new_port == old_port) {
+			fprintf(stderr, "FAIL deferred local-addr no distinct free port\n");
+			ok = 0;
+		} else if (switch_rtp_set_local_address(g_calls[19].rtpa, "127.0.0.1", new_port, &err) != SWITCH_STATUS_SUCCESS) {
+			fprintf(stderr, "FAIL deferred local-addr call: %s\n", err ? err : "unknown");
+			ok = 0;
+		} else if (!wait_direct_drop(before, 50, "local-addr")) {
+			ok = 0;
+		} else if (!test_local_addr_effect(g_calls[19].rtpa, old_port, new_port, rtcp_on, 200, "local-addr")) {
+			ok = 0;
+		} else if (rtcp_on) {
+			/* Same-endpoint refresh must rebuild (not keep) the RTCP socket that
+			 * switch_rtp_kill_socket() shut down. */
+			int ev0, ev1, tries;
+			const char *err2 = NULL;
+			__atomic_store_n(&g_shared->fs_addr[19 * 2].sin_port, htons(new_port), __ATOMIC_RELEASE);
+			if (switch_rtp_set_local_address(g_calls[19].rtpa, "127.0.0.1", new_port, &err2) != SWITCH_STATUS_SUCCESS) {
+				fprintf(stderr, "FAIL same-endpoint local-addr refresh: %s\n", err2 ? err2 : "unknown");
+				ok = 0;
+			} else {
+				usleep(20000);
+				ev0 = __atomic_load_n(&g_rtcp_event_count, __ATOMIC_ACQUIRE);
+				__atomic_store_n(&g_shared->inject_rtcp_done, 0, __ATOMIC_RELEASE);
+				__atomic_store_n(&g_shared->inject_rtcp_leg, 19 * 2 + 1, __ATOMIC_RELEASE);
+				ev1 = ev0;
+				for (tries = 0; tries < 60; tries++) {
+					usleep(5000);
+					ev1 = __atomic_load_n(&g_rtcp_event_count, __ATOMIC_ACQUIRE);
+					if (ev1 > ev0) break;
+				}
+				if (ev1 <= ev0) {
+					fprintf(stderr, "FAIL same-endpoint rtcp refresh did not deliver event\n");
+					ok = 0;
+				} else {
+					fprintf(stderr, "ok same-endpoint rtcp refresh event\n");
+				}
+			}
+		}
+	}
+	if (ok) {
+		/* Side-B (responder) pending RTP bit: break on rtpb, flag preserved. */
+		before = switch_media_plane_active_pairs();
+		switch_channel_set_flag(g_calls[20].chb, CF_TRANSFER);
+		switch_rtp_break(g_calls[20].rtpb);
+		if (!wait_direct_drop(before, 50, "rtp-break-b")) ok = 0;
+		else if (!wait_rtp_flag(g_calls[20].rtpb, SWITCH_RTP_FLAG_BREAK, 1, 200, "rtp-break-b")) ok = 0;
+	}
+	if (ok) {
+		/* Side-B (responder) queued control indication. */
+		before = switch_media_plane_active_pairs();
+		if (switch_core_session_queue_indication(g_calls[21].sb, SWITCH_MESSAGE_INDICATE_HOLD) != SWITCH_STATUS_SUCCESS) {
+			fprintf(stderr, "FAIL queue message-b\n");
+			ok = 0;
+		} else if (!wait_direct_drop(before, 50, "message-queue-b")) ok = 0;
+	}
+	if (ok) {
+		/* Downgrade wake: peer sends 3 wrong-PT packets immediately. */
+		before = switch_media_plane_active_pairs();
+		__atomic_store_n(&g_shared->inject_bad_pt_done, 0, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_shared->inject_bad_pt_leg, 12 * 2 + 1, __ATOMIC_RELEASE);
+		if (!wait_direct_drop(before, 200, "downgrade-bad-pt")) ok = 0;
+	}
+	if (ok) {
+		/* Fatal socket fault: close peer B, then inject a packet burst from
+		 * peer A so 64 consecutive ECONNREFUSED sends escalate promptly. */
+		if (conf_is_io_uring()) {
+			before = switch_media_plane_active_pairs();
+			__atomic_store_n(&g_shared->inject_close_done, 0, __ATOMIC_RELEASE);
+			__atomic_store_n(&g_shared->inject_close_leg, 13 * 2 + 2, __ATOMIC_RELEASE);
+			if (!wait_shared_int(&g_shared->inject_close_done, 13 * 2 + 2, 100, "peer-close")) {
+				ok = 0;
+			} else {
+				__atomic_store_n(&g_shared->inject_burst_done, 0, __ATOMIC_RELEASE);
+				__atomic_store_n(&g_shared->inject_burst_leg, 13 * 2 + 1, __ATOMIC_RELEASE);
+				if (!wait_direct_drop(before, 300, "fault-socket-fatal")) {
+					ok = 0;
+				} else if (!wait_channel_down(g_calls[13].cha, 200, "fault-hangup")) {
+					ok = 0;
+				}
+			}
+		} else {
+			fprintf(stderr, "skip fault-socket-fatal (non-io_uring backend)\n");
+		}
+	}
+	if (ok && rtcp_on) {
+		/* RTCP overflow downgrade: ring capacity is 1 in verify configs. */
+		before = switch_media_plane_active_pairs();
+		__atomic_store_n(&g_shared->inject_rtcp_burst_done, 0, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_shared->inject_rtcp_burst_leg, 14 * 2 + 1, __ATOMIC_RELEASE);
+		if (!wait_direct_drop(before, 300, "rtcp-overflow-downgrade")) ok = 0;
+	}
+
+	/* media_timeout wake and boundary: stop peer traffic, arm 100ms timeout. */
+	if (ok) {
+		uint64_t elapsed_ms;
+		switch_call_cause_t cause_a, cause_b;
+		switch_rtp_set_media_timeout(g_calls[10].rtpa, 100);
+		switch_rtp_set_media_timeout(g_calls[10].rtpb, 100);
+		__atomic_store_n(&g_shared->stop_tx, 1, __ATOMIC_RELEASE);
+		t0 = mono_ns();
+		usleep(20000);
+		if (ok && !test_stale_stats_snapshot(g_calls[12].rtpa)) ok = 0;
+		for (;;) {
+			cause_a = switch_channel_get_cause(g_calls[10].cha);
+			cause_b = switch_channel_get_cause(g_calls[10].chb);
+			if (cause_a == SWITCH_CAUSE_MEDIA_TIMEOUT || cause_b == SWITCH_CAUSE_MEDIA_TIMEOUT)
+				break;
+			elapsed_ms = (mono_ns() - t0) / 1000000ULL;
+			if (elapsed_ms > 800) break;
+			usleep(1000);
+		}
+		elapsed_ms = (mono_ns() - t0) / 1000000ULL;
+		if (cause_a != SWITCH_CAUSE_MEDIA_TIMEOUT && cause_b != SWITCH_CAUSE_MEDIA_TIMEOUT) {
+			fprintf(stderr, "FAIL media_timeout cause a=%d b=%d elapsed=%llums\n",
+					(int) cause_a, (int) cause_b, (unsigned long long) elapsed_ms);
+			ok = 0;
+		} else if (elapsed_ms < 90 || elapsed_ms > 500) {
+			fprintf(stderr, "FAIL media_timeout boundary elapsed=%llums\n",
+					(unsigned long long) elapsed_ms);
+			ok = 0;
+		} else {
+			fprintf(stderr, "ok media_timeout wake elapsed=%llums\n",
+					(unsigned long long) elapsed_ms);
+		}
+	}
+	if (event_bound) {
+		(void) switch_event_unbind_callback(test_rtcp_event_cb);
+	}
+	if (ok) {
+		printf("PASS stage1 control wake verification\n");
+	} else {
+		printf("FAIL stage1 control wake verification\n");
+	}
+	return ok;
 }
 
 static unsigned long long peer_m_sum(int which, int n)
@@ -873,6 +1641,7 @@ int main(int argc, char **argv)
 	g_cfg.proxy = 0;
 	g_cfg.ticking = 1;
 	g_cfg.rtcp_mode = "off";
+	g_cfg.verify_control = 0;
 	g_cfg.conf_dir = "tools/media-plane-bench/conf";
 	setbuf(stdout, NULL);
 	setbuf(stderr, NULL);
@@ -897,6 +1666,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "--conf") && v) { g_cfg.conf_dir = v; i++; }
 		else if (!strcmp(a, "--peer-workers") && v) { peer_workers = atoi(v); i++; }
 		else if (!strcmp(a, "--rtcp") && v) { g_cfg.rtcp_mode = v; i++; }
+		else if (!strcmp(a, "--verify-control")) { g_cfg.verify_control = 1; }
 		else if (!strcmp(a, "--help")) { usage(); return 0; }
 		else { fprintf(stderr, "unknown arg: %s\n", a); usage(); return 2; }
 	}
@@ -920,6 +1690,10 @@ int main(int argc, char **argv)
 
 	/* Bind all peer sockets and fork the sender/receiver peer before the
 	 * FreeSWITCH process creates thousands of session/bridge threads. */
+	for (i = 0; i < MAX_LEGS; i++) {
+		g_peer_legs[i].fd = -1;
+		g_peer_legs[i].rtcp_fd = -1;
+	}
 	for (i = 0; i < g_cfg.calls; i++) {
 		int ia = i * 2, ib = i * 2 + 1;
 		if (bind_peer(&g_peer_legs[ia]) != 0 || bind_peer(&g_peer_legs[ib]) != 0) {
@@ -953,6 +1727,18 @@ int main(int argc, char **argv)
 		}
 		peer_pids[i] = pid;
 		peer_forked++;
+	}
+	/* Peer sockets are owned exclusively by the worker children; close the
+	 * parent's copies so peer-side close/SOCKET_FATAL injection is observable. */
+	for (i = 0; i < nlegs; i++) {
+		if (g_peer_legs[i].fd >= 0) {
+			close(g_peer_legs[i].fd);
+			g_peer_legs[i].fd = -1;
+		}
+		if (g_peer_legs[i].rtcp_fd >= 0) {
+			close(g_peer_legs[i].rtcp_fd);
+			g_peer_legs[i].rtcp_fd = -1;
+		}
 	}
 	if (!path_ok || peer_forked == 0) {
 		goto out;
@@ -999,6 +1785,13 @@ int main(int argc, char **argv)
 	if (sessions_created != nlegs) {
 		path_ok = 0;
 		goto out;
+	}
+
+	/* Stage a setup-time control backlog for the pre-LANE_OWNED drain test. */
+	g_setup_signal_token = 0;
+	if (g_cfg.verify_control && g_cfg.calls >= 17 &&
+		switch_core_session_queue_signal_data(g_calls[15].sa, &g_setup_signal_token) == SWITCH_STATUS_SUCCESS) {
+		g_setup_signal_token = 0x5a17;
 	}
 
 	/* Start peer RTP pacing before bridge threads enter their media loops so
@@ -1083,6 +1876,10 @@ int main(int argc, char **argv)
 	}
 	if (g_cfg.warmup_secs > 0) {
 		usleep((useconds_t) g_cfg.warmup_secs * 1000000);
+	}
+	if (g_cfg.verify_control) {
+		path_ok = run_control_tests();
+		goto out;
 	}
 
 	memset(&lt0, 0, sizeof(lt0));
@@ -1199,8 +1996,8 @@ int main(int argc, char **argv)
 	}
 	getrusage(RUSAGE_SELF, &r_idle1);
 	cpu_idle = proc_cpu_sec(&r_idle1) - proc_cpu_sec(&r_idle0);
-	tx_idle = peer_stat_sum(0, peer_forked);
-	rx_idle = peer_stat_sum(2, peer_forked);
+	tx_idle = peer_stat_sum(0, 32);
+	rx_idle = peer_stat_sum(2, 32);
 	__atomic_store_n(&g_shared->quit, 1, __ATOMIC_RELEASE);
 	for (i = 0; i < peer_forked; i++) {
 		struct rusage r_child;
@@ -1216,8 +2013,8 @@ int main(int argc, char **argv)
 		}
 	}
 
-	tx_final = peer_stat_sum(0, peer_forked);
-	rx_final = peer_stat_sum(2, peer_forked);
+	tx_final = peer_stat_sum(0, 32);
+	rx_final = peer_stat_sum(2, 32);
 	bad_final = peer_stat_sum(3, peer_forked);
 	tx_err_final = peer_stat_sum(1, peer_forked);
 

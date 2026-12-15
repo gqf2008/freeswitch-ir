@@ -27,6 +27,10 @@ def sha256_file(path):
 
 
 def git_commit(repo):
+    override = os.environ.get("STAGE1_COMMIT")
+    if override:
+        # Out-of-tree/VM builds have no .git; keep the dirty marker explicit.
+        return override if override.endswith("+dirty") else override + "+dirty"
     try:
         out = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"],
                                       stderr=subprocess.DEVNULL, text=True).strip()
@@ -149,6 +153,9 @@ def main():
     now = datetime.datetime.now(datetime.timezone.utc)
     run_id = args.run_id or now.strftime("%Y%m%dT%H%M%SZ") + f"-{args.calls}"
 
+    libtool_bin = os.path.join(os.path.dirname(os.path.abspath(args.harness)), ".libs",
+                               os.path.basename(args.harness))
+    binary_file = libtool_bin if os.path.isfile(libtool_bin) else args.harness
     rec = {
         "schema_version": 1,
         "run_id": run_id,
@@ -160,7 +167,7 @@ def main():
         "loadavg1_start": raw.get("loadavg1_start", 0.0),
         "loadavg1_end": raw.get("loadavg1_end", 0.0),
         "commit": git_commit(args.repo),
-        "binary_sha256": sha256_file(args.harness),
+        "binary_sha256": sha256_file(binary_file),
         "lib_sha256": sha256_file(args.lib),
         "harness_sha256": sha256_file(os.path.join(args.repo, "tools/media-plane-bench/fs_stage0.c")),
         "cflags": args.cflags,

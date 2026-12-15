@@ -643,6 +643,10 @@ typedef struct switch_rtp_media_plane_info {
 
 #define SWITCH_RTP_MEDIA_PLANE_PENDING_BREAK (1u << 0)
 #define SWITCH_RTP_MEDIA_PLANE_PENDING_KILL  (1u << 1)
+#define SWITCH_RTP_MEDIA_PLANE_PENDING_RTCP_CHANGE (1u << 2)
+#define SWITCH_RTP_MEDIA_PLANE_PENDING_LOCAL_ADDR (1u << 3)
+#define SWITCH_RTP_MEDIA_PLANE_PENDING_REMOTE_ADDR (1u << 4)
+#define SWITCH_RTP_MEDIA_PLANE_PENDING_UDPTL_MODE (1u << 5)
 
 typedef struct switch_rtp_media_plane_snapshot {
 	uint32_t valid;
@@ -683,6 +687,8 @@ typedef struct switch_rtp_media_plane_snapshot {
 	uint32_t rtcp_interval;
 	uint64_t rtcp_tx_drops;
 	uint64_t rtcp_last_sent_us;
+	uint64_t publish_seq;
+	uint64_t rtcp_publish_seq;
 	switch_rtcp_numbers_t rtcp;
 } switch_rtp_media_plane_snapshot_t;
 

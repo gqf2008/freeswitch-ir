@@ -36,6 +36,8 @@
 #include "switch.h"
 #include "switch_core.h"
 #include "private/switch_core_pvt.h"
+#include "private/switch_media_plane_pvt.h"
+#include "private/switch_media_plane_wake.h"
 
 #define DEBUG_THREAD_POOL
 
@@ -1275,6 +1277,7 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_queue_private_event(switch_c
 		if (switch_queue_trypush(queue, *event) == SWITCH_STATUS_SUCCESS) {
 			*event = NULL;
 			switch_core_session_kill_channel(session, SWITCH_SIG_BREAK);
+			switch_core_session_wake_session_thread(session);
 			status = SWITCH_STATUS_SUCCESS;
 		}
 	}
@@ -1443,6 +1446,65 @@ SWITCH_DECLARE(switch_mutex_t *) switch_core_session_get_mutex(switch_core_sessi
 	return session->mutex;
 }
 
+void switch_core_session_media_plane_wake_ensure(switch_core_session_t *session)
+{
+	smp_wake_t *w;
+	void *expected = NULL;
+	if (!session) return;
+	w = (smp_wake_t *) __atomic_load_n(&session->mp_wake, __ATOMIC_ACQUIRE);
+	if (w) return;
+	w = smp_wake_create();
+	if (!w) return;
+	if (!__atomic_compare_exchange_n(&session->mp_wake, &expected, (void *) w,
+									 0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+		smp_wake_release(w);
+	}
+}
+
+smp_wake_t *switch_core_session_media_plane_wake_handle(switch_core_session_t *session)
+{
+	if (!session) return NULL;
+	return (smp_wake_t *) __atomic_load_n(&session->mp_wake, __ATOMIC_ACQUIRE);
+}
+
+void switch_core_session_media_plane_wake_arm(switch_core_session_t *session, int armed)
+{
+	if (!session) return;
+	__atomic_store_n(&session->mp_wake_armed, armed ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+int switch_core_session_media_plane_wake_wait(switch_core_session_t *session, int timeout_ms)
+{
+	smp_wake_t *w = switch_core_session_media_plane_wake_handle(session);
+	if (!w) return -1;
+	return smp_wake_wait(w, timeout_ms);
+}
+
+void switch_core_session_media_plane_wake_signal(switch_core_session_t *session, uint32_t pending, uint32_t fault)
+{
+	smp_wake_t *w = switch_core_session_media_plane_wake_handle(session);
+	if (w) smp_wake_signal(w, pending, fault);
+}
+
+uint32_t switch_core_session_media_plane_wake_consume(switch_core_session_t *session, uint32_t *faults)
+{
+	smp_wake_t *w = switch_core_session_media_plane_wake_handle(session);
+	if (!w) return 0;
+	return smp_wake_consume(w, faults);
+}
+
+uint32_t switch_core_session_media_plane_pending_events(switch_core_session_t *session)
+{
+	uint32_t n = 0;
+	if (!session) return 0;
+	if (session->message_queue) n += switch_queue_size(session->message_queue);
+	if (session->signal_data_queue) n += switch_queue_size(session->signal_data_queue);
+	if (session->event_queue) n += switch_queue_size(session->event_queue);
+	if (session->private_event_queue) n += switch_queue_size(session->private_event_queue);
+	if (session->private_event_queue_pri) n += switch_queue_size(session->private_event_queue_pri);
+	return n;
+}
+
 SWITCH_DECLARE(switch_status_t) switch_core_session_wake_session_thread(switch_core_session_t *session)
 {
 	switch_status_t status;
@@ -1474,6 +1536,11 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_wake_session_thread(switch_c
 				goto top;
 			}
 		}
+	}
+
+	if (__atomic_load_n(&session->mp_wake_armed, __ATOMIC_ACQUIRE)) {
+		smp_wake_t *w = switch_core_session_media_plane_wake_handle(session);
+		if (w) smp_wake_signal(w, SMP_PENDING_CONTROL, 0);
 	}
 
 	return status;
@@ -1610,6 +1677,15 @@ SWITCH_DECLARE(void) switch_core_session_perform_destroy(switch_core_session_t *
 				switch_event_t *event = (switch_event_t *) pop;
 				switch_event_destroy(&event);
 			}
+		}
+	}
+
+	{
+		smp_wake_t *w = (smp_wake_t *) __atomic_load_n(&(*session)->mp_wake, __ATOMIC_ACQUIRE);
+		if (w) {
+			__atomic_store_n(&(*session)->mp_wake, NULL, __ATOMIC_RELEASE);
+			__atomic_store_n(&(*session)->mp_wake_armed, 0, __ATOMIC_RELEASE);
+			smp_wake_release(w);
 		}
 	}
 
@@ -2447,6 +2523,8 @@ SWITCH_DECLARE(switch_core_session_t *) switch_core_session_request_uuid(switch_
 
 	session = switch_core_alloc(usepool, sizeof(*session));
 	session->pool = usepool;
+	session->mp_wake = NULL;
+	session->mp_wake_armed = 0;
 
 	switch_core_memory_pool_set_data(session->pool, "__session", session);
 

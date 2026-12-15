@@ -116,6 +116,8 @@ struct switch_core_session {
 	switch_mutex_t *codec_read_mutex;
 	switch_mutex_t *codec_write_mutex;
 	switch_thread_cond_t *cond;
+	void *mp_wake; /* smp_wake_t *, internal media-plane wake */
+	int mp_wake_armed;
 	switch_mutex_t *frame_read_mutex;
 
 	switch_thread_rwlock_t *rwlock;

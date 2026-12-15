@@ -338,6 +338,9 @@ typedef struct smp_lane {
 	smp_leg_t **rtcp_legs;
 	uint32_t rtcp_legs_n;
 	pthread_mutex_t rtcp_legs_mutex;
+	smp_leg_t **active_legs;
+	uint32_t active_legs_n;
+	pthread_mutex_t active_legs_mutex;
 	uint64_t last_rtcp_tick_ns;
 	uint32_t max_events;
 	uint64_t generation_counter;

@@ -31,6 +31,8 @@
 
 #include "switch_media_plane.h"
 #include <switch.h>
+#include "private/switch_media_plane_pvt.h"
+#include "private/switch_media_plane_wake.h"
 #include <pthread.h>
 #define DEFAULT_LEAD_FRAMES 10
 
@@ -358,6 +360,7 @@ typedef struct mp_bridge_pair {
 	int rtcp_active[2];
 	int handoff_ready;
 	int responder_drained;
+	int coord_ok;
 	void *node;
 } mp_bridge_pair_t;
 
@@ -385,6 +388,21 @@ typedef struct mp_fast_node {
 static pthread_mutex_t mp_fast_mutex = PTHREAD_MUTEX_INITIALIZER;
 static mp_fast_node_t *mp_fast_head;
 static pthread_once_t mp_fast_once = PTHREAD_ONCE_INIT;
+static int mp_fast_coord_ok;
+
+static void mp_bridge_wake_session(switch_core_session_t *session, uint32_t pending, uint32_t fault)
+{
+	if (session) switch_core_session_media_plane_wake_signal(session, pending, fault);
+}
+
+static int mp_bridge_pending_control(switch_core_session_t *session, switch_rtp_t *rtp)
+{
+	if (session && switch_core_session_media_plane_pending_events(session) != 0)
+		return 1;
+	if (rtp && switch_rtp_media_plane_pending(rtp) != 0)
+		return 1;
+	return 0;
+}
 
 static int mp_bridge_should_end(switch_channel_t *ca, switch_channel_t *cb)
 {
@@ -399,21 +417,49 @@ static void *mp_fast_coordinator(void *arg)
 	(void) arg;
 	for (;;) {
 		mp_fast_node_t *n;
-		usleep(50000);
+		int tick_ms = switch_media_plane_coordinator_tick_ms();
+		usleep((useconds_t) tick_ms * 1000u);
 		pthread_mutex_lock(&mp_fast_mutex);
 		for (n = mp_fast_head; n; n = n->next) {
 			mp_bridge_pair_t *mp = n->mp;
 			int st;
+			int need_signal = 0;
 			switch_channel_state_t sa, sb;
 			if (!mp) continue;
 			sa = switch_channel_get_state(n->ca);
 			sb = switch_channel_get_state(n->cb);
-			if (!(sa == CS_ROUTING || sa >= CS_HANGUP || sb == CS_ROUTING || sb >= CS_HANGUP)) continue;
+			if (sa == CS_ROUTING || sa >= CS_HANGUP || sb == CS_ROUTING || sb >= CS_HANGUP)
+				need_signal = 1;
+			{
+				switch_channel_state_t ra = switch_channel_get_running_state(n->ca);
+				switch_channel_state_t rb = switch_channel_get_running_state(n->cb);
+				if ((ra != CS_NONE && sa != ra) || (rb != CS_NONE && sb != rb))
+					need_signal = 1;
+			}
 			switch_mutex_lock(mp->mutex);
 			st = mp->state;
-			if (st == 2 && !mp->done && !mp->signaled) {
+			if (!need_signal && st == 2 && !mp->done && !mp->signaled) {
+				if (mp_bridge_should_end(n->ca, n->cb)) {
+					need_signal = 1;
+				} else {
+					switch_rtp_media_plane_snapshot_t snap_a, snap_b;
+					uint32_t bits = SWITCH_RTP_MEDIA_PLANE_FAULT_SOCKET_FATAL |
+						SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_RTCP_OVERFLOW |
+						SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_PAYLOAD_LEN |
+						SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_BAD_PT;
+					memset(&snap_a, 0, sizeof(snap_a));
+					memset(&snap_b, 0, sizeof(snap_b));
+					switch_media_plane_get_pair_snapshot(mp->lane_pair, &snap_a, &snap_b);
+					if ((snap_a.valid && (snap_a.downgrade_reason & bits)) ||
+						(snap_b.valid && (snap_b.downgrade_reason & bits)))
+						need_signal = 1;
+				}
+			}
+			if (need_signal && st == 2 && !mp->done && !mp->signaled) {
 				mp->signaled = 1;
 				switch_thread_cond_broadcast(mp->cond);
+				mp_bridge_wake_session(switch_channel_get_session(n->ca), SMP_PENDING_CONTROL, 0);
+				mp_bridge_wake_session(switch_channel_get_session(n->cb), SMP_PENDING_CONTROL, 0);
 			}
 			switch_mutex_unlock(mp->mutex);
 		}
@@ -426,23 +472,34 @@ static void mp_fast_coord_start(void)
 {
 	pthread_t th;
 	if (pthread_create(&th, NULL, mp_fast_coordinator, NULL) == 0) {
+		__atomic_store_n(&mp_fast_coord_ok, 1, __ATOMIC_RELEASE);
 		pthread_detach(th);
 	}
 }
 
-static void mp_bridge_register_fast(mp_bridge_pair_t *mp, switch_channel_t *ca, switch_channel_t *cb)
+static int mp_bridge_register_fast(mp_bridge_pair_t *mp, switch_channel_t *ca, switch_channel_t *cb)
 {
 	mp_fast_node_t *n = calloc(1, sizeof(*n));
-	if (!n) return;
+	if (!n) {
+		mp->coord_ok = 0;
+		return 0;
+	}
 	n->mp = mp;
 	n->ca = ca;
 	n->cb = cb;
 	pthread_once(&mp_fast_once, mp_fast_coord_start);
+	if (!__atomic_load_n(&mp_fast_coord_ok, __ATOMIC_ACQUIRE)) {
+		free(n);
+		mp->coord_ok = 0;
+		return 0;
+	}
 	pthread_mutex_lock(&mp_fast_mutex);
 	n->next = mp_fast_head;
 	mp_fast_head = n;
 	pthread_mutex_unlock(&mp_fast_mutex);
 	mp->node = n;
+	mp->coord_ok = 1;
+	return 1;
 }
 
 static void mp_bridge_unregister_fast(mp_bridge_pair_t *mp)
@@ -531,21 +588,28 @@ static int mp_bridge_handshake(switch_core_session_t *sa, switch_core_session_t 
 			memset(&ib, 0, sizeof(ib));
 			if (ra && rb &&
 				switch_rtp_media_plane_eligible(ra) && switch_rtp_media_plane_eligible(rb) &&
-				switch_rtp_media_plane_export(ra, &ia) == SWITCH_STATUS_SUCCESS &&
-				switch_rtp_media_plane_export(rb, &ib) == SWITCH_STATUS_SUCCESS) {
+				switch_rtp_media_plane_export_and_wait(ra, &ia) == SWITCH_STATUS_SUCCESS &&
+				switch_rtp_media_plane_export_and_wait(rb, &ib) == SWITCH_STATUS_SUCCESS) {
 				switch_core_media_flush_pending_rtcp_event(sa);
 				switch_core_media_flush_pending_rtcp_event(sb);
-				switch_rtp_media_plane_set_state(ra, SWITCH_RTP_MEDIA_PLANE_WAIT_CONTROL);
-				switch_rtp_media_plane_set_state(rb, SWITCH_RTP_MEDIA_PLANE_WAIT_CONTROL);
-				if (switch_media_plane_add_pair(&ia, &ib, mp->token, &mp->lane_pair) == SWITCH_STATUS_SUCCESS) {
+				switch_core_session_media_plane_wake_ensure(sa);
+				switch_core_session_media_plane_wake_ensure(sb);
+				if (switch_media_plane_add_pair_wake(&ia, &ib, mp->token,
+													   switch_core_session_media_plane_wake_handle(sa),
+													   switch_core_session_media_plane_wake_handle(sb),
+													   &mp->lane_pair) == SWITCH_STATUS_SUCCESS) {
 					void *ha = switch_media_plane_pair_acquire_leg(mp->lane_pair, 0);
 					void *hb = switch_media_plane_pair_acquire_leg(mp->lane_pair, 1);
 					if (ha && hb) {
 						mp->leg_handle[0] = ha;
 						mp->leg_handle[1] = hb;
+						switch_core_session_media_plane_wake_arm(sa, 1);
+						switch_core_session_media_plane_wake_arm(sb, 1);
 						mp->state = 2;
 						switch_rtp_media_plane_set_state(ra, SWITCH_RTP_MEDIA_PLANE_LANE_OWNED);
 						switch_rtp_media_plane_set_state(rb, SWITCH_RTP_MEDIA_PLANE_LANE_OWNED);
+						switch_rtp_media_plane_bind_leg_handle(ra, ha);
+						switch_rtp_media_plane_bind_leg_handle(rb, hb);
 						if (leg_handle_out) {
 							*leg_handle_out = mp->leg_handle[0];
 							mp->leg_handle[0] = NULL;
@@ -566,6 +630,8 @@ static int mp_bridge_handshake(switch_core_session_t *sa, switch_core_session_t 
 					mp->state = 4;
 				}
 			} else {
+				if (ra) switch_rtp_media_plane_set_state(ra, SWITCH_RTP_MEDIA_PLANE_SESSION_OWNED);
+				if (rb) switch_rtp_media_plane_set_state(rb, SWITCH_RTP_MEDIA_PLANE_SESSION_OWNED);
 				mp->state = 4;
 			}
 		} else {
@@ -577,18 +643,33 @@ static int mp_bridge_handshake(switch_core_session_t *sa, switch_core_session_t 
 	return enter_fast;
 }
 
-static int mp_bridge_timeout_due(switch_media_plane_pair_t *pair, int leg, switch_rtp_t *rtp)
+static int mp_bridge_read_leg_snapshot(void *leg_handle, switch_media_plane_pair_t *pair, int leg,
+									   switch_rtp_media_plane_snapshot_t *snap)
 {
-	switch_rtp_media_plane_snapshot_t snap_a, snap_b;
-	const switch_rtp_media_plane_snapshot_t *snap;
+	if (!snap) return 0;
+	memset(snap, 0, sizeof(*snap));
+	if (leg_handle) {
+		if (switch_media_plane_leg_snapshot(leg_handle, snap) == SWITCH_STATUS_SUCCESS && snap->valid)
+			return 1;
+		return 0;
+	}
+	if (!pair) return 0;
+	{
+		switch_rtp_media_plane_snapshot_t snap_a, snap_b;
+		memset(&snap_a, 0, sizeof(snap_a));
+		memset(&snap_b, 0, sizeof(snap_b));
+		switch_media_plane_get_pair_snapshot(pair, &snap_a, &snap_b);
+		*snap = leg ? snap_b : snap_a;
+		return snap->valid ? 1 : 0;
+	}
+}
+
+static int mp_bridge_timeout_due(switch_media_plane_pair_t *pair, int leg, switch_rtp_t *rtp,
+								 void *leg_handle, const switch_rtp_media_plane_snapshot_t *snap)
+{
 	uint64_t now_ns, last_ns, reset_ns;
 	uint32_t timeout_ms, valid;
-	if (!pair) return 0;
-	memset(&snap_a, 0, sizeof(snap_a));
-	memset(&snap_b, 0, sizeof(snap_b));
-	switch_media_plane_get_pair_snapshot(pair, &snap_a, &snap_b);
-	snap = leg ? &snap_b : &snap_a;
-	if (!snap->valid || !rtp) return 0;
+	if (!snap || !snap->valid || !rtp) return 0;
 	timeout_ms = switch_rtp_media_plane_timeout(rtp);
 	if (!timeout_ms) return 0;
 	last_ns = snap->last_activity_ns;
@@ -604,20 +685,21 @@ static int mp_bridge_timeout_due(switch_media_plane_pair_t *pair, int leg, switc
 	if (((now_ns - last_ns) / 1000000ULL) <= (uint64_t) timeout_ms) return 0;
 	/* Re-read once at the deadline boundary so a packet arriving while we were
 	 * evaluating cannot be mistaken for stale media. */
-	memset(&snap_a, 0, sizeof(snap_a));
-	memset(&snap_b, 0, sizeof(snap_b));
-	switch_media_plane_get_pair_snapshot(pair, &snap_a, &snap_b);
-	snap = leg ? &snap_b : &snap_a;
-	if (!snap->valid) return 0; /* deferred: snapshot unreadable, do not declare timeout */
 	{
-		uint64_t newer = snap->last_activity_valid ? snap->last_activity_ns : 0;
+		switch_rtp_media_plane_snapshot_t fresh;
+		if (!mp_bridge_read_leg_snapshot(leg_handle, pair, leg, &fresh)) return 0;
+		last_ns = fresh.last_activity_ns;
+		valid = fresh.last_activity_valid;
 		reset_ns = switch_rtp_media_plane_reset_ns(rtp);
-		if (reset_ns > newer) newer = reset_ns;
-		if (!snap->last_activity_valid && !reset_ns) return 0;
+		if (reset_ns && (!valid || reset_ns > last_ns)) {
+			last_ns = reset_ns;
+			valid = 1;
+		}
+		if (!valid) return 0;
 		now_ns = switch_media_plane_now_ns();
 		timeout_ms = switch_rtp_media_plane_timeout(rtp);
-		if (!timeout_ms || now_ns <= newer) return 0;
-		return ((now_ns - newer) / 1000000ULL) > (uint64_t) timeout_ms;
+		if (!timeout_ms || now_ns <= last_ns) return 0;
+		return ((now_ns - last_ns) / 1000000ULL) > (uint64_t) timeout_ms;
 	}
 }
 
@@ -628,31 +710,45 @@ static void mp_bridge_fire_timeout(switch_channel_t *channel)
 	switch_channel_hangup(channel, SWITCH_CAUSE_MEDIA_TIMEOUT);
 }
 
-static int mp_bridge_fault_due(switch_media_plane_pair_t *pair, int leg)
+static int mp_bridge_fast_wait_ms(const switch_rtp_media_plane_snapshot_t *snap,
+								  switch_rtp_t *rtp, int coordinator_ok, int wake_ok)
 {
-	switch_rtp_media_plane_snapshot_t snap_a, snap_b;
-	const switch_rtp_media_plane_snapshot_t *snap;
-	if (!pair) return 0;
-	memset(&snap_a, 0, sizeof(snap_a));
-	memset(&snap_b, 0, sizeof(snap_b));
-	switch_media_plane_get_pair_snapshot(pair, &snap_a, &snap_b);
-	snap = leg ? &snap_b : &snap_a;
-	return snap->valid && (snap->downgrade_reason & SWITCH_RTP_MEDIA_PLANE_FAULT_SOCKET_FATAL) ? 1 : 0;
+	uint32_t timeout_ms = switch_rtp_media_plane_timeout(rtp);
+	if (timeout_ms > 0) return 10;
+	if (!snap || !snap->valid) return 10;
+	if (!coordinator_ok || !wake_ok) return 10;
+	/* No media_timeout deadline and event wake is available: wait until a
+	 * session wake, lane fault/RTCP wake, or coordinator signal. */
+	return -1;
 }
 
-static int mp_bridge_downgrade_due(switch_media_plane_pair_t *pair, int leg)
+static void mp_bridge_fast_event_wait(switch_core_session_t *session, mp_bridge_pair_t *mp, int wait_ms)
 {
-	switch_rtp_media_plane_snapshot_t snap_a, snap_b;
-	const switch_rtp_media_plane_snapshot_t *snap;
+	smp_wake_t *w = switch_core_session_media_plane_wake_handle(session);
+	if (!w) {
+		int fallback_ms = wait_ms > 0 ? wait_ms : 10;
+		switch_thread_cond_timedwait(mp->cond, mp->mutex,
+									 (switch_interval_time_t) fallback_ms * 1000);
+		return;
+	}
+	switch_mutex_unlock(mp->mutex);
+	(void) switch_core_session_media_plane_wake_wait(session, wait_ms);
+	switch_mutex_lock(mp->mutex);
+	(void) switch_core_session_media_plane_wake_consume(session, NULL);
+}
+
+static int mp_bridge_fault_due(const switch_rtp_media_plane_snapshot_t *snap)
+{
+	return snap && snap->valid &&
+		(snap->downgrade_reason & SWITCH_RTP_MEDIA_PLANE_FAULT_SOCKET_FATAL) ? 1 : 0;
+}
+
+static int mp_bridge_downgrade_due(const switch_rtp_media_plane_snapshot_t *snap)
+{
 	uint32_t bits = SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_RTCP_OVERFLOW |
 		SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_PAYLOAD_LEN |
 		SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_BAD_PT;
-	if (!pair) return 0;
-	memset(&snap_a, 0, sizeof(snap_a));
-	memset(&snap_b, 0, sizeof(snap_b));
-	switch_media_plane_get_pair_snapshot(pair, &snap_a, &snap_b);
-	snap = leg ? &snap_b : &snap_a;
-	return snap->valid && (snap->downgrade_reason & bits) ? 1 : 0;
+	return snap && snap->valid && (snap->downgrade_reason & bits) ? 1 : 0;
 }
 
 static void mp_bridge_fire_fault(switch_channel_t *channel)
@@ -686,14 +782,14 @@ static void mp_bridge_rtcp_drain(switch_core_session_t *session, switch_rtp_t *r
 }
 
 static void mp_bridge_rtcp_step(switch_core_session_t *session, switch_rtp_t *rtp,
-								void *leg_handle, uint32_t rate)
+								void *leg_handle, uint32_t rate,
+								const switch_rtp_media_plane_snapshot_t *snap)
 {
-	switch_rtp_media_plane_snapshot_t snap;
 	uint32_t last_ts = 0;
 	if (!rtp || !leg_handle) return;
-	if (switch_media_plane_leg_snapshot(leg_handle, &snap) == SWITCH_STATUS_SUCCESS && snap.valid) {
-		switch_rtp_media_plane_sync_stats(rtp, &snap);
-		if (snap.last_in_ts) last_ts = snap.last_in_ts;
+	if (snap && snap->valid) {
+		switch_rtp_media_plane_sync_stats(rtp, snap);
+		if (snap->last_in_ts) last_ts = snap->last_in_ts;
 	}
 	mp_bridge_rtcp_drain(session, rtp, leg_handle, rate, last_ts);
 }
@@ -718,34 +814,48 @@ static void mp_bridge_fast_wait(switch_core_session_t *sa, switch_core_session_t
 		memset(&snap_b, 0, sizeof(snap_b));
 		memset(&pre_a, 0, sizeof(pre_a));
 		memset(&pre_b, 0, sizeof(pre_b));
-		mp_bridge_register_fast(mp, ca, cb);
+		(void) mp_bridge_register_fast(mp, ca, cb);
+		switch_core_session_media_plane_wake_arm(sa, 1);
 		switch_mutex_lock(mp->mutex);
 		while (mp->state == 2 && !mp->done && !mp->signaled) {
-			if (data->clean_exit || mp_bridge_should_end(ca, cb)) {
+			switch_rtp_media_plane_snapshot_t snap;
+			int snap_ok;
+			int wait_ms;
+			if (mp_bridge_pending_control(sa, my_rtp)) {
 				mp->signaled = 1;
+				mp_bridge_wake_session(sb, SMP_PENDING_CONTROL, 0);
 				break;
 			}
-			if (mp_bridge_fault_due(mp->lane_pair, 0)) {
+			if (data->clean_exit || mp_bridge_should_end(ca, cb)) {
+				mp->signaled = 1;
+				mp_bridge_wake_session(sb, SMP_PENDING_CONTROL, 0);
+				break;
+			}
+			snap_ok = mp_bridge_read_leg_snapshot(leg_handle, mp->lane_pair, 0, &snap);
+			if (snap_ok && mp_bridge_fault_due(&snap)) {
 				faulted = 1;
 				break;
 			}
-			if (mp_bridge_downgrade_due(mp->lane_pair, 0)) {
+			if (snap_ok && mp_bridge_downgrade_due(&snap)) {
 				break;
 			}
-			if (mp_bridge_timeout_due(mp->lane_pair, 0, my_rtp)) {
+			if (mp_bridge_timeout_due(mp->lane_pair, 0, my_rtp, leg_handle, &snap)) {
 				timed_out = 1;
 				break;
 			}
 			mp->rtcp_active[0] = 1;
 			switch_mutex_unlock(mp->mutex);
-			mp_bridge_rtcp_step(sa, my_rtp, leg_handle, rate);
+			mp_bridge_rtcp_step(sa, my_rtp, leg_handle, rate, &snap);
 			switch_mutex_lock(mp->mutex);
 			mp->rtcp_active[0] = 0;
 			if (mp->state != 2 || mp->done || mp->signaled) continue;
-			switch_thread_cond_timedwait(mp->cond, mp->mutex, 10000);
+			wait_ms = mp_bridge_fast_wait_ms(&snap, my_rtp, mp->coord_ok,
+				switch_core_session_media_plane_wake_handle(sa) != NULL);
+			mp_bridge_fast_event_wait(sa, mp, wait_ms);
 		}
 		if (mp->state == 2) mp->state = 3;
 		switch_thread_cond_broadcast(mp->cond);
+		mp_bridge_wake_session(sb, SMP_PENDING_CONTROL, 0);
 		while (mp->rtcp_active[1]) {
 			switch_thread_cond_timedwait(mp->cond, mp->mutex, 1000);
 		}
@@ -754,6 +864,9 @@ static void mp_bridge_fast_wait(switch_core_session_t *sa, switch_core_session_t
 		switch_mutex_unlock(mp->mutex);
 		ra = switch_core_media_get_rtp_session(sa, SWITCH_MEDIA_TYPE_AUDIO);
 		rb = switch_core_media_get_rtp_session(sb, SWITCH_MEDIA_TYPE_AUDIO);
+		/* Stop on-demand stats from touching leg handles before removal. */
+		if (ra) switch_rtp_media_plane_bind_leg_handle(ra, NULL);
+		if (rb) switch_rtp_media_plane_bind_leg_handle(rb, NULL);
 		if (lane_pair) {
 			switch_status_t st;
 			int handoff_ok;
@@ -794,6 +907,7 @@ static void mp_bridge_fast_wait(switch_core_session_t *sa, switch_core_session_t
 		switch_mutex_lock(mp->mutex);
 		mp->handoff_ready = 1;
 		switch_thread_cond_broadcast(mp->cond);
+		mp_bridge_wake_session(sb, SMP_PENDING_CONTROL, 0);
 		for (tries = 0; tries < 1000 && !mp->responder_drained; tries++) {
 			switch_thread_cond_timedwait(mp->cond, mp->mutex, 1000);
 		}
@@ -812,6 +926,7 @@ static void mp_bridge_fast_wait(switch_core_session_t *sa, switch_core_session_t
 		mp->state = 4;
 		mp->done = 1;
 		switch_thread_cond_broadcast(mp->cond);
+		mp_bridge_wake_session(sb, SMP_PENDING_CONTROL, 0);
 		switch_mutex_unlock(mp->mutex);
 		if (unclaimed_handle) {
 			uint32_t dropped = switch_media_plane_leg_discard_rtcp(unclaimed_handle);
@@ -822,6 +937,8 @@ static void mp_bridge_fast_wait(switch_core_session_t *sa, switch_core_session_t
 			switch_media_plane_leg_release(unclaimed_handle);
 		}
 		mp_bridge_unregister_fast(mp);
+		switch_core_session_media_plane_wake_arm(sa, 0);
+		switch_core_session_media_plane_wake_arm(sb, 0);
 		if (handoff_failed) {
 			mp_bridge_fire_fault(ca);
 			mp_bridge_fire_fault(cb);
@@ -840,33 +957,59 @@ static void mp_bridge_fast_wait(switch_core_session_t *sa, switch_core_session_t
 			leg_handle = mp->leg_handle[1];
 			mp->leg_handle[1] = NULL;
 		}
+		switch_core_session_media_plane_wake_arm(sa, 1);
 		while (!mp->done && !mp->handoff_ready) {
-			if (mp->state == 2 && mp_bridge_fault_due(mp->lane_pair, 1)) {
-				mp->signaled = 1;
-				faulted = 1;
-				switch_thread_cond_broadcast(mp->cond);
-				break;
-			}
-			if (mp->state == 2 && mp_bridge_downgrade_due(mp->lane_pair, 1)) {
-				mp->signaled = 1;
-				switch_thread_cond_broadcast(mp->cond);
-				break;
-			}
-			if (mp->state == 2 && mp_bridge_timeout_due(mp->lane_pair, 1, my_rtp)) {
-				mp->signaled = 1;
-				timed_out = 1;
-				switch_thread_cond_broadcast(mp->cond);
+			if (mp->signaled) {
+				mp_bridge_wake_session(sb, SMP_PENDING_CONTROL, 0);
 				break;
 			}
 			if (mp->state == 2) {
+				switch_rtp_media_plane_snapshot_t snap;
+				int snap_ok;
+				int wait_ms;
+				if (mp_bridge_pending_control(sa, my_rtp)) {
+					mp->signaled = 1;
+					switch_thread_cond_broadcast(mp->cond);
+					mp_bridge_wake_session(sb, SMP_PENDING_CONTROL, 0);
+					break;
+				}
+				if (data->clean_exit || mp_bridge_should_end(ca, cb)) {
+					mp->signaled = 1;
+					switch_thread_cond_broadcast(mp->cond);
+					mp_bridge_wake_session(sb, SMP_PENDING_CONTROL, 0);
+					break;
+				}
+				snap_ok = mp_bridge_read_leg_snapshot(leg_handle, mp->lane_pair, 1, &snap);
+				if (snap_ok && mp_bridge_fault_due(&snap)) {
+					mp->signaled = 1;
+					faulted = 1;
+					switch_thread_cond_broadcast(mp->cond);
+					mp_bridge_wake_session(sb, SMP_PENDING_CONTROL, 0);
+					break;
+				}
+				if (snap_ok && mp_bridge_downgrade_due(&snap)) {
+					mp->signaled = 1;
+					switch_thread_cond_broadcast(mp->cond);
+					mp_bridge_wake_session(sb, SMP_PENDING_CONTROL, 0);
+					break;
+				}
+				if (mp_bridge_timeout_due(mp->lane_pair, 1, my_rtp, leg_handle, &snap)) {
+					mp->signaled = 1;
+					timed_out = 1;
+					switch_thread_cond_broadcast(mp->cond);
+					mp_bridge_wake_session(sb, SMP_PENDING_CONTROL, 0);
+					break;
+				}
 				mp->rtcp_active[1] = 1;
 				switch_mutex_unlock(mp->mutex);
-				mp_bridge_rtcp_step(sa, my_rtp, leg_handle, rate);
+				mp_bridge_rtcp_step(sa, my_rtp, leg_handle, rate, &snap);
 				switch_mutex_lock(mp->mutex);
 				mp->rtcp_active[1] = 0;
 				if (mp->state != 2) switch_thread_cond_broadcast(mp->cond);
-				if (mp->state == 2 && !mp->done && !mp->signaled && !mp->handoff_ready) {
-					switch_thread_cond_timedwait(mp->cond, mp->mutex, 10000);
+				if (!mp->done && !mp->signaled && !mp->handoff_ready) {
+					wait_ms = mp_bridge_fast_wait_ms(&snap, my_rtp, mp->coord_ok,
+						switch_core_session_media_plane_wake_handle(sa) != NULL);
+					mp_bridge_fast_event_wait(sa, mp, wait_ms);
 				}
 				continue;
 			}
@@ -901,6 +1044,7 @@ static void mp_bridge_fast_wait(switch_core_session_t *sa, switch_core_session_t
 			mp_bridge_fire_fault(ca);
 			mp_bridge_fire_fault(cb);
 		}
+		switch_core_session_media_plane_wake_arm(sa, 0);
 	}
 }
 
@@ -1347,6 +1491,10 @@ static void *audio_bridge_thread(switch_thread_t *thread, void *obj)
 			continue;
 		}
 
+		if (mp && !mp->done) {
+			/* Drain control queued during bridge setup before entering LANE_OWNED. */
+			switch_ivr_parse_all_messages(session_a);
+		}
 		if (mp && !mp->done && mp_bridge_handshake(session_a, session_b, chan_a, chan_b, mp, originator, read_frame_count, &mp_leg_handle)) {
 			mp_bridge_fast_wait(session_a, session_b, chan_a, chan_b, data, mp, originator, mp_leg_handle);
 			mp_leg_handle = NULL;
