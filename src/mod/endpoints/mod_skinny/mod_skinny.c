@@ -1039,6 +1039,7 @@ switch_status_t skinny_socket_recv(listener_t *listener, char *buf, switch_size_
 	if (!listener->sock) {
 		return SWITCH_STATUS_FALSE;
 	}
+	*len = want;
 	return switch_socket_recv(listener->sock, buf, len);
 }
 

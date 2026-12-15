@@ -1033,6 +1033,7 @@ static void es_listener_io_destroy(listener_t *listener)
 
 static switch_status_t es_listener_recv(listener_t *listener, char *buf, switch_size_t *len)
 {
+	switch_size_t want = len ? *len : 0;
 #if FS_ES_IO_URING_SUPPORTED
 	if (prefs.io_uring && listener && listener->ring_in && !listener->ring_in->broken) {
 		int fd;
@@ -1081,6 +1082,7 @@ static switch_status_t es_listener_recv(listener_t *listener, char *buf, switch_
 		*len = 0;
 		return SWITCH_STATUS_FALSE;
 	}
+	*len = want;
 	return switch_socket_recv(listener->sock, buf, len);
 }
 
