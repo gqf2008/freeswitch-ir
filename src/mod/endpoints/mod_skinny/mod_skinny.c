@@ -591,7 +591,8 @@ static struct io_uring_sqe *skinny_uring_get_sqe(struct skinny_io_uring *r)
 	}
 	head = __atomic_load_n(r->sq_head, __ATOMIC_ACQUIRE);
 	if (r->sq_tail_local - head >= r->entries) {
-		if (skinny_uring_enter(r, 0, 0) < 0) {
+		unsigned pending = r->sq_tail_local - head;
+		if (pending == 0 || skinny_uring_enter(r, pending, 0) < 0) {
 			r->broken = 1;
 			return NULL;
 		}

@@ -862,7 +862,7 @@ static int es_uring_poll_wait(es_uring_t *r, int fd, unsigned events, unsigned t
 		return 0;
 	}
 	if (exp[0].res == -ECANCELED) {
-		if (exp[1].res == -EINVAL || exp[1].res == -EOPNOTSUPP || exp[1].res == -ENOSYS) {
+		if (exp[1].res == -EINVAL || exp[1].res == -EOPNOTSUPP || exp[1].res == -ENOSYS || exp[1].res == -EPERM || exp[1].res == -EACCES) {
 			/* Linked timeout itself is not supported by this kernel. */
 			return exp[1].res;
 		}
@@ -952,7 +952,7 @@ static int es_uring_accept_wait(es_uring_t *r, int listen_fd, unsigned timeout_m
 		return 0;
 	}
 	if (exp[0].res == -ECANCELED) {
-		if (exp[1].res == -EINVAL || exp[1].res == -EOPNOTSUPP || exp[1].res == -ENOSYS) {
+		if (exp[1].res == -EINVAL || exp[1].res == -EOPNOTSUPP || exp[1].res == -ENOSYS || exp[1].res == -EPERM || exp[1].res == -EACCES) {
 			/* Linked timeout itself is not supported by this kernel. */
 			return exp[1].res;
 		}
@@ -1184,7 +1184,7 @@ static switch_status_t es_listener_recv(listener_t *listener, char *buf, switch_
 					*len = 0;
 					return SWITCH_STATUS_FALSE;
 				}
-				if (ret == -EINVAL || ret == -EOPNOTSUPP || ret == -ENOSYS || ret == -EPERM) {
+				if (ret == -EINVAL || ret == -EOPNOTSUPP || ret == -ENOSYS || ret == -EPERM || ret == -EACCES || ret == -EACCES) {
 					/* Opcode not supported/blocked by this kernel; fall back. */
 					listener->ring_in->broken = 1;
 					break;
@@ -1302,7 +1302,7 @@ static switch_status_t es_listener_send_uring(listener_t *listener, const char *
 		ret = es_uring_submit_and_wait(r, &exp, 1);
 		if (ret < 0) {
 			/* Enter failure aborts in-flight ownership; do not duplicate. */
-			if (ret == -EINVAL || ret == -EOPNOTSUPP || ret == -ENOSYS || ret == -EPERM) {
+			if (ret == -EINVAL || ret == -EOPNOTSUPP || ret == -ENOSYS || ret == -EPERM || ret == -EACCES || ret == -EACCES) {
 				r->op_unsupported = 1;
 			}
 			break;
@@ -1323,7 +1323,7 @@ static switch_status_t es_listener_send_uring(listener_t *listener, const char *
 			ret = es_uring_poll_wait(r, fd, POLLOUT, 20, &revents);
 			if (ret < 0) {
 				r->broken = 1;
-				if (ret == -EINVAL || ret == -EOPNOTSUPP || ret == -ENOSYS || ret == -EPERM) {
+				if (ret == -EINVAL || ret == -EOPNOTSUPP || ret == -ENOSYS || ret == -EPERM || ret == -EACCES || ret == -EACCES) {
 					r->op_unsupported = 1;
 				}
 				can_fallback = 1;
@@ -4181,6 +4181,16 @@ static switch_status_t launch_listener_thread(listener_t *listener)
 	return switch_thread_create(&thread, thd_attr, listener_run, listener, listener->pool);
 }
 
+static int es_toggle_parse(const char *v)
+{
+	if (zstr(v)) return -1;
+	if (!strcasecmp(v, "1") || !strcasecmp(v, "true") ||
+		!strcasecmp(v, "yes") || !strcasecmp(v, "on")) return 1;
+	if (!strcasecmp(v, "0") || !strcasecmp(v, "false") ||
+		!strcasecmp(v, "no") || !strcasecmp(v, "off")) return 0;
+	return -1;
+}
+
 static int config(void)
 {
 	char *cf = "event_socket.conf";
@@ -4192,8 +4202,10 @@ static int config(void)
 	/* Opt-in io_uring transport (default off). The XML param, if present,
 	   overrides the environment variable. */
 	env_uring = getenv("FS_EVENT_SOCKET_IO_URING");
-	if (env_uring && !zstr(env_uring)) {
-		prefs.io_uring = switch_true(env_uring) ? 1 : 0;
+	if (env_uring) {
+		int t = es_toggle_parse(env_uring);
+		if (t >= 0) prefs.io_uring = t;
+		else switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "event_socket: invalid FS_EVENT_SOCKET_IO_URING value ignored\n");
 	}
 
 	if (!(xml = switch_xml_open_cfg(cf, &cfg, NULL))) {
@@ -4225,7 +4237,9 @@ static int config(void)
 				} else if (!strcasecmp(var, "stop-on-bind-error")) {
 					prefs.stop_on_bind_error = switch_true(val) ? 1 : 0;
 				} else if (!strcasecmp(var, "io-uring")) {
-					prefs.io_uring = switch_true(val) ? 1 : 0;
+					int t = es_toggle_parse(val);
+					if (t >= 0) prefs.io_uring = t;
+					else switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "event_socket: invalid io-uring value '%s' ignored\n", val ? val : "");
 				}
 			}
 		}
@@ -4415,7 +4429,7 @@ SWITCH_MODULE_RUNTIME_FUNCTION(mod_event_socket_runtime)
 			} else if (ar == -EINTR) {
 				switch_core_destroy_memory_pool(&listener_pool);
 				continue;
-			} else if (ar == -EINVAL || ar == -EOPNOTSUPP || ar == -ENOSYS || ar == -EPERM || ar == -ENOTSUP || ar == -EBUSY) {
+			} else if (ar == -EINVAL || ar == -EOPNOTSUPP || ar == -ENOSYS || ar == -EPERM || ar == -EACCES || ar == -ENOTSUP || ar == -EBUSY) {
 				accept_ring->broken = 1;
 				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
 								  "event_socket: io_uring accept unavailable (%d); falling back to traditional accept\n", ar);

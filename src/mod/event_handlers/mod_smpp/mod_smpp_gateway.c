@@ -673,7 +673,8 @@ static struct io_uring_sqe *mod_smpp_uring_get_sqe(struct mod_smpp_uring *r)
 	}
 	head = __atomic_load_n(r->sq_head, __ATOMIC_ACQUIRE);
 	if (r->sq_tail_local - head >= r->entries) {
-		if (mod_smpp_uring_enter(r, 0, 0) < 0) {
+		unsigned pending = r->sq_tail_local - head;
+		if (pending == 0 || mod_smpp_uring_enter(r, pending, 0) < 0) {
 			r->broken = 1;
 			return NULL;
 		}

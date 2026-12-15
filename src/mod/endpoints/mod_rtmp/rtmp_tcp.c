@@ -296,8 +296,8 @@ static int rtmp_tcp_io_uring_requested(void)
 	if (zstr(v)) {
 		return 0;
 	}
-
-	return switch_true(v) ? 1 : 0;
+	return (!strcasecmp(v, "1") || !strcasecmp(v, "true") ||
+			!strcasecmp(v, "yes") || !strcasecmp(v, "on")) ? 1 : 0;
 }
 
 #if defined(RTMP_HAVE_IO_URING)
@@ -377,7 +377,7 @@ static void rtmp_uring_unregister_locked(rtmp_uring_t *ring, rtmp_uring_req_t *r
 
 static int rtmp_uring_cancel_unsupported(int32_t res)
 {
-	if (res == -EINVAL || res == -EOPNOTSUPP || res == -ENOSYS) {
+	if (res == -EINVAL || res == -EOPNOTSUPP || res == -ENOSYS || res == -EPERM || res == -EACCES) {
 		return 1;
 	}
 #if defined(ENOTSUP) && (ENOTSUP != EOPNOTSUPP)
