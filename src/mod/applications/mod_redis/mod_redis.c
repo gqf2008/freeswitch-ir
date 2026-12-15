@@ -33,9 +33,12 @@
 #include "credis.h"
 
 /* Optional Linux io_uring socket transport for credis: set
- * FS_REDIS_IO_URING=1 (or true/yes/on) in the environment to opt in.  The
- * default and automatic fallback remain credis's original select()+recv/send()
- * path.  credis_connect() itself intentionally keeps its original blocking
+ * FS_REDIS_IO_URING to a strict true token (1/true/yes/on, case-insensitive)
+ * in the process environment to opt in.  False tokens (0/false/no/off) or any
+ * invalid value disable it; this env-only switch is the sole precedence
+ * source and there is no XML io-uring parameter in mod_redis.  The default
+ * and automatic fallback remain credis's original select()+recv/send() path.
+ * credis_connect() itself intentionally keeps its original blocking
  * connect(2); io_uring is initialized only after connect succeeds.  See the
  * transport documentation in credis.c. */
 

@@ -29,21 +29,23 @@
  * rtmp_tcp.c -- RTMP TCP I/O module
  *
  * Optional Linux io_uring backend (disabled by default):
- *   Set the environment variable FS_RTMP_IO_URING=1 before loading mod_rtmp
- *   to use raw io_uring syscalls (io_uring_setup / mmap / io_uring_enter)
- *   for the TCP listener (IORING_OP_ACCEPT) and connection I/O
- *   (IORING_OP_RECV / IORING_OP_SEND / IORING_OP_POLL_ADD /
- *   IORING_OP_ASYNC_CANCEL / IORING_OP_TIMEOUT) instead of switch_pollset.
- *   Any other value (unset, 0, false, no, off) or any non-Linux/no-header
- *   build keeps the original switch_pollset path, which is also the
- *   automatic fallback whenever io_uring setup fails or is unsupported.
+ *   Environment-only toggle: set FS_RTMP_IO_URING before loading mod_rtmp to
+ *   use raw io_uring syscalls (io_uring_setup / mmap / io_uring_enter) for
+ *   the TCP listener (IORING_OP_ACCEPT) and connection I/O (IORING_OP_RECV /
+ *   IORING_OP_SEND / IORING_OP_POLL_ADD / IORING_OP_ASYNC_CANCEL /
+ *   IORING_OP_TIMEOUT) instead of switch_pollset. The variable is parsed with
+ *   switch_true() (1/true/yes/on/...); any other value (unset, 0, false, no,
+ *   off, junk) or any non-Linux/no-header build keeps the original
+ *   switch_pollset path, which is also the automatic fallback whenever
+ *   io_uring setup fails or is unsupported. rtmp.conf has no XML/local.conf
+ *   toggle; the environment variable is read once when the TCP listener is
+ *   created.
  */
 
 #include "mod_rtmp.h"
 
 #if defined(__linux__) && defined(__has_include)
-#if __has_include(<linux/io_uring.h>)
-#define RTMP_HAVE_IO_URING 1
+#if __has_include(<linux/io_uring.h>) && __has_include(<sys/syscall.h>)
 #include <sys/syscall.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -56,6 +58,65 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <linux/io_uring.h>
+#define RTMP_HAVE_IO_URING 1
+
+/* Older/minimal libc syscall lists may not know the io_uring syscall
+ * numbers; fill them in only for architectures where the UAPI numbers are
+ * stable and leave others to compile io_uring out safely. */
+#if !defined(__NR_io_uring_setup) || !defined(__NR_io_uring_enter)
+# if defined(__x86_64__) || defined(__i386__) || defined(__aarch64__) || \
+	 defined(__powerpc__) || defined(__powerpc64__) || defined(__s390x__) || \
+	 defined(__riscv) || defined(__loongarch__)
+#  ifndef __NR_io_uring_setup
+#   define __NR_io_uring_setup 425
+#  endif
+#  ifndef __NR_io_uring_enter
+#   define __NR_io_uring_enter 426
+#  endif
+# endif
+#endif
+
+/* Older UAPI headers lack some modern IORING_OP_* enum values. The opcode
+ * numbers are stable kernel ABI; provide numeric fallbacks after the header
+ * include so header-present old builds compile and existing kernels still
+ * return -EINVAL/-EOPNOTSUPP at runtime for ops they do not implement. */
+#ifndef IORING_ENTER_GETEVENTS
+#define IORING_ENTER_GETEVENTS (1U << 0)
+#endif
+#ifndef IORING_FEAT_SINGLE_MMAP
+#define IORING_FEAT_SINGLE_MMAP (1U << 0)
+#endif
+#ifndef IORING_OFF_SQ_RING
+#define IORING_OFF_SQ_RING 0ULL
+#endif
+#ifndef IORING_OFF_CQ_RING
+#define IORING_OFF_CQ_RING 0x8000000ULL
+#endif
+#ifndef IORING_OFF_SQES
+#define IORING_OFF_SQES 0x10000000ULL
+#endif
+#ifndef IORING_OP_POLL_ADD
+#define IORING_OP_POLL_ADD 6
+#endif
+#ifndef IORING_OP_TIMEOUT
+#define IORING_OP_TIMEOUT 11
+#endif
+#ifndef IORING_OP_ACCEPT
+#define IORING_OP_ACCEPT 13
+#endif
+#ifndef IORING_OP_ASYNC_CANCEL
+#define IORING_OP_ASYNC_CANCEL 14
+#endif
+#ifndef IORING_OP_LINK_TIMEOUT
+#define IORING_OP_LINK_TIMEOUT 15
+#endif
+#ifndef IORING_OP_SEND
+#define IORING_OP_SEND 26
+#endif
+#ifndef IORING_OP_RECV
+#define IORING_OP_RECV 27
+#endif
+
 #if !defined(__NR_io_uring_setup) || !defined(__NR_io_uring_enter)
 #undef RTMP_HAVE_IO_URING
 #endif
@@ -88,10 +149,12 @@ typedef struct rtmp_uring_req rtmp_uring_req_t;
 typedef struct rtmp_uring rtmp_uring_t;
 typedef struct rtmp_uring_op rtmp_uring_op_t;
 
+/* Explicit 16-byte kernel ABI layout; do not use struct timespec here. */
 struct rtmp_uring_timespec {
 	int64_t tv_sec;
 	int64_t tv_nsec;
 };
+typedef char rtmp_uring_timespec_size_check[(sizeof(struct rtmp_uring_timespec) == 16) ? 1 : -1];
 
 struct rtmp_uring_req {
 	uint64_t id;
@@ -234,8 +297,7 @@ static int rtmp_tcp_io_uring_requested(void)
 		return 0;
 	}
 
-	return strcmp(v, "0") != 0 && strcasecmp(v, "false") != 0 &&
-		strcasecmp(v, "no") != 0 && strcasecmp(v, "off") != 0;
+	return switch_true(v) ? 1 : 0;
 }
 
 #if defined(RTMP_HAVE_IO_URING)
@@ -863,7 +925,7 @@ static int rtmp_uring_submit_op(rtmp_io_tcp_t *io_tcp, rtmp_tcp_conn_t *conn, rt
 		sqe->fd = -1;
 		sqe->addr = (uint64_t)(uintptr_t)&op->ts;
 		sqe->len = 1;
-		sqe->off = 1;
+		sqe->off = 0;
 		rtmp_uring_sqe_flags32(sqe, 0);
 		sqe->user_data = op->treq.id;
 	}
@@ -1279,7 +1341,7 @@ static int rtmp_uring_submit_timeout_op(rtmp_io_tcp_t *io_tcp, rtmp_uring_op_t *
 	sqe->fd = -1;
 	sqe->addr = (uint64_t)(uintptr_t)&op->ts;
 	sqe->len = 1;
-	sqe->off = 1;
+	sqe->off = 0;
 	rtmp_uring_sqe_flags32(sqe, 0);
 	sqe->user_data = op->req.id;
 	__atomic_store_n(ring->sq_tail, tail, __ATOMIC_RELEASE);

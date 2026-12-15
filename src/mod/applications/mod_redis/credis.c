@@ -105,10 +105,15 @@ typedef int credis_socket_t;
 /* Optional Linux io_uring backend for the credis socket send/recv path.
  *
  * Disabled by default.  Set FS_REDIS_IO_URING=1 (or true/yes/on) in the
- * process environment before mod_redis connects to opt in.  When the switch
- * is absent, when the kernel/syscall/io_uring_setup is unavailable (ENOSYS,
- * EPERM, seccomp, old kernel, mmap failure, ...), or on any non-Linux build,
- * credis keeps using the original select()+send()/recv() path unchanged.
+ * process environment before mod_redis connects to opt in.  Toggle parsing is
+ * strict: only 1/true/yes/on and 0/false/no/off (case-insensitive) are
+ * accepted; any other value (including empty) is treated as disabled.  This
+ * env-only switch is the sole precedence source (mod_redis.conf has no
+ * io-uring XML toggle).  When the switch is absent, when the
+ * kernel/syscall/io_uring_setup is unavailable or refuses the operation
+ * (ENOSYS, EPERM/EACCES, seccomp, old kernel, mmap failure, ...), or on any
+ * non-Linux build, credis keeps using the original select()+send()/recv()
+ * path unchanged.
  *
  * Scope: only the self-managed Redis client socket in this file.  The
  * dependency-free credis library does not use libcurl/libdeps internals.
@@ -154,6 +159,22 @@ static int cr_senddata(int fd, unsigned int msecs, char *buf, int size);
 typedef struct io_uring_sqe cr_uring_sqe_t;
 typedef struct io_uring_cqe cr_uring_cqe_t;
 typedef struct io_uring_params cr_uring_params_t;
+
+#ifndef IORING_ENTER_GETEVENTS
+#define IORING_ENTER_GETEVENTS (1U << 0)
+#endif
+#ifndef IORING_FEAT_SINGLE_MMAP
+#define IORING_FEAT_SINGLE_MMAP (1U << 0)
+#endif
+#ifndef IORING_OFF_SQ_RING
+#define IORING_OFF_SQ_RING 0ULL
+#endif
+#ifndef IORING_OFF_CQ_RING
+#define IORING_OFF_CQ_RING 0x8000000ULL
+#endif
+#ifndef IORING_OFF_SQES
+#define IORING_OFF_SQES 0x10000000ULL
+#endif
 
 #define CR_URING_OFF_SQ_RING IORING_OFF_SQ_RING
 #define CR_URING_OFF_CQ_RING IORING_OFF_CQ_RING
@@ -308,13 +329,19 @@ typedef struct _cr_io_uring {
   int leaked;
 } cr_io_uring;
 
+/* Once any ring cannot confirm pending == 0, all future connections skip
+ * io_uring and use the traditional select path.  That bounds intentional
+ * ring/handle leaks to at most the rings already created, instead of leaking
+ * a new ring on every subsequent connect/close cycle. */
+static int cr_uring_globally_disabled = 0;
+
 static int cr_uring_env_enabled(void)
 {
   const char *v = getenv("FS_REDIS_IO_URING");
 
   if (!v || !*v)
     return 0;
-  return !strcmp(v, "1") || !strcasecmp(v, "true") ||
+  return !strcasecmp(v, "1") || !strcasecmp(v, "true") ||
          !strcasecmp(v, "yes") || !strcasecmp(v, "on");
 }
 
@@ -344,6 +371,7 @@ static void cr_uring_poison(cr_io_uring *u, int block_client_io)
 {
   u->active = 0;
   u->leaked = 1;
+  cr_uring_globally_disabled = 1;
   if (block_client_io)
     u->poisoned = 1;
 }
@@ -366,6 +394,7 @@ static int cr_uring_destroy(cr_io_uring *u)
   if (!u)
     return 0;
   if (u->leaked) {
+    cr_uring_globally_disabled = 1;
     DEBUG("leaking io_uring ring with %u pending requests", u->pending);
     return 1;
   }
@@ -418,6 +447,10 @@ static int cr_uring_init(cr_io_uring *u)
 
   memset(u, 0, sizeof(*u));
   u->ring_fd = -1;
+  if (cr_uring_globally_disabled) {
+    errno = EOPNOTSUPP;
+    return -1;
+  }
   memset(&p, 0, sizeof(p));
 
   fd = syscall(__NR_io_uring_setup, 16, &p);
@@ -763,6 +796,12 @@ static int cr_uring_abort(cr_io_uring *u, uint32_t seq, int block_client_io)
   return -1;
 }
 
+static int cr_uring_probe_result_unsupported(int res)
+{
+  return res == -EINVAL || res == -EOPNOTSUPP || res == -ENOSYS ||
+         res == -EPERM || res == -EACCES;
+}
+
 /* Probe the opcodes credis uses before enabling the ring.  On older kernels
  * io_uring may exist while RECV/SEND/TIMEOUT/ASYNC_CANCEL are unsupported
  * (CQE res -EINVAL/-EOPNOTSUPP/-ENOSYS).  Invalid fds return -EBADF and a
@@ -874,7 +913,10 @@ static int cr_uring_probe(cr_io_uring *u)
         if (opid == CR_URING_OPID_CANCEL) {
           if (cqe.res < 0 && cqe.res != -ENOENT)
             unsupported = 1;
-        } else if (cqe.res == -EINVAL || cqe.res == -EOPNOTSUPP || cqe.res == -ENOSYS) {
+        } else if (cr_uring_probe_result_unsupported(cqe.res)) {
+          /* EPERM/EACCES usually means seccomp or io_uring_disabled; treat
+           * them as unsupported so connect falls back cleanly instead of
+           * believing the probe passed. */
           unsupported = 1;
         }
         seen |= (unsigned)bit;
@@ -1702,8 +1744,12 @@ void credis_close(REDIS rhnd)
 #if defined(__linux__)
   if (cr_uring_destroy(&rhnd->uring) != 0) {
     /* A pending kernel request may still reference the socket, the handle
-     * buffer or the ring mappings.  Permanently leak this handle instead of
-     * closing/freeing memory the kernel might still touch. */
+     * buffer or the ring mappings.  Intentionally leak the entire handle
+     * (consistent close policy) instead of closing/freeing memory the kernel
+     * might still touch.  cr_uring_globally_disabled prevents later
+     * connections from creating new rings, so this leak cannot recur on
+     * every close. */
+    cr_uring_globally_disabled = 1;
     DEBUG("credis_close leaking handle with undrained io_uring");
     return;
   }
@@ -1767,7 +1813,7 @@ REDIS credis_connect(const char *host, int port, int timeout)
   rhnd->timeout = timeout;
 
 #if defined(__linux__)
-  if (cr_uring_env_enabled()) {
+  if (cr_uring_env_enabled() && !cr_uring_globally_disabled) {
     if (cr_uring_init(&rhnd->uring) != 0) {
       DEBUG("io_uring unavailable (%s), using select fallback", strerror(errno));
     } else if (cr_uring_probe(&rhnd->uring) != 0) {

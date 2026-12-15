@@ -126,8 +126,9 @@ struct skinny_profile {
 	int auto_restart;
 	int non_blocking;
 	/* Opt-in Linux io_uring for self-managed accept/read/write; enabled by
-	 * profile param "io-uring" or FS_SKINNY_IO_URING=1. Defaults to the
-	 * traditional APR/switch_socket path. */
+	 * profile param "io-uring" or FS_SKINNY_IO_URING (the environment variable,
+	 * when set and non-empty, overrides the XML param and can disable it).
+	 * Defaults to the traditional APR/switch_socket path. */
 	int io_uring;
 	switch_hash_t *soft_key_set_sets_hash;
 	switch_hash_t *device_type_params_hash;

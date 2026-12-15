@@ -65,13 +65,69 @@
 # if __has_include(<linux/io_uring.h>) && __has_include(<sys/syscall.h>)
 #  include <linux/io_uring.h>
 #  include <sys/syscall.h>
-#  if defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter) && \
-	  defined(IORING_ENTER_GETEVENTS) && defined(IORING_FEAT_SINGLE_MMAP) && \
-	  defined(IORING_FEAT_EXT_ARG)
-#   define FS_ES_IO_URING_SUPPORTED 1
+#  define FS_ES_IO_URING_HEADER 1
+# endif
+#endif
+
+#if defined(FS_ES_IO_URING_HEADER)
+/* Older/minimal headers and libc syscall lists may lack some modern UAPI
+ * names. Provide the stable numeric values so header-present builds compile
+ * and fall back at runtime when the kernel rejects an opcode. */
+#if !defined(__NR_io_uring_setup) || !defined(__NR_io_uring_enter)
+# if defined(__x86_64__) || defined(__i386__) || defined(__aarch64__) || \
+	 defined(__powerpc__) || defined(__powerpc64__) || defined(__s390x__) || \
+	 defined(__riscv) || defined(__loongarch__)
+#  ifndef __NR_io_uring_setup
+#   define __NR_io_uring_setup 425
+#  endif
+#  ifndef __NR_io_uring_enter
+#   define __NR_io_uring_enter 426
 #  endif
 # endif
 #endif
+#ifndef IORING_ENTER_GETEVENTS
+#define IORING_ENTER_GETEVENTS (1U << 0)
+#endif
+#ifndef IORING_FEAT_SINGLE_MMAP
+#define IORING_FEAT_SINGLE_MMAP (1U << 0)
+#endif
+#ifndef IORING_OFF_SQ_RING
+#define IORING_OFF_SQ_RING 0ULL
+#endif
+#ifndef IORING_OFF_CQ_RING
+#define IORING_OFF_CQ_RING 0x8000000ULL
+#endif
+#ifndef IORING_OFF_SQES
+#define IORING_OFF_SQES 0x10000000ULL
+#endif
+#ifndef IOSQE_IO_LINK
+#define IOSQE_IO_LINK (1U << 2)
+#endif
+#ifndef IORING_OP_POLL_ADD
+#define IORING_OP_POLL_ADD 6
+#endif
+#ifndef IORING_OP_TIMEOUT
+#define IORING_OP_TIMEOUT 11
+#endif
+#ifndef IORING_OP_ACCEPT
+#define IORING_OP_ACCEPT 13
+#endif
+#ifndef IORING_OP_ASYNC_CANCEL
+#define IORING_OP_ASYNC_CANCEL 14
+#endif
+#ifndef IORING_OP_LINK_TIMEOUT
+#define IORING_OP_LINK_TIMEOUT 15
+#endif
+#ifndef IORING_OP_SEND
+#define IORING_OP_SEND 26
+#endif
+#ifndef IORING_OP_RECV
+#define IORING_OP_RECV 27
+#endif
+#if defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
+# define FS_ES_IO_URING_SUPPORTED 1
+#endif
+#endif /* FS_ES_IO_URING_HEADER */
 #ifndef FS_ES_IO_URING_SUPPORTED
 #define FS_ES_IO_URING_SUPPORTED 0
 #endif
@@ -164,6 +220,8 @@ struct listener {
 	struct es_uring *ring_in;
 	struct es_uring *ring_out;
 	switch_mutex_t *send_mutex;
+	/* Sticky flag: socket had unconfirmed kernel requests or a leaked ring. */
+	uint8_t io_quarantined;
 #endif
 };
 
@@ -234,6 +292,13 @@ typedef struct es_uring_expect {
 	int res;
 } es_uring_expect_t;
 
+typedef struct es_uring_timespec {
+	int64_t tv_sec;
+	int64_t tv_nsec;
+} es_uring_timespec_t;
+
+typedef char es_uring_timespec_size_check[(sizeof(es_uring_timespec_t) == 16) ? 1 : -1];
+
 typedef struct es_uring {
 	int ring_fd;
 	struct io_uring_params params;
@@ -269,8 +334,8 @@ typedef struct es_uring {
 	char *recv_buf;
 	char *pending_send_buf;
 	size_t pending_send_len;
-	struct timespec timeout_ts;
-	struct timespec abort_ts;
+	es_uring_timespec_t timeout_ts;
+	es_uring_timespec_t abort_ts;
 	struct sockaddr_storage accept_ss;
 	socklen_t accept_slen;
 } es_uring_t;
@@ -417,6 +482,13 @@ static unsigned es_uring_pending_sq(es_uring_t *r)
 	return tail - head;
 }
 
+/* The flags union member is aliased by rw_flags across kernel header
+ * versions; avoid depending on newer union member names. */
+static void es_uring_sqe_flags32(struct io_uring_sqe *sqe, uint32_t flags)
+{
+	sqe->rw_flags = (int32_t)flags;
+}
+
 static struct io_uring_sqe *es_uring_prep_sqe(es_uring_t *r, es_uring_op_t op,
 											  es_uring_expect_t *exp, unsigned *tail)
 {
@@ -489,6 +561,13 @@ static int es_uring_pending_count(es_uring_t *r)
 		return 0;
 	}
 	return (int)r->inflight_count + (int)r->aux_pending + (int)r->cancel_count;
+}
+
+/* True while the kernel may still own a request, cancel or timeout that
+ * references this ring's mappings or buffers. */
+static int es_uring_has_unresolved(es_uring_t *r)
+{
+	return es_uring_pending_count(r) > 0;
 }
 
 static void es_uring_clear_inflight(es_uring_t *r, uint64_t ud)
@@ -610,7 +689,7 @@ static int es_uring_abort(es_uring_t *r)
 		sqe->addr = r->inflight_ud[i];
 		/* Default cancel key is user_data; the explicit USERDATA flag is
 		   rejected by older kernels (pre-5.19). */
-		sqe->cancel_flags = 0;
+		es_uring_sqe_flags32(sqe, 0);
 		r->cancel_ud[r->cancel_count] = cancel_exp.ud;
 		r->cancel_target_ud[r->cancel_count] = r->inflight_ud[i];
 		r->cancel_count++;
@@ -624,7 +703,8 @@ static int es_uring_abort(es_uring_t *r)
 			sqe->fd = -1;
 			sqe->addr = (uint64_t)(uintptr_t)&r->abort_ts;
 			sqe->len = 1;
-			sqe->timeout_flags = 0;
+			sqe->off = 0;
+			es_uring_sqe_flags32(sqe, 0);
 			r->aux_ud = timeout_exp.ud;
 			r->aux_pending = 1;
 		}
@@ -742,8 +822,8 @@ static int es_uring_poll_wait(es_uring_t *r, int fd, unsigned events, unsigned t
 	if (!timeout_ms) {
 		timeout_ms = 1;
 	}
-	r->timeout_ts.tv_sec = (long)(timeout_ms / 1000);
-	r->timeout_ts.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
+	r->timeout_ts.tv_sec = (int64_t)(timeout_ms / 1000);
+	r->timeout_ts.tv_nsec = (int64_t)(timeout_ms % 1000) * 1000000LL;
 	tail = __atomic_load_n(r->sq_tail, __ATOMIC_RELAXED);
 
 	sqe = es_uring_prep_sqe(r, ES_URING_OP_POLL, &exp[0], &tail);
@@ -753,7 +833,7 @@ static int es_uring_poll_wait(es_uring_t *r, int fd, unsigned events, unsigned t
 	}
 	sqe->opcode = IORING_OP_POLL_ADD;
 	sqe->fd = fd;
-	sqe->poll32_events = events;
+	es_uring_sqe_flags32(sqe, events);
 	sqe->flags = IOSQE_IO_LINK;
 
 	sqe = es_uring_prep_sqe(r, ES_URING_OP_TIMEOUT, &exp[1], &tail);
@@ -767,7 +847,8 @@ static int es_uring_poll_wait(es_uring_t *r, int fd, unsigned events, unsigned t
 	sqe->fd = -1;
 	sqe->addr = (uint64_t)(uintptr_t)&r->timeout_ts;
 	sqe->len = 1;
-	sqe->timeout_flags = 0;
+	sqe->off = 0;
+	es_uring_sqe_flags32(sqe, 0);
 	es_uring_commit_sq(r, tail);
 
 	ret = es_uring_submit_and_wait(r, exp, 2);
@@ -810,8 +891,8 @@ static int es_uring_accept_wait(es_uring_t *r, int listen_fd, unsigned timeout_m
 	if (!timeout_ms) {
 		timeout_ms = 1;
 	}
-	r->timeout_ts.tv_sec = (long)(timeout_ms / 1000);
-	r->timeout_ts.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
+	r->timeout_ts.tv_sec = (int64_t)(timeout_ms / 1000);
+	r->timeout_ts.tv_nsec = (int64_t)(timeout_ms % 1000) * 1000000LL;
 	memset(&r->accept_ss, 0, sizeof(r->accept_ss));
 	r->accept_slen = sizeof(r->accept_ss);
 	tail = __atomic_load_n(r->sq_tail, __ATOMIC_RELAXED);
@@ -824,11 +905,12 @@ static int es_uring_accept_wait(es_uring_t *r, int listen_fd, unsigned timeout_m
 	sqe->opcode = IORING_OP_ACCEPT;
 	sqe->fd = listen_fd;
 	sqe->addr = (uint64_t)(uintptr_t)&r->accept_ss;
-	sqe->addr2 = (uint64_t)(uintptr_t)&r->accept_slen;
+	/* addr2 aliases off in the SQE header across UAPI versions. */
+	sqe->off = (uint64_t)(uintptr_t)&r->accept_slen;
 #ifdef SOCK_NONBLOCK
-	sqe->accept_flags = SOCK_CLOEXEC | SOCK_NONBLOCK;
+	es_uring_sqe_flags32(sqe, SOCK_CLOEXEC | SOCK_NONBLOCK);
 #else
-	sqe->accept_flags = 0;
+	es_uring_sqe_flags32(sqe, 0);
 #endif
 	sqe->flags = IOSQE_IO_LINK;
 
@@ -844,7 +926,8 @@ static int es_uring_accept_wait(es_uring_t *r, int listen_fd, unsigned timeout_m
 	sqe->fd = -1;
 	sqe->addr = (uint64_t)(uintptr_t)&r->timeout_ts;
 	sqe->len = 1;
-	sqe->timeout_flags = 0;
+	sqe->off = 0;
+	es_uring_sqe_flags32(sqe, 0);
 	es_uring_commit_sq(r, tail);
 
 	ret = es_uring_submit_and_wait(r, exp, 2);
@@ -920,7 +1003,7 @@ static int es_uring_recv(es_uring_t *r, int fd, char *dst, switch_size_t *len)
 	/* MSG_DONTWAIT marks the request REQ_F_NOWAIT in io_uring: an empty
 	   nonblocking socket then completes with -EAGAIN instead of arming an
 	   internal poll, preserving read_packet()'s nonblocking semantics. */
-	sqe->msg_flags = MSG_DONTWAIT;
+	es_uring_sqe_flags32(sqe, MSG_DONTWAIT);
 	es_uring_commit_sq(r, tail);
 
 	ret = es_uring_submit_and_wait(r, &exp, 1);
@@ -941,12 +1024,14 @@ static int es_uring_recv(es_uring_t *r, int fd, char *dst, switch_size_t *len)
 	return exp.res;
 }
 
-static void es_uring_destroy(es_uring_t **ringp)
+/* Returns 1 when unconfirmed kernel requests forced the ring/mappings/fd and
+ * buffers to be intentionally leaked, 0 when everything was released. */
+static int es_uring_destroy(es_uring_t **ringp)
 {
 	es_uring_t *r;
 
 	if (!ringp || !*ringp) {
-		return;
+		return 0;
 	}
 	r = *ringp;
 	*ringp = NULL;
@@ -958,7 +1043,10 @@ static void es_uring_destroy(es_uring_t **ringp)
 		/* Kernel may still reference ring mappings, a cancel SQE or user
 		   buffers. Deliberately leak the ring, its mappings, fd and buffers
 		   rather than unmapping or freeing memory the kernel may still own. */
-		return;
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+						  "event_socket: leaking io_uring ring with %d unconfirmed request(s)\n",
+						  es_uring_pending_count(r));
+		return 1;
 	}
 	if (r->recv_buf) {
 		free(r->recv_buf);
@@ -971,6 +1059,7 @@ static void es_uring_destroy(es_uring_t **ringp)
 	}
 	es_uring_close_unmap(r);
 	free(r);
+	return 0;
 }
 
 /*
@@ -1015,21 +1104,49 @@ static void es_listener_io_init(listener_t *listener)
 static void es_listener_io_destroy(listener_t *listener)
 {
 #if FS_ES_IO_URING_SUPPORTED
+	int leaked = 0;
+
 	if (!listener) {
 		return;
 	}
 	if (listener->send_mutex) {
 		switch_mutex_lock(listener->send_mutex);
-		es_uring_destroy(&listener->ring_out);
+		leaked |= es_uring_destroy(&listener->ring_out);
 		switch_mutex_unlock(listener->send_mutex);
 	} else {
-		es_uring_destroy(&listener->ring_out);
+		leaked |= es_uring_destroy(&listener->ring_out);
 	}
-	es_uring_destroy(&listener->ring_in);
+	leaked |= es_uring_destroy(&listener->ring_in);
+	if (leaked) {
+		listener->io_quarantined = 1;
+	}
 #else
 	(void)listener;
 #endif
 }
+
+#if FS_ES_IO_URING_SUPPORTED
+/* Refuse to mix traditional socket I/O with kernel-owned requests from a
+ * broken/leaked ring. Once quarantined, a listener stays on the safe failure
+ * path for its remaining lifetime rather than racing the kernel. */
+static int es_listener_quarantine_unresolved(listener_t *listener)
+{
+	if (!listener || !prefs.io_uring) {
+		return 0;
+	}
+	if (listener->io_quarantined) {
+		return 1;
+	}
+	if (listener->ring_in && es_uring_has_unresolved(listener->ring_in)) {
+		listener->io_quarantined = 1;
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+						  "event_socket: refusing traditional I/O with %d unconfirmed io_uring request(s)\n",
+						  es_uring_pending_count(listener->ring_in));
+		return 1;
+	}
+	return 0;
+}
+#endif
 
 static switch_status_t es_listener_recv(listener_t *listener, char *buf, switch_size_t *len)
 {
@@ -1044,7 +1161,9 @@ static switch_status_t es_listener_recv(listener_t *listener, char *buf, switch_
 		fd = switch_socket_fd_get(listener->sock);
 		if (fd >= 0) {
 			for (;;) {
-				int ret = es_uring_recv(listener->ring_in, fd, buf, len);
+				int ret;
+				*len = want;
+				ret = es_uring_recv(listener->ring_in, fd, buf, len);
 				if (ret == -EINTR) {
 					continue;
 				}
@@ -1076,6 +1195,10 @@ static switch_status_t es_listener_recv(listener_t *listener, char *buf, switch_
 		} else {
 			listener->ring_in->broken = 1;
 		}
+	}
+	if (es_listener_quarantine_unresolved(listener)) {
+		*len = 0;
+		return SWITCH_STATUS_FALSE;
 	}
 #endif
 	if (!listener || !listener->sock) {
@@ -1173,7 +1296,7 @@ static switch_status_t es_listener_send_uring(listener_t *listener, const char *
 		sqe->len = (uint32_t)chunk;
 		/* MSG_DONTWAIT keeps EAGAIN as a CQE result so we can drive the
 		   POLLOUT wait / shutdown checks explicitly. */
-		sqe->msg_flags = MSG_NOSIGNAL | MSG_DONTWAIT;
+		es_uring_sqe_flags32(sqe, MSG_NOSIGNAL | MSG_DONTWAIT);
 		es_uring_commit_sq(r, tail);
 
 		ret = es_uring_submit_and_wait(r, &exp, 1);
@@ -1280,16 +1403,29 @@ static switch_status_t es_listener_send(listener_t *listener, const char *buf, s
 static void es_listener_poll(listener_t *listener, switch_interval_time_t timeout)
 {
 #if FS_ES_IO_URING_SUPPORTED
-	if (prefs.io_uring && listener && listener->sock && listener->ring_in && !listener->ring_in->broken) {
-		int fd = switch_socket_fd_get(listener->sock);
-		if (fd >= 0) {
-			int revents = 0;
-			unsigned ms = (unsigned)((timeout + 999) / 1000);
-			int ret = es_uring_poll_wait(listener->ring_in, fd, POLLIN, ms ? ms : 1, &revents);
-			if (ret == 0 || ret == 1) {
-				return;
+	if (prefs.io_uring && listener) {
+		if (es_listener_quarantine_unresolved(listener)) {
+			/* Do not run switch_poll() on a descriptor the kernel may still
+			   have queued work against; wait out the slice and let the recv
+			   guard fail this listener cleanly. */
+			switch_sleep(timeout > 0 ? timeout : 1000);
+			return;
+		}
+		if (listener->sock && listener->ring_in && !listener->ring_in->broken) {
+			int fd = switch_socket_fd_get(listener->sock);
+			if (fd >= 0) {
+				int revents = 0;
+				unsigned ms = (unsigned)((timeout + 999) / 1000);
+				int ret = es_uring_poll_wait(listener->ring_in, fd, POLLIN, ms ? ms : 1, &revents);
+				if (ret == 0 || ret == 1) {
+					return;
+				}
+				listener->ring_in->broken = 1;
+				if (es_listener_quarantine_unresolved(listener)) {
+					switch_sleep(timeout > 0 ? timeout : 1000);
+					return;
+				}
 			}
-			listener->ring_in->broken = 1;
 		}
 	}
 #endif
@@ -4135,6 +4271,7 @@ SWITCH_MODULE_RUNTIME_FUNCTION(mod_event_socket_runtime)
 	uint32_t errs = 0;
 #if FS_ES_IO_URING_SUPPORTED
 	es_uring_t *accept_ring = NULL;
+	int accept_unresolved_logged = 0;
 #endif
 
 	if (switch_core_new_memory_pool(&pool) != SWITCH_STATUS_SUCCESS) {
@@ -4231,6 +4368,29 @@ SWITCH_MODULE_RUNTIME_FUNCTION(mod_event_socket_runtime)
 		}
 
 #if FS_ES_IO_URING_SUPPORTED
+		if (prefs.io_uring && accept_ring && es_uring_has_unresolved(accept_ring)) {
+			/* Quarantine the listening socket: a kernel-owned ACCEPT/cancel may
+			   still reference it, so never invoke traditional accept() while
+			   that is unconfirmed. Retry abort/drain in bounded steps. */
+			accept_ring->broken = 1;
+			es_uring_abort(accept_ring);
+			if (es_uring_has_unresolved(accept_ring)) {
+				if (!accept_unresolved_logged) {
+					accept_unresolved_logged = 1;
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+									  "event_socket: accept ring has %d unconfirmed request(s); "
+									  "quarantining listener socket (no traditional accept)\n",
+									  es_uring_pending_count(accept_ring));
+				}
+				switch_core_destroy_memory_pool(&listener_pool);
+				if (++errs > 100) {
+					goto end;
+				}
+				switch_yield(100000);
+				continue;
+			}
+		}
+
 		if (prefs.io_uring && accept_ring && !accept_ring->broken) {
 			int listen_fd = switch_socket_fd_get(listen_list.sock);
 			int ar = listen_fd >= 0 ? es_uring_accept_wait(accept_ring, listen_fd, 200, &uring_peer, &uring_peerlen, &uring_fd) : -EBADF;
@@ -4271,6 +4431,24 @@ SWITCH_MODULE_RUNTIME_FUNCTION(mod_event_socket_runtime)
 #endif
 
 		if (!accepted_via_uring) {
+#if FS_ES_IO_URING_SUPPORTED
+			if (accept_ring && es_uring_has_unresolved(accept_ring)) {
+				accept_ring->broken = 1;
+				if (!accept_unresolved_logged) {
+					accept_unresolved_logged = 1;
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+									  "event_socket: accept ring has %d unconfirmed request(s); "
+									  "quarantining listener socket (no traditional accept)\n",
+									  es_uring_pending_count(accept_ring));
+				}
+				switch_core_destroy_memory_pool(&listener_pool);
+				if (++errs > 100) {
+					goto end;
+				}
+				switch_yield(100000);
+				continue;
+			}
+#endif
 			if (switch_socket_accept(&inbound_socket, listen_list.sock, listener_pool)) {
 				if (prefs.done) {
 					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "Shutting Down\n");
@@ -4371,8 +4549,10 @@ SWITCH_MODULE_RUNTIME_FUNCTION(mod_event_socket_runtime)
   end:
 
 #if FS_ES_IO_URING_SUPPORTED
-	if (accept_ring) {
-		es_uring_destroy(&accept_ring);
+	if (es_uring_destroy(&accept_ring)) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+						  "event_socket: accept ring leaked with unconfirmed kernel requests; "
+						  "listener socket will not be reused\n");
 	}
 #endif
 

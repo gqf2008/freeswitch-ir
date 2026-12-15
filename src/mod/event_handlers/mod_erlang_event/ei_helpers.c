@@ -90,6 +90,11 @@ void ei_link(listener_t *listener, erlang_pid * from, erlang_pid * to)
 		if (uring_rc == 0) {
 			status = switch_socket_send(sock, msgbuf, &send_len);
 		} else if (uring_rc < 0) {
+			/* io_uring aborted with a partial/leaked SEND or unsupported
+			 * state: never replay the full frame through the legacy path on
+			 * the same stream (that would desynchronise Erlang framing).
+			 * Tear the connection down and fail the link operation. */
+			switch_socket_shutdown(sock, SWITCH_SHUTDOWN_READWRITE);
 			status = SWITCH_STATUS_FALSE;
 		}
 	}

@@ -34,6 +34,7 @@
 #if defined(__linux__)
 #include <errno.h>
 #include <poll.h>
+#include <stdint.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -49,10 +50,14 @@
  * Optional Linux io_uring GELF UDP sender.
  *
  * Enabled with <param name="io-uring" value="true"/> in graylog2.conf or
- * FS_GRAYLOG2_IO_URING=1 in the environment (the environment variable wins
- * when set).  Default is off.  If the kernel/headers do not provide io_uring
- * or ring setup fails at runtime, the delivery thread automatically keeps
- * using the traditional connected-UDP switch_socket_send_nonblock path.
+ * FS_GRAYLOG2_IO_URING=1 in the environment.  Toggle parsing is strict: only
+ * 1/true/yes/on and 0/false/no/off (case-insensitive) are accepted; other
+ * values are logged and ignored.  XML sets the base value (default off); a
+ * valid environment value overrides XML, while an invalid or empty
+ * environment value leaves the XML value unchanged.  If the kernel/headers do
+ * not provide io_uring or ring setup fails at runtime, the delivery thread
+ * automatically keeps using the traditional connected-UDP
+ * switch_socket_send_nonblock path.
  */
 #define GRAYLOG2_IO_URING_ENV "FS_GRAYLOG2_IO_URING"
 #if defined(GRAYLOG2_HAVE_LINUX_IO_URING_HEADER)
@@ -137,11 +142,20 @@ typedef struct {
 	unsigned sq_queued;
 } graylog2_uring_t;
 
+/* Explicit 16-byte __kernel_timespec-compatible layout; the C library
+ * timespec type is only 8 bytes on some 32-bit ABIs without time64. */
+struct gl2_uring_timespec {
+	int64_t tv_sec;
+	int64_t tv_nsec;
+};
+typedef char gl2_uring_timespec_size_assert[(sizeof(struct gl2_uring_timespec) == 16) ? 1 : -1];
+
 typedef struct {
 	int in_use;
 	int armed;
 	int cancel_sent;
 	int cancel_failed;
+	unsigned cancel_pending;
 	unsigned retries;
 	uint32_t generation;
 	uint64_t tag;
@@ -153,13 +167,14 @@ typedef struct {
 	graylog2_uring_t ring;
 	graylog2_uring_slot_t slots[GRAYLOG2_URING_MAX_SLOTS];
 	unsigned inflight;
+	unsigned cancel_pending;
 	int sockfd;
 	int ring_failed;
 	int cancelling;
 	int timeout_outstanding;
 	uint64_t timeout_tag;
 	uint64_t next_timeout_gen;
-	struct timespec ts;
+	struct gl2_uring_timespec ts;
 } graylog2_uring_ctx_t;
 
 static void gl2_uring_destroy(graylog2_uring_t *r)
@@ -326,6 +341,7 @@ static void gl2_ctx_release_slot(graylog2_uring_ctx_t *ctx, unsigned idx)
 	slot->armed = 0;
 	slot->cancel_sent = 0;
 	slot->cancel_failed = 0;
+	slot->cancel_pending = 0;
 	slot->retries = 0;
 	slot->tag = 0;
 	slot->in_use = 0;
@@ -360,6 +376,7 @@ static int gl2_ctx_arm_slot(graylog2_uring_ctx_t *ctx, unsigned idx)
 	sqe->user_data = tag;
 	slot->tag = tag;
 	slot->armed = 1;
+	slot->cancel_pending = 0;
 	ctx->inflight++;
 	return 0;
 }
@@ -376,8 +393,8 @@ static int gl2_ctx_arm_timeout(graylog2_uring_ctx_t *ctx, long ms)
 	if (!sqe) {
 		return -1;
 	}
-	ctx->ts.tv_sec = ms / 1000;
-	ctx->ts.tv_nsec = (ms % 1000) * 1000000L;
+	ctx->ts.tv_sec = (int64_t) (ms / 1000);
+	ctx->ts.tv_nsec = (int64_t) (ms % 1000) * 1000000LL;
 	tag = GRAYLOG2_URING_TAG((uint32_t) ++ctx->next_timeout_gen, GRAYLOG2_URING_OP_TIMEOUT, 0);
 	sqe->opcode = GRAYLOG2_IO_OP_TIMEOUT;
 	sqe->fd = -1;
@@ -467,32 +484,32 @@ static int gl2_ctx_reap(graylog2_uring_ctx_t *ctx, int cancelling)
 			if (ctx->timeout_outstanding && tag == ctx->timeout_tag) {
 				ctx->timeout_outstanding = 0;
 				ctx->timeout_tag = 0;
-				if (cancelling || ctx->cancelling) {
-					unsigned i;
-					/* A timeout wake means at least one cancel has not completed yet; retry on next pass. */
-					for (i = 0; i < GRAYLOG2_URING_MAX_SLOTS; i++) {
-						if (ctx->slots[i].in_use && ctx->slots[i].armed) {
-							ctx->slots[i].cancel_sent = 0;
-							ctx->slots[i].cancel_failed = 0;
-						}
-					}
-				}
+				/* Do NOT clear slot cancel_sent here: a timeout wake is not
+				 * proof that an in-flight cancel failed, and re-issuing cancels
+				 * on every 50ms timeout would duplicate requests indefinitely. */
 			}
 			continue;
 		}
 		if (op == GRAYLOG2_URING_OP_CANCEL) {
+			/* Cancel CQEs are kernel-owned requests in their own right and must
+			 * be awaited even when the target SEND CQE already retired the slot. */
+			if (ctx->cancel_pending > 0) {
+				ctx->cancel_pending--;
+			}
 			if (idx < GRAYLOG2_URING_MAX_SLOTS) {
 				slot = &ctx->slots[idx];
-				if (slot->in_use && slot->armed && slot->generation == gen && slot->cancel_sent) {
-					if (cqe.res < 0) {
+				if (slot->in_use && slot->armed && slot->generation == gen && slot->cancel_pending > 0) {
+					slot->cancel_pending--;
+					if (cqe.res < 0 && cqe.res != -ENOENT && cqe.res != -EALREADY && cqe.res != -EINPROGRESS) {
 						slot->cancel_failed = 1;
 						switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG,
 										  "graylog2 io_uring async cancel failed: %s\n",
-										  cqe.res < 0 ? strerror(-cqe.res) : "unknown");
-						/* Leave cancel_sent set so the next timeout wake retries without a hot submit loop. */
+										  strerror(-cqe.res));
 					} else {
 						slot->cancel_failed = 0;
 					}
+					/* Leave cancel_sent set: wait for the target CQE (or teardown
+					 * deadline) rather than duplicating the cancel request. */
 				}
 			}
 			continue;
@@ -531,9 +548,17 @@ static int gl2_ctx_reap(graylog2_uring_ctx_t *ctx, int cancelling)
 			}
 			/* Else leave slot in_use/unarmed; gl2_ctx_flush() re-arms it after CQE consumed. */
 		} else {
+			int unsupported = (cqe.res == -EINVAL || cqe.res == -EOPNOTSUPP ||
+							   cqe.res == -ENOSYS || cqe.res == -EPERM || cqe.res == -EACCES);
+
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "graylog2 io_uring send failed: %s\n",
 							  cqe.res < 0 ? strerror(-cqe.res) : "short send");
 			gl2_ctx_release_slot(ctx, idx);
+			if (unsupported) {
+				/* Retire the ring via the normal drain/quarantine path so
+				 * delivery falls back cleanly instead of retrying forever. */
+				ctx->ring_failed = 1;
+			}
 		}
 	}
 	return processed;
@@ -611,7 +636,7 @@ static int gl2_ctx_cancel_all(graylog2_uring_ctx_t *ctx)
 				break;
 			}
 		}
-		if (!pending_slots && !ctx->timeout_outstanding) {
+		if (!pending_slots && !ctx->timeout_outstanding && ctx->cancel_pending == 0) {
 			break;
 		}
 		if (switch_micro_time_now() >= deadline) {
@@ -620,7 +645,8 @@ static int gl2_ctx_cancel_all(graylog2_uring_ctx_t *ctx)
 
 		for (i = 0; i < GRAYLOG2_URING_MAX_SLOTS; i++) {
 			graylog2_uring_slot_t *slot = &ctx->slots[i];
-			if (slot->in_use && slot->armed && !slot->cancel_sent) {
+			if (slot->in_use && slot->armed && !slot->cancel_sent &&
+				!slot->cancel_pending && !slot->cancel_failed) {
 				struct io_uring_sqe *sqe = gl2_uring_get_sqe(&ctx->ring);
 				if (sqe) {
 					sqe->opcode = GRAYLOG2_IO_OP_ASYNC_CANCEL;
@@ -629,10 +655,12 @@ static int gl2_ctx_cancel_all(graylog2_uring_ctx_t *ctx)
 					sqe->user_data = GRAYLOG2_URING_TAG(slot->generation, GRAYLOG2_URING_OP_CANCEL, i);
 					slot->cancel_sent = 1;
 					slot->cancel_failed = 0;
+					slot->cancel_pending++;
+					ctx->cancel_pending++;
 				}
 			}
 		}
-		if (pending_slots && !ctx->timeout_outstanding) {
+		if ((pending_slots || ctx->cancel_pending) && !ctx->timeout_outstanding) {
 			if (gl2_ctx_arm_timeout(ctx, 50) != 0 && !ctx->ring.sq_queued) {
 				break;
 			}
@@ -650,7 +678,7 @@ static int gl2_ctx_cancel_all(graylog2_uring_ctx_t *ctx)
 	}
 	gl2_ctx_reap(ctx, 1);
 
-	pending = ctx->timeout_outstanding ? 1 : 0;
+	pending = (ctx->timeout_outstanding || ctx->cancel_pending != 0) ? 1 : 0;
 	for (i = 0; i < GRAYLOG2_URING_MAX_SLOTS; i++) {
 		if (ctx->slots[i].in_use) {
 			pending = 1;
@@ -658,6 +686,30 @@ static int gl2_ctx_cancel_all(graylog2_uring_ctx_t *ctx)
 		}
 	}
 	return pending ? -1 : 0;
+}
+
+/* Free a context only after pending == 0 (and cancel_pending == 0) has been
+ * confirmed, so no kernel request can still reference the ring or buffers. */
+static void gl2_ctx_free_drained(graylog2_uring_ctx_t *ctx)
+{
+	unsigned i;
+
+	if (!ctx) {
+		return;
+	}
+	if (ctx->ring.fd >= 0) {
+		gl2_uring_destroy(&ctx->ring);
+	}
+	for (i = 0; i < GRAYLOG2_URING_MAX_SLOTS; i++) {
+		if (ctx->slots[i].buf) {
+			free(ctx->slots[i].buf);
+			ctx->slots[i].buf = NULL;
+		}
+		ctx->slots[i].in_use = 0;
+		ctx->slots[i].cancel_pending = 0;
+	}
+	ctx->cancel_pending = 0;
+	free(ctx);
 }
 #endif /* GRAYLOG2_USE_IO_URING */
 
@@ -754,6 +806,7 @@ static void *SWITCH_THREAD_FUNC deliver_graylog2_thread(switch_thread_t *thread,
 #if defined(GRAYLOG2_USE_IO_URING)
 	graylog2_uring_ctx_t *uring = NULL;
 	int use_uring = 0;
+	int uring_quarantined = 0;
 #endif
 
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "graylog2 delivery thread started\n");
@@ -787,79 +840,111 @@ static void *SWITCH_THREAD_FUNC deliver_graylog2_thread(switch_thread_t *thread,
 		}
 #endif
 #if defined(GRAYLOG2_USE_IO_URING)
-		if (use_uring) {
+		{
 			while (!globals.shutdown) {
-				void *pop = NULL;
-				int free_slot = -1;
-				unsigned i;
-				unsigned long wait_us;
-
-				if (uring->ring_failed) {
-					if (switch_queue_pop_timeout(globals.log_queue, &pop, 50000) == SWITCH_STATUS_SUCCESS && pop) {
-						log = (char *) pop;
-						if (!zstr(log)) {
-							deliver_graylog2_log_legacy(graylog2_sock, log);
+				if (use_uring && uring) {
+					if (uring->ring_failed) {
+						if (!uring_quarantined) {
+							uring_quarantined = 1;
+							/* Do not mix legacy sends on the same UDP socket while
+							 * io_uring SENDs may still be in flight.  Cancel/drain
+							 * first; only if pending == 0 (including cancel CQEs)
+							 * is confirmed may the traditional path take over.
+							 * Otherwise quarantine the ring and drop new logs. */
+							if (gl2_ctx_cancel_all(uring) == 0) {
+								gl2_ctx_free_drained(uring);
+								uring = NULL;
+								use_uring = 0;
+								switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+												  "graylog2 io_uring pending sends drained; falling back to traditional UDP send\n");
+							} else {
+								switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+												  "graylog2 io_uring ring failed with unconfirmed pending sends; quarantining ring and dropping logs instead of mixing legacy sends\n");
+							}
 						}
-						switch_safe_free(log);
+						if (uring_quarantined) {
+							void *pop = NULL;
+							if (switch_queue_pop_timeout(globals.log_queue, &pop, 50000) == SWITCH_STATUS_SUCCESS && pop) {
+								log = (char *) pop;
+								switch_safe_free(log);
+							}
+						}
+						continue;
 					}
-					continue;
-				}
-				gl2_ctx_reap(uring, 0);
-				gl2_ctx_flush(uring);
-				if (uring->ring_failed) {
-					/* Do not reuse or allocate any slot after ring failure. */
-					continue;
-				}
-				for (i = 0; i < GRAYLOG2_URING_MAX_SLOTS; i++) {
-					if (!uring->slots[i].in_use) {
-						free_slot = (int) i;
-						break;
-					}
-				}
-				if (free_slot < 0) {
-					/* All send slots own buffers until their CQEs retire; wait for room. */
-					if (!uring->timeout_outstanding) {
-						if (gl2_ctx_arm_timeout(uring, 50) != 0) {
+					{
+						void *pop = NULL;
+						int free_slot = -1;
+						unsigned i;
+						unsigned long wait_us;
+
+						gl2_ctx_reap(uring, 0);
+						gl2_ctx_flush(uring);
+						if (uring->ring_failed) {
+							/* Recover/quarantine on the next loop iteration. */
+							continue;
+						}
+						for (i = 0; i < GRAYLOG2_URING_MAX_SLOTS; i++) {
+							if (!uring->slots[i].in_use) {
+								free_slot = (int) i;
+								break;
+							}
+						}
+						if (free_slot < 0) {
+							/* All send slots own buffers until their CQEs retire; wait for room. */
+							if (!uring->timeout_outstanding) {
+								if (gl2_ctx_arm_timeout(uring, 50) != 0) {
+									gl2_ctx_flush(uring);
+								}
+							}
+							gl2_ctx_flush(uring);
+							if (uring->ring_failed) {
+								continue;
+							}
+							if (gl2_ctx_wait(uring, 1, IORING_ENTER_GETEVENTS) < 0) {
+								switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "graylog2 io_uring wait failed; cancelling/draining before fallback\n");
+								uring->ring_failed = 1;
+							} else {
+								gl2_ctx_reap(uring, 0);
+							}
+							continue;
+						}
+						wait_us = uring->inflight ? 10000 : 50000;
+						if (switch_queue_pop_timeout(globals.log_queue, &pop, wait_us) == SWITCH_STATUS_SUCCESS && pop) {
+							log = (char *) pop;
+							if (!zstr(log)) {
+								size_t len = 0;
+								char *payload = gl2_prepare_uring_payload(log, &len);
+								if (payload) {
+									graylog2_uring_slot_t *slot = &uring->slots[free_slot];
+									slot->generation++;
+									slot->buf = payload;
+									slot->len = len;
+									slot->retries = 0;
+									slot->armed = 0;
+									slot->cancel_sent = 0;
+									slot->cancel_failed = 0;
+									slot->cancel_pending = 0;
+									slot->tag = 0;
+									slot->in_use = 1;
+								}
+							}
+							switch_safe_free(log);
+						}
+						if (!uring->ring_failed) {
 							gl2_ctx_flush(uring);
 						}
 					}
-					gl2_ctx_flush(uring);
-					if (uring->ring_failed) {
-						continue;
-					}
-					if (gl2_ctx_wait(uring, 1, IORING_ENTER_GETEVENTS) < 0) {
-						switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "graylog2 io_uring wait failed, falling back to traditional UDP send\n");
-						uring->ring_failed = 1;
-					} else {
-						gl2_ctx_reap(uring, 0);
-					}
 					continue;
 				}
-				wait_us = uring->inflight ? 10000 : 50000;
-				if (switch_queue_pop_timeout(globals.log_queue, &pop, wait_us) == SWITCH_STATUS_SUCCESS && pop) {
-					log = (char *) pop;
+				if (switch_queue_pop(globals.log_queue, (void *)&log) == SWITCH_STATUS_SUCCESS) {
 					if (!zstr(log)) {
-						size_t len = 0;
-						char *payload = gl2_prepare_uring_payload(log, &len);
-						if (payload) {
-							graylog2_uring_slot_t *slot = &uring->slots[free_slot];
-							slot->generation++;
-							slot->buf = payload;
-							slot->len = len;
-							slot->retries = 0;
-							slot->armed = 0;
-							slot->tag = 0;
-							slot->in_use = 1;
-						}
+						deliver_graylog2_log_legacy(graylog2_sock, log);
 					}
 					switch_safe_free(log);
 				}
-				if (!uring->ring_failed) {
-					gl2_ctx_flush(uring);
-				}
 			}
-		} else
-#endif
+		}
+#else
 		{
 			while (!globals.shutdown) {
 				if (switch_queue_pop(globals.log_queue, (void *)&log) == SWITCH_STATUS_SUCCESS) {
@@ -870,37 +955,14 @@ static void *SWITCH_THREAD_FUNC deliver_graylog2_thread(switch_thread_t *thread,
 				}
 			}
 		}
+#endif
 	}
 
 #if defined(GRAYLOG2_USE_IO_URING)
 	if (uring) {
-		int safe_to_free = 1;
-
-		if (use_uring) {
-			if (gl2_ctx_cancel_all(uring) != 0) {
-				safe_to_free = 0;
-			}
-		} else if (uring->ring.fd >= 0) {
-			/* Ring was not used (e.g. socket fd extraction failed after init): retain safe cleanup below. */
-			safe_to_free = 1;
-		}
-
-		if (safe_to_free) {
-			/* All armed requests were retired: closing/unmapping and freeing buffers is safe now. */
-			if (uring->ring.fd >= 0) {
-				gl2_uring_destroy(&uring->ring);
-			}
-			{
-				unsigned i;
-				for (i = 0; i < GRAYLOG2_URING_MAX_SLOTS; i++) {
-					if (uring->slots[i].buf) {
-						free(uring->slots[i].buf);
-						uring->slots[i].buf = NULL;
-					}
-					uring->slots[i].in_use = 0;
-				}
-			}
-			free(uring);
+		if (gl2_ctx_cancel_all(uring) == 0) {
+			/* All armed requests and cancel CQEs retired: safe to free. */
+			gl2_ctx_free_drained(uring);
 		} else {
 			/* Incomplete cancel/drain: requests may still reference the ring, timeout and slot buffers.
 			 * Intentionally leak the context, ring mappings, ring fd and slot buffers instead of freeing them. */
@@ -970,6 +1032,26 @@ static switch_status_t mod_graylog2_logger(const switch_log_node_t *node, switch
 	return SWITCH_STATUS_SUCCESS;
 }
 
+/* Strict io-uring toggle parser shared by XML and environment settings.
+ * Returns 1 if value is a recognised true/false token, 0 otherwise. */
+static int gl2_parse_io_uring_toggle(const char *value, int *enabled)
+{
+	if (!value || !*value || !enabled) {
+		return 0;
+	}
+	if (!strcasecmp(value, "1") || !strcasecmp(value, "true") ||
+		!strcasecmp(value, "yes") || !strcasecmp(value, "on")) {
+		*enabled = 1;
+		return 1;
+	}
+	if (!strcasecmp(value, "0") || !strcasecmp(value, "false") ||
+		!strcasecmp(value, "no") || !strcasecmp(value, "off")) {
+		*enabled = 0;
+		return 1;
+	}
+	return 0;
+}
+
 /**
  * Configure module
  */
@@ -1032,8 +1114,13 @@ static switch_status_t do_config(void)
 				globals.send_uncompressed_header = switch_true(value);
 				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "\"%s\" = \"%s\"\n", name, value);
 			} else if (!strcasecmp(name, "io-uring")) {
-				globals.io_uring = switch_true(value) ? 1 : 0;
-				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "\"%s\" = \"%s\"\n", name, value);
+				int enabled = 0;
+				if (gl2_parse_io_uring_toggle(value, &enabled)) {
+					globals.io_uring = enabled;
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "\"%s\" = \"%s\"\n", name, value);
+				} else {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "Invalid io-uring value \"%s\"\n", value);
+				}
 			} else {
 				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "Ignoring unknown param: \"%s\"\n", name);
 			}
@@ -1062,12 +1149,25 @@ static switch_status_t do_config(void)
 	{
 		const char *env = getenv(GRAYLOG2_IO_URING_ENV);
 		if (env && *env) {
-			globals.io_uring = switch_true(env) ? 1 : 0;
+			int enabled = 0;
+			if (gl2_parse_io_uring_toggle(env, &enabled)) {
+				globals.io_uring = enabled;
+			} else {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+								  "Invalid %s value \"%s\", keeping XML/default setting\n",
+								  GRAYLOG2_IO_URING_ENV, env);
+			}
 		}
 	}
+#if defined(GRAYLOG2_USE_IO_URING)
 	if (globals.io_uring) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, "graylog2 io_uring UDP send enabled\n");
 	}
+#else
+	if (globals.io_uring) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "graylog2 io_uring requested but not available on this platform/header set; using traditional UDP send\n");
+	}
+#endif
 	return SWITCH_STATUS_SUCCESS;
 }
 

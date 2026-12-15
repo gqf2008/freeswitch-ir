@@ -19,12 +19,15 @@
     <!--<param name="encoding" value="string"/>-->
     <!-- provide compatability with previous OTP release (use with care) -->
     <!--<param name="compat-rel" value="12"/> -->
-    <!-- Optional Linux io_uring readiness-only fast path (default off; env
-         FS_ERLANG_EVENT_IO_URING=1 overrides this). io_uring is used only for
-         listener/client readability polling, listen/epmd accept readiness, and
-         the raw ei_link control SEND. libei still owns the accept handshake,
-         framing, and all event/log/API/RPC payload sends and receives. Poll or
-         ring errors fall back to the traditional ei loops. -->
+    <!-- Optional Linux io_uring readiness-only fast path (default off).
+         Toggle values are strictly 1/true/yes/on or 0/false/no/off
+         (case-insensitive); invalid values are ignored. This XML value is the
+         base; a valid FS_ERLANG_EVENT_IO_URING environment value overrides
+         it. io_uring is used only for listener/client readability polling,
+         listen/epmd accept readiness, and the raw ei_link control SEND. libei
+         still owns the accept handshake, framing, and all event/log/API/RPC
+         payload sends and receives. Poll or ring errors fall back to the
+         traditional ei loops. -->
     <!--<param name="io-uring" value="true"/>-->
   </settings>
 </configuration>

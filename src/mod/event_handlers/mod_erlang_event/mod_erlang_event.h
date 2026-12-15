@@ -278,7 +278,11 @@ void put_reply_unlock(fetch_reply_t *p, char *uuid_str);
 
 fetch_reply_t *find_fetch_reply(const char *uuid);
 
-/* Optional Linux io_uring raw socket helper (returns 1 handled, 0 fallback, -1 aborted). */
+/* Optional Linux io_uring raw socket helper.  Returns 1 when the frame was
+ * fully handled, 0 when no bytes were emitted and the caller may safely use
+ * the legacy send path, or -1 when the request was partial/aborted or the
+ * ring was leaked; callers must not replay the frame through legacy send and
+ * should terminate the connection. */
 int erlang_io_uring_send_raw(int fd, const char *buf, size_t len);
 void erlang_io_uring_shutdown(void);
 

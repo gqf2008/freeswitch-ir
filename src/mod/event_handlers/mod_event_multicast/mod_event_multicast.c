@@ -38,6 +38,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <stdint.h>
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -55,10 +56,13 @@
  * Optional Linux io_uring socket path for UDP multicast send/receive.
  *
  * Opt in with <param name="io-uring" value="true"/> in event_multicast.conf
- * or FS_EVENT_MULTICAST_IO_URING=1 in the environment (the environment
- * variable wins when set).  Default is off.  If io_uring is unavailable or
- * ring setup fails, sending uses switch_socket_sendto and the runtime loop
- * uses the original nonblocking switch_socket_recv/yield path.
+ * or FS_EVENT_MULTICAST_IO_URING=1 in the environment.  Toggle parsing is
+ * strict: only 1/true/yes/on and 0/false/no/off (case-insensitive) are
+ * accepted; other values are logged and ignored.  XML sets the base value
+ * (default off); a valid environment value overrides XML, while an invalid
+ * or empty environment value leaves the XML value unchanged.  If io_uring is
+ * unavailable or ring setup fails, sending uses switch_socket_sendto and the
+ * runtime loop uses the original nonblocking switch_socket_recv/yield path.
  */
 #define MULTICAST_IO_URING_ENV "FS_EVENT_MULTICAST_IO_URING"
 #if defined(MULTICAST_HAVE_LINUX_IO_URING_HEADER)
@@ -112,11 +116,26 @@ typedef enum {
 #define MC_URING_OP_CANCEL_POLL 6u
 #define MC_URING_OP_CANCEL_RECV 7u
 #define MC_URING_OP_CANCEL_TIMEOUT 8u
+#define MC_URING_OP_CANCEL_SEND 5u
 #define MC_URING_TAG(gen, op, slot) (((uint64_t) (gen) << 32) | ((uint64_t) (op) << 24) | ((uint64_t) (slot) & 0xffffu))
 #define MC_URING_TAG_GEN(tag) ((uint32_t) ((tag) >> 32))
 #define MC_URING_TAG_OP(tag) ((uint32_t) (((tag) >> 24) & 0xffu))
 #define MC_URING_TAG_SLOT(tag) ((uint32_t) ((tag) & 0xffffu))
 #define MC_URING_RECV_SLOTS 2
+/* Bounded waits for synchronous event_handler sends.  The event handler holds
+ * runtime_rwlock across sends, so an unresolved SENDMSG must never block
+ * shutdown indefinitely. */
+#define MC_URING_SEND_RETRY_LIMIT 8u
+#define MC_URING_SEND_BUDGET_US 20000
+#define MC_URING_SEND_CANCEL_US 10000
+
+/* Explicit 16-byte __kernel_timespec-compatible layout; the C library
+ * timespec type is only 8 bytes on some 32-bit ABIs without time64. */
+struct mc_uring_timespec {
+	int64_t tv_sec;
+	int64_t tv_nsec;
+};
+typedef char mc_uring_timespec_size_assert[(sizeof(struct mc_uring_timespec) == 16) ? 1 : -1];
 
 typedef struct {
 	int fd;
@@ -171,7 +190,7 @@ typedef struct {
 	int cancel_pending_timeout;
 	uint64_t timeout_tag;
 	uint32_t timeout_gen;
-	struct timespec ts;
+	struct mc_uring_timespec ts;
 	int cancelling;
 } mc_recv_ctx_t;
 #endif
@@ -347,7 +366,7 @@ static int mc_uring_submit_once(mc_uring_t *r, unsigned min_complete, unsigned f
 	if (to_submit) {
 		__atomic_store_n(r->sq_tail, r->sq_local_tail, __ATOMIC_RELEASE);
 	}
-	if (!to_submit && !min_complete) {
+	if (!to_submit && !min_complete && !(flags & IORING_ENTER_GETEVENTS)) {
 		return 0;
 	}
 	ret = (int) syscall(__NR_io_uring_enter, r->fd, to_submit, min_complete, flags, NULL, 0);
@@ -415,6 +434,38 @@ static int mc_uring_has_cqe(mc_uring_t *r)
 		return 0;
 	}
 	return __atomic_load_n(r->cq_head, __ATOMIC_ACQUIRE) != __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE);
+}
+
+/* Wait up to timeout_ms for a CQE without an unbounded io_uring_enter wait.
+ * Returns 1 when the ring fd is readable, 0 on timeout, -1 on error. */
+static int mc_uring_poll_wait(mc_uring_t *r, int timeout_ms)
+{
+	struct pollfd pfd;
+	int ret;
+
+	if (!r || r->fd < 0) {
+		return -1;
+	}
+	memset(&pfd, 0, sizeof(pfd));
+	pfd.fd = r->fd;
+	pfd.events = POLLIN;
+	do {
+		ret = poll(&pfd, 1, timeout_ms < 0 ? 0 : timeout_ms);
+	} while (ret < 0 && errno == EINTR);
+	if (ret < 0) {
+		return -1;
+	}
+	if (ret == 0) {
+		return 0;
+	}
+	if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+		return -1;
+	}
+	/* Flush any CQ overflow into the mapped ring without blocking. */
+	if (mc_uring_submit_retry(r, 0, IORING_ENTER_GETEVENTS) < 0) {
+		return -1;
+	}
+	return 1;
 }
 
 static int mc_send_ring_poisoned = 0;
@@ -508,14 +559,18 @@ static void mc_build_raw_dst(dst_sockaddr_t *dst)
 
 /*
  * Synchronous io_uring SENDMSG for a single UDP datagram.
- * Returns 1 when io_uring handled the send (success, error or retry exhaustion),
- * 0 when no SQE was submitted and the caller may safely use the legacy path,
- * and -1 when the ring was abandoned and the caller must not retry.
+ * Returns 1 when io_uring handled the send (success, error or dropped after
+ * bounded retry/cancel), 0 when no SQE was outstanding and the caller may
+ * safely use the legacy path, and -1 when the ring was abandoned and the
+ * caller must not fall back for this event.
  *
- * The request (msghdr, iovec, destination and payload copy) is heap-owned and
- * lives until the matching CQE is reaped. On a hard submit/wait failure the
- * ring and request are intentionally leaked, so neither the caller buffer nor
- * stack storage is ever returned while the kernel may still reference it.
+ * SENDMSG is prepared with MSG_DONTWAIT: EAGAIN is a CQE result we handle
+ * with a small bounded backoff/drop budget, so an event_handler holding
+ * runtime_rwlock can never block shutdown indefinitely.  Every wait is
+ * bounded; a timeout issues ASYNC_CANCEL and reaps both the target and the
+ * cancel CQEs.  If the request still cannot be confirmed complete, the ring
+ * and heap request are intentionally leaked instead of being freed while
+ * kernel-owned.
  */
 typedef struct {
 	struct msghdr msg;
@@ -529,8 +584,14 @@ static int mc_send_uring_sendto(mc_send_ctx_t *ctx, int fd, const struct sockadd
 								const char *buf, size_t len)
 {
 	struct io_uring_cqe cqe;
-	uint64_t tag;
+	uint64_t tag = 0;
+	uint64_t cancel_tag = 0;
 	unsigned retries = 0;
+	switch_time_t budget_deadline, wait_deadline;
+	int cancel_sent = 0;
+	int cancel_pending = 0;
+	int got = 0;
+	int res = 0;
 	mc_send_req_t *req;
 	struct io_uring_sqe *sqe;
 
@@ -555,61 +616,125 @@ static int mc_send_uring_sendto(mc_send_ctx_t *ctx, int fd, const struct sockadd
 	req->iov.iov_len = len;
 	memcpy(req->payload, buf, len);
 
-	for (;;) {
-		int res;
+	budget_deadline = switch_micro_time_now() + MC_URING_SEND_BUDGET_US;
 
-		sqe = mc_uring_get_sqe(&ctx->ring);
-		if (!sqe) {
-			if (ctx->ring.sq_queued && mc_uring_submit_retry(&ctx->ring, 0, 0) < 0) {
-				/* Queued SQEs may still reference req: leak it with the ring. */
-				mc_send_ctx_abort_leak(ctx);
-				return -1;
-			}
+	for (;;) {
+		if (!got && !cancel_sent) {
 			sqe = mc_uring_get_sqe(&ctx->ring);
 			if (!sqe) {
-				if (ctx->ring.sq_queued) {
+				if (ctx->ring.sq_queued && mc_uring_submit_retry(&ctx->ring, 0, 0) < 0) {
+					/* Queued SQEs may still reference req: leak it with the ring. */
 					mc_send_ctx_abort_leak(ctx);
 					return -1;
 				}
-				free(req);
-				return 0;
-			}
-		}
-		tag = MC_URING_TAG((uint32_t) ++ctx->serial, MC_URING_OP_SEND, 0);
-		sqe->opcode = MC_IO_OP_SENDMSG;
-		sqe->fd = fd;
-		sqe->addr = (unsigned long) &req->msg;
-		sqe->len = 1;
-		sqe->msg_flags = 0;
-		sqe->user_data = tag;
-		if (mc_uring_submit_retry(&ctx->ring, 0, 0) < 0) {
-			/* SQ tail was published; the kernel may now own the request. */
-			mc_send_ctx_abort_leak(ctx);
-			return -1;
-		}
-		for (;;) {
-			while (mc_uring_reap_one(&ctx->ring, &cqe)) {
-				if (cqe.user_data == tag) {
-					res = cqe.res;
-					goto got_result;
+				sqe = mc_uring_get_sqe(&ctx->ring);
+				if (!sqe) {
+					if (ctx->ring.sq_queued) {
+						mc_send_ctx_abort_leak(ctx);
+						return -1;
+					}
+					free(req);
+					return 0;
 				}
 			}
-			if (mc_uring_wait_complete(&ctx->ring) < 0) {
+			tag = MC_URING_TAG((uint32_t) ++ctx->serial, MC_URING_OP_SEND, 0);
+			sqe->opcode = MC_IO_OP_SENDMSG;
+			sqe->fd = fd;
+			sqe->addr = (unsigned long) &req->msg;
+			sqe->len = 1;
+			sqe->msg_flags = MSG_DONTWAIT;
+			sqe->user_data = tag;
+			if (mc_uring_submit_retry(&ctx->ring, 0, 0) < 0) {
+				/* SQ tail was published; the kernel may now own the request. */
 				mc_send_ctx_abort_leak(ctx);
 				return -1;
 			}
 		}
-	got_result:
+
+		wait_deadline = budget_deadline;
+		if (cancel_sent && switch_micro_time_now() + MC_URING_SEND_CANCEL_US > wait_deadline) {
+			wait_deadline = switch_micro_time_now() + MC_URING_SEND_CANCEL_US;
+		}
+
+		for (;;) {
+			while (mc_uring_reap_one(&ctx->ring, &cqe)) {
+				uint32_t op = MC_URING_TAG_OP(cqe.user_data);
+				if (cqe.user_data == tag) {
+					res = cqe.res;
+					got = 1;
+				} else if (op == MC_URING_OP_CANCEL_SEND && cqe.user_data == cancel_tag) {
+					if (cancel_pending > 0) {
+						cancel_pending--;
+					}
+				}
+			}
+			if (got && cancel_pending == 0) {
+				break;
+			}
+			{
+				switch_time_t now = switch_micro_time_now();
+				int wait_ms;
+				int wrc;
+
+				if (now >= wait_deadline) {
+					if (!got && !cancel_sent) {
+						sqe = mc_uring_get_sqe(&ctx->ring);
+						if (!sqe) {
+							mc_send_ctx_abort_leak(ctx);
+							return -1;
+						}
+						cancel_tag = MC_URING_TAG((uint32_t) ++ctx->serial, MC_URING_OP_CANCEL_SEND, 0);
+						sqe->opcode = MC_IO_OP_ASYNC_CANCEL;
+						sqe->fd = -1;
+						sqe->addr = tag;
+						sqe->user_data = cancel_tag;
+						if (mc_uring_submit_retry(&ctx->ring, 0, 0) < 0) {
+							mc_send_ctx_abort_leak(ctx);
+							return -1;
+						}
+						cancel_sent = 1;
+						cancel_pending++;
+						wait_deadline = switch_micro_time_now() + MC_URING_SEND_CANCEL_US;
+						continue;
+					}
+					/* Request (or its cancel) did not complete within the bound. */
+					mc_send_ctx_abort_leak(ctx);
+					return -1;
+				}
+				wait_ms = (int) ((wait_deadline - now + 999) / 1000);
+				if (wait_ms > 50) {
+					wait_ms = 50;
+				}
+				wrc = mc_uring_poll_wait(&ctx->ring, wait_ms < 1 ? 1 : wait_ms);
+				if (wrc < 0) {
+					mc_send_ctx_abort_leak(ctx);
+					return -1;
+				}
+			}
+		}
+
+		if (cancel_sent) {
+			/* The request was canceled by our bounded wait; drop the datagram. */
+			if (res == -ECANCELED) {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "multicast io_uring send canceled after bounded wait, dropping\n");
+				free(req);
+				return 1;
+			}
+		}
 		if (res == (int) len) {
 			free(req);
 			return 1;
 		}
 		if (res == -EINTR || res == -EAGAIN || res == -EWOULDBLOCK) {
-			if (++retries > 64) {
-				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "multicast io_uring send retry limit reached\n");
+			if (cancel_sent || ++retries > MC_URING_SEND_RETRY_LIMIT || switch_micro_time_now() >= budget_deadline) {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "multicast io_uring send retry limit reached, dropping\n");
 				free(req);
-				return 0;
+				return 1;
 			}
+			/* Bounded backoff before the next nonblocking attempt. */
+			switch_yield(1000);
+			got = 0;
+			res = 0;
 			continue;
 		}
 		if (res > 0) {
@@ -619,7 +744,7 @@ static int mc_send_uring_sendto(mc_send_ctx_t *ctx, int fd, const struct sockadd
 			return 1;
 		}
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "multicast io_uring send failed: %s\n", strerror(-res));
-		if (res == -EINVAL || res == -ENOSYS || res == -EOPNOTSUPP) {
+		if (res == -EINVAL || res == -ENOSYS || res == -EOPNOTSUPP || res == -EPERM) {
 			/* Opcode/feature unsupported on this kernel; no request remains in flight. */
 			ctx->ready = 0;
 			ctx->failed = 1;
@@ -658,6 +783,26 @@ static switch_xml_t open_config_file(const char *file_path, switch_xml_t *cfg, c
 	}
 
 	return xml;
+}
+
+/* Strict io-uring toggle parser shared by XML and environment settings.
+ * Returns 1 if value is a recognised true/false token, 0 otherwise. */
+static int mc_parse_io_uring_toggle(const char *value, int *enabled)
+{
+	if (!value || !*value || !enabled) {
+		return 0;
+	}
+	if (!strcasecmp(value, "1") || !strcasecmp(value, "true") ||
+		!strcasecmp(value, "yes") || !strcasecmp(value, "on")) {
+		*enabled = 1;
+		return 1;
+	}
+	if (!strcasecmp(value, "0") || !strcasecmp(value, "false") ||
+		!strcasecmp(value, "no") || !strcasecmp(value, "off")) {
+		*enabled = 0;
+		return 1;
+	}
+	return 0;
 }
 
 static switch_status_t load_config(switch_xml_t input_cfg)
@@ -717,7 +862,13 @@ static switch_status_t load_config(switch_xml_t input_cfg)
 			} else if (!strcasecmp(var, "loopback")) {
 				globals.loopback = switch_true(val);
 			} else if (!strcasecmp(var, "io-uring")) {
-				globals.io_uring_enabled = switch_true(val) ? 1 : 0;
+				int enabled = 0;
+				if (mc_parse_io_uring_toggle(val, &enabled)) {
+					globals.io_uring_enabled = enabled;
+				} else {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+									  "Invalid io-uring value '%s' specified, keeping default off\n", val);
+				}
 			}
 
 			switch_safe_free(val_no_whitespace);
@@ -769,7 +920,14 @@ static switch_status_t load_config(switch_xml_t input_cfg)
 	{
 		const char *env = getenv(MULTICAST_IO_URING_ENV);
 		if (env && *env) {
-			globals.io_uring_enabled = switch_true(env) ? 1 : 0;
+			int enabled = 0;
+			if (mc_parse_io_uring_toggle(env, &enabled)) {
+				globals.io_uring_enabled = enabled;
+			} else {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+								  "Invalid %s value '%s' specified, keeping XML/default setting\n",
+								  MULTICAST_IO_URING_ENV, env);
+			}
 		}
 	}
 #if defined(MULTICAST_USE_IO_URING)
@@ -1291,6 +1449,11 @@ static void event_handler(switch_event_t *event)
 							/* Send to IPv4 */
 							if (globals.dst_sockaddrs[i].addrtype == IPV4_UNICAST || globals.dst_sockaddrs[i].addrtype == IPV4_MULTICAST) {
 #if defined(MULTICAST_USE_IO_URING)
+								if (globals.io_uring_enabled && globals.send_uring.leaked) {
+									/* A kernel-owned SENDMSG may still emit on this socket;
+									 * drop instead of mixing a legacy send on the same fd. */
+									continue;
+								}
 								if (globals.io_uring_enabled && globals.send_uring.ready && globals.dst_sockaddrs[i].addr_valid) {
 									int rc;
 									switch_mutex_lock(globals.send_mutex);
@@ -1313,6 +1476,10 @@ static void event_handler(switch_event_t *event)
 							if (globals.dst_sockaddrs[i].addrtype == IPV6_UNICAST || globals.dst_sockaddrs[i].addrtype == IPV6_MULTICAST) {
 								switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Sending message to IPv6: %s\n", globals.dst_sockaddrs[i].ipaddr);
 #if defined(MULTICAST_USE_IO_URING)
+								if (globals.io_uring_enabled && globals.send_uring.leaked) {
+									/* Drop while a leaked SENDMSG may still be kernel-owned. */
+									continue;
+								}
 								if (globals.io_uring_enabled && globals.send_uring.ready && globals.dst_sockaddrs[i].addr_valid) {
 									int rc;
 									switch_mutex_lock(globals.send_mutex);
@@ -1559,8 +1726,8 @@ static int mc_recv_arm_timeout(mc_recv_ctx_t *ctx, long ms)
 	if (!sqe) {
 		return -1;
 	}
-	ctx->ts.tv_sec = ms / 1000;
-	ctx->ts.tv_nsec = (ms % 1000) * 1000000L;
+	ctx->ts.tv_sec = (int64_t) (ms / 1000);
+	ctx->ts.tv_nsec = (int64_t) (ms % 1000) * 1000000LL;
 	tag = MC_URING_TAG((uint32_t) ++ctx->timeout_gen, MC_URING_OP_TIMEOUT, 0);
 	sqe->opcode = MC_IO_OP_TIMEOUT;
 	sqe->fd = -1;

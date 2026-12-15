@@ -73,14 +73,16 @@ typedef struct mod_smpp_gateway_s {
 	switch_threadattr_t *thd_attr;
 	switch_mutex_t *conn_mutex;
 	/* Opt-in Linux io_uring for self-managed connect/send/recv; enabled by
-	 * gateway param "io-uring" or FS_SMPP_IO_URING=1. The traditional
-	 * blocking socket path remains the default fallback. */
+	 * gateway param "io-uring" or FS_SMPP_IO_URING (the environment variable,
+	 * when set and non-empty, overrides the XML param and can disable it).
+	 * The traditional blocking socket path remains the default fallback.
+	 * running/io_uring/thread_running are accessed via atomic helpers. */
 	int io_uring;
 	struct mod_smpp_uring *recv_ring;
 	struct mod_smpp_uring *send_ring;
 	switch_mutex_t *io_mutex;
 	switch_mutex_t *send_mutex;
-	volatile int thread_running;
+	int thread_running;
 	switch_memory_pool_t *pool;
 } mod_smpp_gateway_t;
 

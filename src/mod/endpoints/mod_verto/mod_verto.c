@@ -5050,7 +5050,10 @@ static void handle_mcast_sub(verto_profile_t *profile)
 /*
  * Optional Linux io_uring acceleration for the raw, self-managed Verto socket
  * layer.  Disabled by default; opt in with FS_VERTO_IO_URING=1 (or
- * true/yes/on) before starting FreeSWITCH.
+ * true/yes/on, case-insensitive) before starting FreeSWITCH.  Toggle parsing
+ * is strict: only 1/true/yes/on and 0/false/no/off are accepted; other values
+ * disable io_uring.  The environment switch is the only toggle (there is no
+ * verto.conf XML io-uring precedence).
  *
  * Covered here: the profile listener sockets (IORING_OP_ACCEPT) and the
  * multicast subscribe socket (IORING_OP_RECV), plus their per-loop timeout
@@ -5066,16 +5069,16 @@ static void handle_mcast_sub(verto_profile_t *profile)
  * because it is called from arbitrary connection threads; only the profile
  * loop's listener accept and multicast subscribe receive path use io_uring.
  *
- * Fallback: if env is unset, IO_URING_setup/mmap fails (ENOSYS, EPERM,
- * seccomp, old kernel, ...), opcode probe fails, or setup is skipped on
- * non-Linux, runtime() keeps the unchanged switch_wait_socklist()/accept()/
+ * Fallback: if env is unset/invalid, IO_URING_setup/mmap fails (ENOSYS,
+ * EPERM, seccomp, old kernel, ...), opcode probe fails, or setup is skipped
+ * on non-Linux, runtime() keeps the unchanged switch_wait_socklist()/accept()/
  * mcast_socket_recv() loop.  A per-iteration io_uring error closes any
  * accepted fds not yet handed off and attempts to cancel/reap pending
  * requests.  If drain is confirmed (pending == 0), the ring is disabled
  * (active = 0) and the traditional polling loop resumes.  If drain cannot be
- * confirmed, the ring is leaked/quarantined and the profile fails instead of
- * mixing traditional accept/recv with still-pending io_uring requests on the
- * same sockets.
+ * confirmed (including during probe teardown), the ring is leaked/quarantined
+ * and the profile fails instead of mixing traditional accept/recv with
+ * still-pending io_uring requests on the same sockets.
  *
  * Ownership/lifecycle: each profile thread owns its ring.  All request
  * buffers (accepted sockaddrs, probe storage, timeout timespec, multicast
@@ -5106,6 +5109,22 @@ static void handle_mcast_sub(verto_profile_t *profile)
 typedef struct io_uring_sqe verto_uring_sqe_t;
 typedef struct io_uring_cqe verto_uring_cqe_t;
 typedef struct io_uring_params verto_uring_params_t;
+
+#ifndef IORING_ENTER_GETEVENTS
+#define IORING_ENTER_GETEVENTS (1U << 0)
+#endif
+#ifndef IORING_FEAT_SINGLE_MMAP
+#define IORING_FEAT_SINGLE_MMAP (1U << 0)
+#endif
+#ifndef IORING_OFF_SQ_RING
+#define IORING_OFF_SQ_RING 0ULL
+#endif
+#ifndef IORING_OFF_CQ_RING
+#define IORING_OFF_CQ_RING 0x8000000ULL
+#endif
+#ifndef IORING_OFF_SQES
+#define IORING_OFF_SQES 0x10000000ULL
+#endif
 
 #define VERTO_URING_OFF_SQ_RING IORING_OFF_SQ_RING
 #define VERTO_URING_OFF_CQ_RING IORING_OFF_CQ_RING
@@ -5281,7 +5300,13 @@ static int verto_uring_enabled(void)
 {
 	const char *v = getenv("FS_VERTO_IO_URING");
 
-	return v && switch_true(v);
+	if (!v || !*v)
+		return 0;
+	if (!strcasecmp(v, "1") || !strcasecmp(v, "true") ||
+		!strcasecmp(v, "yes") || !strcasecmp(v, "on"))
+		return 1;
+	/* 0/false/no/off and all invalid/ambiguous values leave io_uring off. */
+	return 0;
 }
 
 static uint64_t verto_uring_user_data(uint32_t generation, uint32_t seq, int opid, int slot)
@@ -5314,6 +5339,15 @@ static int verto_uring_cancel_result_fatal(int res)
 	if (res == -ENOENT || res == -EALREADY || res == -EINPROGRESS)
 		return 0;
 	return 1;
+}
+
+/* EPERM/EACCES commonly mean io_uring is blocked by seccomp or sysctl;
+ * treat them like EINVAL/ENOSYS/EOPNOTSUPP so probe and runtime fall back
+ * instead of logging an error on every loop iteration. */
+static int verto_uring_result_unsupported(int res)
+{
+	return res == -EINVAL || res == -EOPNOTSUPP || res == -ENOSYS ||
+		res == -EPERM || res == -EACCES;
 }
 
 static void verto_uring_close_accepts(verto_io_uring_t *u, int limit)
@@ -5931,7 +5965,7 @@ static int verto_uring_probe(verto_io_uring_t *u)
 				if (opid == VERTO_URING_OPID_CANCEL) {
 					if (cqe.res < 0 && cqe.res != -ENOENT)
 						unsupported = 1;
-				} else if (cqe.res == -EINVAL || cqe.res == -EOPNOTSUPP || cqe.res == -ENOSYS) {
+				} else if (verto_uring_result_unsupported(cqe.res)) {
 					unsupported = 1;
 				}
 				seen |= (unsigned)bit;
@@ -6078,6 +6112,8 @@ static int profile_one_loop_uring(verto_profile_t *profile, verto_io_uring_t *u)
 					accepts[slot].res = cqe.res;
 					if (cqe.res >= 0)
 						events++;
+					else if (verto_uring_result_unsupported(cqe.res))
+						goto loop_error;
 				} else if (cqe.res >= 0) {
 					ks_socket_t cfd = (ks_socket_t)cqe.res;
 
@@ -6170,6 +6206,9 @@ static int profile_one_loop_uring(verto_profile_t *profile, verto_io_uring_t *u)
 			handle_mcast_payload(profile, copy_len);
 			events++;
 		} else if (mcast_done && mcast_res != -ECANCELED && mcast_res != -EAGAIN && mcast_res != -EINTR) {
+			if (verto_uring_result_unsupported(mcast_res)) {
+				goto loop_error;
+			}
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "%s MCAST INVALID READ %d\n",
 							  profile->name, mcast_res);
 		}
@@ -6356,15 +6395,21 @@ static void runtime(verto_profile_t *profile)
 							  profile->name, strerror(errno));
 			uring = NULL;
 		} else if (verto_uring_probe(uring) != 0) {
+			int probe_leaked = verto_uring_destroy(uring);
+			uring = NULL;
+			if (probe_leaked) {
+				/* No fallback while a leaked ring may still own pending
+				 * requests: quarantine this profile instead of racing the
+				 * traditional accept/recv loop. */
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+								  "%s io_uring probe teardown could not drain; failing profile instead of falling back with a leaked ring\n",
+								  profile->name);
+				uring_leaked = 1;
+				goto error;
+			}
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
 							  "%s FS_VERTO_IO_URING requested but required io_uring opcodes are unavailable; using traditional poll/accept/mcast path\n",
 							  profile->name);
-			/* If probe could not drain, destroy keeps the ring/buffers
-			 * permanently leaked instead of freeing pending state.  Probe
-			 * requests only use invalid fds and u-owned buffers, so the
-			 * traditional poll/accept/mcast loop remains safe to use. */
-			verto_uring_destroy(uring);
-			uring = NULL;
 		} else {
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
 							  "%s io_uring enabled for raw listener accept and multicast subscribe receive; libks WebSocket/TLS path unchanged\n",

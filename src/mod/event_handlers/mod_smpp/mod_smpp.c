@@ -188,8 +188,8 @@ switch_status_t mod_smpp_do_config()
 						profile = (char *) switch_xml_attr_soft(param, "value");
 					} else if ( ! strncmp(var, "system_type", 11) ) {
 						system_type = (char *) switch_xml_attr_soft(param, "value");
-					} else if ( ! strncmp(var, "io-uring", 8) ) {
-						io_uring = switch_true(switch_xml_attr_soft(param, "value"));
+					} else if ( ! strcasecmp(var, "io-uring") ) {
+						io_uring = switch_true(switch_xml_attr_soft(param, "value")) ? 1 : 0;
 					}
 				}
 			}
@@ -249,18 +249,26 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_smpp_shutdown)
 {
 	switch_hash_index_t *hi;
 	mod_smpp_gateway_t *gateway = NULL;
+	switch_status_t status = SWITCH_STATUS_SUCCESS;
 	/* loop through gateways, and destroy them */
 	/* destroy gateways hash */
 
 	while ((hi = switch_core_hash_first(mod_smpp_globals.gateways))) {
 		switch_core_hash_this(hi, NULL, NULL, (void **)&gateway);
-		mod_smpp_gateway_destroy(&gateway);
+		if (mod_smpp_gateway_destroy(&gateway) != SWITCH_STATUS_SUCCESS) {
+			status = SWITCH_STATUS_NOUNLOAD;
+		}
 		switch_safe_free(hi);
 	}
 
-	switch_core_hash_destroy(&(mod_smpp_globals.gateways));
+	if (status == SWITCH_STATUS_SUCCESS) {
+		switch_core_hash_destroy(&(mod_smpp_globals.gateways));
+	} else {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+				"smpp: gateway reader thread still active; refusing module unload\n");
+	}
 
-	return SWITCH_STATUS_SUCCESS;
+	return status;
 }
 
 /* For Emacs:
