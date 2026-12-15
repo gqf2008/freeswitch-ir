@@ -574,7 +574,7 @@ pub const all = [_]Module{
         .name = "mod_rtmp",
         .category = "endpoints",
         .files = &[_][]const u8{ "src/mod/endpoints/mod_rtmp/mod_rtmp.c", "src/mod/endpoints/mod_rtmp/rtmp_sig.c", "src/mod/endpoints/mod_rtmp/rtmp.c", "src/mod/endpoints/mod_rtmp/rtmp_tcp.c", "src/mod/endpoints/mod_rtmp/rtmp_video.c", "src/mod/endpoints/mod_rtmp/libamf/src/amf0.c", "src/mod/endpoints/mod_rtmp/libamf/src/hash.c", "src/mod/endpoints/mod_rtmp/libamf/src/io.c", "src/mod/endpoints/mod_rtmp/libamf/src/ptrarray.c", "src/mod/endpoints/mod_rtmp/libamf/src/types.c" },
-        .cflags = &[_][]const u8{"-Isrc/mod/endpoints/mod_rtmp/libamf/src"},
+        .cflags = &[_][]const u8{"-Isrc/mod/endpoints/mod_rtmp", "-Isrc/mod/endpoints/mod_rtmp/libamf/src"},
         .ext_libs = &[_][]const u8{},
     },
     .{
