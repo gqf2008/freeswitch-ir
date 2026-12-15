@@ -289,7 +289,7 @@ typedef struct __attribute__((aligned(64))) smp_leg {
 	uint32_t rtp_slot;
 	uint32_t rtcp_slot;
 	int rtcp_fd;
-	uint32_t media_timeout;
+	_Atomic uint32_t media_timeout;
 	uint8_t rtcp_conn_owned;
 	void *uring_rtcp;
 	_Atomic uint64_t activity_ns;
@@ -315,6 +315,8 @@ typedef struct __attribute__((aligned(64))) smp_leg {
 	socklen_t rtcp_peer_addr_len;
 	smp_rtcp_ring_t rtcp_ring;
 	smp_rtcp_tx_t *rtcp_tx;
+	_Atomic uint32_t snap_req;
+	_Atomic uint32_t snap_pub;
 	smp_snapshot_t snap;
 	smp_wake_t *wake;
 } smp_leg_t;
@@ -329,6 +331,7 @@ typedef struct smp_lane {
 	_Atomic int stop;
 	_Atomic int drain;
 	_Atomic uint64_t heartbeat_ns;
+	_Atomic uint32_t stats_req_pending;
 	_Atomic uint64_t coord_token;
 	_Atomic uint32_t coord_owner;
 	smp_mpsc_ring_t key_ring;

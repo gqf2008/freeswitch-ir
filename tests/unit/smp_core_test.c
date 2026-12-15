@@ -12,6 +12,18 @@
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); return 1; } } while (0)
 
+typedef struct { void *leg; _Atomic int stop; int calls; } snap_race_t;
+static void *snap_race_thread(void *arg)
+{
+	snap_race_t *a = arg;
+	switch_rtp_media_plane_snapshot_t snap;
+	while (!atomic_load(&a->stop)) {
+		if (switch_media_plane_leg_snapshot(a->leg, &snap) == SWITCH_STATUS_SUCCESS) a->calls++;
+		sched_yield();
+	}
+	return NULL;
+}
+
 typedef struct { smp_mpsc_ring_t *r; int base; int count; } prod_arg_t;
 typedef struct { smp_rtcp_ring_t *r; int count; int *failed; } rtcp_ring_arg_t;
 static void *rtcp_ring_prod(void *arg)
@@ -839,6 +851,9 @@ int main(void)
 		CHECK(poll(&pfd, 1, 1000) == 1);
 		CHECK(recvfrom(pb, rbuf, sizeof(rbuf), 0, NULL, NULL) == (ssize_t) sizeof(pkt));
 		CHECK(((rbuf[2] << 8) | rbuf[3]) == 201);
+		memset(&sa, 0, sizeof(sa));
+		switch_media_plane_get_pair_snapshot(pair, &sa, NULL);
+		CHECK(sa.valid == 1 && sa.inbound_packets == 1);
 		for (tries = 0; tries < 200; tries++) {
 			memset(&sa, 0, sizeof(sa));
 			switch_media_plane_get_pair_snapshot(pair, &sa, NULL);
@@ -955,9 +970,21 @@ int main(void)
 			CHECK((sa.downgrade_reason & bad_bit) != 0);
 			CHECK((sb.downgrade_reason & bad_bit) != 0);
 		}
-		memset(&sa, 0, sizeof(sa));
-		memset(&sb, 0, sizeof(sb));
-		CHECK(switch_media_plane_remove_pair_ex(pair, &sa, &sb) == SWITCH_STATUS_SUCCESS);
+		{
+			snap_race_t race;
+			pthread_t rth;
+			memset(&race, 0, sizeof(race));
+			race.leg = ha;
+			atomic_init(&race.stop, 0);
+			CHECK(pthread_create(&rth, NULL, snap_race_thread, &race) == 0);
+			usleep(1000);
+			memset(&sa, 0, sizeof(sa));
+			memset(&sb, 0, sizeof(sb));
+			CHECK(switch_media_plane_remove_pair_ex(pair, &sa, &sb) == SWITCH_STATUS_SUCCESS);
+			atomic_store(&race.stop, 1);
+			pthread_join(rth, NULL);
+			CHECK(race.calls > 0);
+		}
 		CHECK(sa.valid == 1 && sb.valid == 1);
 		CHECK(sa.inbound_packets == 2 && sa.inbound_bytes == 2 * sizeof(pkt));
 		CHECK(sb.outbound_packets == 2 && sb.next_seq == 202);
