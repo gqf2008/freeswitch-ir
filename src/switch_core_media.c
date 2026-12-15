@@ -2784,9 +2784,9 @@ static void check_media_timeout_params(switch_core_session_t *session, switch_rt
 		}
 	}
 
-	if (switch_rtp_ready(engine->rtp_session) && engine->media_timeout) {
+	if (switch_rtp_ready(engine->rtp_session)) {
 		switch_rtp_set_media_timeout(engine->rtp_session, engine->media_timeout);
-		if (engine->type == SWITCH_MEDIA_TYPE_AUDIO) {
+		if (engine->media_timeout && engine->type == SWITCH_MEDIA_TYPE_AUDIO) {
 			/* the values are in milliseconds, not in seconds as the deprecated rtp_timeout_sec */
 			engine->max_missed_packets = (engine->read_impl.samples_per_second * engine->media_timeout / 1000) / engine->read_impl.samples_per_packet;
 

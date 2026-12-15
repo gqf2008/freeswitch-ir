@@ -157,6 +157,9 @@ typedef struct smp_snapshot {
 	_Atomic uint32_t ssrc;
 	_Atomic uint32_t next_seq;
 	_Atomic uint32_t last_sent_ts;
+	_Atomic uint32_t last_in_seq;
+	_Atomic uint32_t last_in_seq_valid;
+	_Atomic uint32_t last_in_ts;
 	_Atomic uint64_t inbound_packets;
 	_Atomic uint64_t inbound_bytes;
 	_Atomic uint64_t outbound_packets;
@@ -189,7 +192,7 @@ typedef struct smp_slot_entry {
 	_Atomic int registered_fd;
 } smp_slot_entry_t;
 
-typedef struct smp_leg {
+typedef struct __attribute__((aligned(64))) smp_leg {
 	/* Cache line 0: per-packet header plus inbound hot state (32+32 = 64B). */
 	_Atomic uint32_t state;
 	int sock_fd;
@@ -202,8 +205,7 @@ typedef struct smp_leg {
 	void *uring;
 	/* Lane-local hot state: only the lane thread mutates; published
 	 * periodically.  Inbound fields occupy bytes 32..63 of the first cache
-	 * line and outbound fields occupy bytes 64..103 of the second line, so a
-	 * relayed packet touches one cache line per leg for its hot state. */
+	 * line and outbound/hot metadata occupy bytes 64..127 of the second line. */
 	struct {
 		uint64_t inbound_packets;
 		uint64_t inbound_bytes;
@@ -216,7 +218,11 @@ typedef struct smp_leg {
 		uint32_t next_seq;
 		uint32_t last_sent_ts;
 		uint32_t rtp_since_last_report;
-		uint64_t _pad_tx[3];
+		uint32_t last_activity_valid;
+		uint32_t last_in_seq;
+		uint32_t last_in_seq_valid;
+		uint32_t last_in_ts;
+		uint64_t _pad_tx[1];
 		uint64_t tx_drops;
 		uint64_t rx_drops;
 		uint64_t quiesce_drops;
@@ -240,6 +246,19 @@ typedef struct smp_leg {
 	uint32_t rtp_slot;
 	uint32_t rtcp_slot;
 	int rtcp_fd;
+	uint32_t media_timeout;
+	uint8_t rtcp_conn_owned;
+	void *uring_rtcp;
+	_Atomic uint64_t activity_ns;
+	_Atomic uint32_t activity_valid;
+	uint8_t uring_kinds;
+	uint8_t uring_cancel_issued;
+	uint8_t uring_op_ref;
+	uint8_t uring_rtp_pending;
+	uint8_t uring_rtcp_pending;
+	uint16_t uring_rtp_errors;
+	uint16_t uring_rtcp_errors;
+	uint16_t send_errors;
 	uint64_t generation;
 	uint64_t rtp_token;
 	uint64_t rtcp_token;
@@ -282,6 +301,8 @@ typedef struct smp_lane {
 	void *uring_ctx;
 	_Atomic int add_pending;
 	_Atomic int remove_pending;
+	_Atomic int remove_retry;
+	_Atomic int thread_exited;
 	/* lane-thread-local relay counters; published periodically */
 	uint64_t stat_rx_valid;
 	uint64_t stat_tx_attempt;
@@ -334,6 +355,7 @@ SWITCH_DECLARE(void) smp_leg_configure(smp_leg_t *leg, const struct sockaddr *pe
 									   uint32_t ssrc, uint32_t next_seq, uint32_t last_ts,
 									   uint8_t pt, uint16_t frame_len);
 SWITCH_DECLARE(void) smp_leg_set_rtcp_fd(smp_leg_t *leg, int rtcp_fd);
+SWITCH_DECLARE(void) smp_leg_seed_activity(smp_leg_t *leg, uint64_t last_media_us, uint32_t media_timeout);
 SWITCH_DECLARE(void) smp_leg_set_partner(smp_leg_t *a, smp_leg_t *b);
 SWITCH_DECLARE(void) smp_leg_set_wake(smp_leg_t *leg, smp_wake_t *wake);
 SWITCH_DECLARE(void) smp_leg_publish(smp_leg_t *leg);

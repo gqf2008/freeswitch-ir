@@ -57,6 +57,13 @@ SWITCH_DECLARE(switch_status_t) switch_media_plane_add_pair(const switch_rtp_med
 															uint32_t pair_token,
 															switch_media_plane_pair_t **out_pair);
 SWITCH_DECLARE(void) switch_media_plane_remove_pair(switch_media_plane_pair_t *pair);
+SWITCH_DECLARE(switch_status_t) switch_media_plane_remove_pair_ex(switch_media_plane_pair_t *pair,
+														  switch_rtp_media_plane_snapshot_t *a,
+														  switch_rtp_media_plane_snapshot_t *b);
+SWITCH_DECLARE(void) switch_media_plane_get_pair_snapshot(switch_media_plane_pair_t *pair,
+													   switch_rtp_media_plane_snapshot_t *a,
+													   switch_rtp_media_plane_snapshot_t *b);
+SWITCH_DECLARE(uint64_t) switch_media_plane_now_ns(void);
 SWITCH_DECLARE(uint32_t) switch_media_plane_active_pairs(void);
 
 typedef struct switch_media_plane_totals {

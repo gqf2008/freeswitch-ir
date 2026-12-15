@@ -610,6 +610,7 @@ typedef struct switch_rtp_media_plane_info {
 	uint32_t ssrc;
 	uint32_t seq;
 	uint32_t last_write_ts;
+	uint64_t last_media_us;
 	uint8_t payload_type;
 	uint16_t frame_len;
 	uint32_t media_timeout;
@@ -619,9 +620,61 @@ typedef struct switch_rtp_media_plane_info {
 	int auto_adj_confirmed;
 } switch_rtp_media_plane_info_t;
 
+#define SWITCH_RTP_MEDIA_PLANE_FAULT_SOCKET_FATAL (1u << 4)
+
+#define SWITCH_RTP_MEDIA_PLANE_SESSION_OWNED 0
+#define SWITCH_RTP_MEDIA_PLANE_WAIT_CONTROL  1
+#define SWITCH_RTP_MEDIA_PLANE_LANE_OWNED    2
+#define SWITCH_RTP_MEDIA_PLANE_QUARANTINED  3
+#define SWITCH_RTP_MEDIA_PLANE_DESTROYING   4
+
+#define SWITCH_RTP_MEDIA_PLANE_PENDING_BREAK (1u << 0)
+#define SWITCH_RTP_MEDIA_PLANE_PENDING_KILL  (1u << 1)
+
+typedef struct switch_rtp_media_plane_snapshot {
+	uint32_t valid;
+	uint32_t last_activity_valid;
+	uint32_t last_in_seq;
+	uint32_t last_in_seq_valid;
+	uint32_t last_in_ts;
+	uint64_t last_rx_ns;
+	uint64_t last_tx_ns;
+	uint64_t last_activity_ns;
+	uint32_t ssrc;
+	uint32_t next_seq;
+	uint32_t last_sent_ts;
+	uint64_t inbound_packets;
+	uint64_t inbound_bytes;
+	uint64_t outbound_packets;
+	uint64_t outbound_bytes;
+	uint64_t sr_packet_count_total;
+	uint64_t sr_octet_count_total;
+	uint32_t rtp_since_last_report;
+	uint64_t tx_drops;
+	uint64_t rx_drops;
+	uint64_t quiesce_drops;
+	uint64_t bad_version;
+	uint64_t bad_ccxp;
+	uint64_t bad_pt;
+	uint64_t bad_frame_len;
+	uint64_t source_drops;
+	uint64_t short_drops;
+	uint64_t oversize_drops;
+	uint64_t stale_event_drops;
+	uint64_t rtcp_event_drops;
+	uint64_t input_ssrc_changes;
+	uint32_t downgrade_reason;
+	uint32_t media_timeout;
+} switch_rtp_media_plane_snapshot_t;
+
 SWITCH_DECLARE(void) switch_rtp_set_max_missed_explicit(switch_rtp_t *rtp_session, switch_bool_t explicit_flag);
 SWITCH_DECLARE(switch_bool_t) switch_rtp_media_plane_eligible(switch_rtp_t *rtp_session);
 SWITCH_DECLARE(switch_status_t) switch_rtp_media_plane_export(switch_rtp_t *rtp_session, switch_rtp_media_plane_info_t *info);
+SWITCH_DECLARE(void) switch_rtp_media_plane_import(switch_rtp_t *rtp_session, const switch_rtp_media_plane_snapshot_t *snapshot);
+SWITCH_DECLARE(void) switch_rtp_media_plane_set_state(switch_rtp_t *rtp_session, int state);
+SWITCH_DECLARE(int) switch_rtp_media_plane_get_state(switch_rtp_t *rtp_session);
+SWITCH_DECLARE(uint64_t) switch_rtp_media_plane_reset_ns(switch_rtp_t *rtp_session);
+SWITCH_DECLARE(uint32_t) switch_rtp_media_plane_timeout(switch_rtp_t *rtp_session);
 /*!
   \}
 */
