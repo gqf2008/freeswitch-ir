@@ -44,6 +44,7 @@ typedef struct {
 	_Atomic unsigned long long rx_bad;
 	_Atomic unsigned long long lat_buckets[64];
 	_Atomic unsigned long long lat_samples;
+	_Atomic unsigned long long lat_clipped;
 } shared_t;
 
 typedef struct {
@@ -53,9 +54,11 @@ typedef struct {
 	int epfd;
 	unsigned long long rx;
 	unsigned long long tx;
+	unsigned long long tx_err;
 	unsigned long long events;
 	unsigned long long polls;
 	unsigned long long recvmmsg_calls;
+	unsigned long long sendmmsg_calls;
 	unsigned long long batches_gt1;
 	unsigned long long stale;
 } lane_arg_t;
@@ -78,7 +81,6 @@ static int g_fs_fd[MAX_LEGS];
 static int g_peer_fd[MAX_LEGS];
 static struct sockaddr_in g_peer_addr[MAX_LEGS];
 static shared_t *g_sh;
-static double g_cpu0;
 
 static double mono_sec(void)
 {
@@ -168,7 +170,7 @@ static void *lane_main(void *arg)
 					ssize_t s = sendto(fd, bufs[0], (size_t) n, MSG_DONTWAIT,
 									   (struct sockaddr *) &g_peer_addr[partner],
 									   sizeof(g_peer_addr[partner]));
-					if (s == n) la->tx++; else la->tx++;
+					if (s == n) la->tx++; else la->tx_err++;
 					la->rx++;
 				}
 			} else {
@@ -188,24 +190,33 @@ static void *lane_main(void *arg)
 				la->recvmmsg_calls++;
 				if (got <= 0) continue;
 				if (got > 1) la->batches_gt1++;
-				memset(out_m, 0, sizeof(out_m));
-				for (b = 0; b < got; b++) {
-					if (in_m[b].msg_len < 12) continue;
-					bufs[b][1] = (unsigned char) (bufs[b][1] & 0x80);
-					lseq[gi]++;
-					bufs[b][2] = (unsigned char) ((lseq[gi] >> 8) & 0xff);
-					bufs[b][3] = (unsigned char) (lseq[gi] & 0xff);
-					out_iov[b].iov_base = bufs[b];
-					out_iov[b].iov_len = in_m[b].msg_len;
-					out_m[b].msg_hdr.msg_iov = &out_iov[b];
-					out_m[b].msg_hdr.msg_iovlen = 1;
-					out_m[b].msg_hdr.msg_name = &g_peer_addr[partner];
-					out_m[b].msg_hdr.msg_namelen = sizeof(g_peer_addr[partner]);
-				}
-				if (got > 0) {
-					int sent = sendmmsg(fd, out_m, (unsigned int) got, MSG_DONTWAIT);
-					if (sent > 0) la->tx += (unsigned long long) sent;
-					la->rx += (unsigned long long) got;
+				{
+					int nsend = 0;
+					for (b = 0; b < got; b++) {
+						if (in_m[b].msg_len < 12) continue;
+						bufs[b][1] = (unsigned char) (bufs[b][1] & 0x80);
+						lseq[gi]++;
+						bufs[b][2] = (unsigned char) ((lseq[gi] >> 8) & 0xff);
+						bufs[b][3] = (unsigned char) (lseq[gi] & 0xff);
+						out_iov[nsend].iov_base = bufs[b];
+						out_iov[nsend].iov_len = in_m[b].msg_len;
+						memset(&out_m[nsend], 0, sizeof(out_m[nsend]));
+						out_m[nsend].msg_hdr.msg_iov = &out_iov[nsend];
+						out_m[nsend].msg_hdr.msg_iovlen = 1;
+						out_m[nsend].msg_hdr.msg_name = &g_peer_addr[partner];
+						out_m[nsend].msg_hdr.msg_namelen = sizeof(g_peer_addr[partner]);
+						nsend++;
+					}
+					if (got > 0) {
+						la->rx += (unsigned long long) got;
+						if (nsend > 0) {
+							int sent;
+							la->sendmmsg_calls++;
+							sent = sendmmsg(fd, out_m, (unsigned int) nsend, MSG_DONTWAIT);
+							if (sent > 0) la->tx += (unsigned long long) sent;
+							if (sent < nsend) la->tx_err += (unsigned long long) (nsend - (sent > 0 ? sent : 0));
+						}
+					}
 				}
 			}
 		}
@@ -270,6 +281,8 @@ static int peer_run(int start, int count)
 							while (dus > 1ULL && b < 63) { dus >>= 1; b++; }
 							atomic_fetch_add_explicit(&g_sh->lat_buckets[b], 1, memory_order_relaxed);
 							atomic_fetch_add_explicit(&g_sh->lat_samples, 1, memory_order_relaxed);
+						} else if (nsent > tsent) {
+							atomic_fetch_add_explicit(&g_sh->lat_clipped, 1, memory_order_relaxed);
 						}
 						atomic_fetch_add_explicit(&g_sh->rx_total, 1, memory_order_relaxed);
 					} else if (n >= 12 && (rbuf[0] & 0xc0) == 0x80) {
@@ -329,7 +342,6 @@ int main(int argc, char **argv)
 	double cpu0, cpu1, wall;
 	unsigned long long tx0, rx0, tx1, rx1, bad;
 	int peer_forked = 0;
-	struct rusage r;
 	double la0 = 0.0, la1 = 0.0;
 	double la[1];
 
@@ -417,11 +429,14 @@ int main(int argc, char **argv)
 	{
 		unsigned long long dtx = tx1 - tx0, drx = rx1 - rx0;
 		double c = cpu1 - cpu0;
-		unsigned long long events = 0, polls = 0, rmm = 0, bgt = 0;
+		unsigned long long events = 0, polls = 0, rmm = 0, smm = 0, bgt = 0, ltxerr = 0;
+		unsigned long long lclip;
 		for (l = 0; l < g_cfg.lanes; l++) {
 			events += args[l].events; polls += args[l].polls;
-			rmm += args[l].recvmmsg_calls; bgt += args[l].batches_gt1;
+			rmm += args[l].recvmmsg_calls; smm += args[l].sendmmsg_calls;
+			bgt += args[l].batches_gt1; ltxerr += args[l].tx_err;
 		}
+		lclip = atomic_load_explicit(&g_sh->lat_clipped, memory_order_relaxed);
 		unsigned long long ltot = 0, p50 = 0, p99 = 0, cum = 0;
 		int pb = 0, b50 = 0, b99 = 0;
 		for (i = 0; i < 64; i++) {
@@ -439,15 +454,18 @@ int main(int argc, char **argv)
 			   "\"offered_pps\":%d,\"tx\":%llu,\"rx\":%llu,\"rx_bad\":%llu,"
 			   "\"tx_pps_actual\":%.1f,\"rx_pps_actual\":%.1f,\"cpu_s\":%.4f,\"cores\":%.3f,"
 			   "\"cpu_us_pkt\":%.4f,\"cpu_us_per_offered_pkt\":%.4f,"
-			   "\"events\":%llu,\"polls\":%llu,\"recvmmsg_calls\":%llu,\"batches_gt1\":%llu,"
-			   "\"lat_samples\":%llu,\"p50_bucket_us\":%llu,\"p99_bucket_us\":%llu,"
+			   "\"events_cumulative\":%llu,\"polls_cumulative\":%llu,\"recvmmsg_calls_cumulative\":%llu,"
+			   "\"sendmmsg_calls_cumulative\":%llu,\"batches_gt1_cumulative\":%llu,"
+			   "\"lat_samples\":%llu,\"lat_clipped_over_1s\":%llu,"
+			   "\"p50_lower_bound_bucket_us\":%llu,\"p99_lower_bound_bucket_us\":%llu,"
+			   "\"tx_errors\":%llu,"
 			   "\"loadavg_start\":%.2f,\"loadavg_end\":%.2f}\n",
 			   g_cfg.mode ? "mmsg" : "epoll", g_cfg.legs, g_cfg.lanes, g_cfg.batch, g_cfg.pps,
 			   g_cfg.seconds, g_cfg.legs * g_cfg.pps, dtx, drx, bad,
 			   (double) dtx / wall, (double) drx / wall, c, c / wall,
 			   drx ? c * 1e6 / (double) drx : 0.0,
-			   (double) g_cfg.legs * g_cfg.pps ? c * 1e6 / ((double) g_cfg.legs * g_cfg.pps * wall) : 0.0,
-			   events, polls, rmm, bgt, ltot, p50, p99, la0, la1);
+			   ((double) g_cfg.legs * g_cfg.pps > 0.0) ? c * 1e6 / ((double) g_cfg.legs * g_cfg.pps * wall) : 0.0,
+			   events, polls, rmm, smm, bgt, ltot, lclip, p50, p99, ltxerr + atomic_load_explicit(&g_sh->tx_errors, memory_order_relaxed), la0, la1);
 	}
 	fflush(stdout);
 	_exit(0);

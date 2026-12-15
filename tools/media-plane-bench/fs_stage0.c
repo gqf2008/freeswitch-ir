@@ -42,6 +42,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <dlfcn.h>
+#include "switch_media_plane.h"
 
 #define MAX_CALLS 5000
 #define MAX_LEGS 10000
@@ -59,6 +60,16 @@ typedef struct {
 	unsigned long long ts_jumps;
 	unsigned long long ssrc_changes;
 	unsigned long long payload_mismatch;
+	unsigned long long bad_ccxp;
+	unsigned long long bad_frame_len;
+	unsigned long long source_drops;
+	unsigned long long marker_mismatch;
+	unsigned long long seq_map_mismatch;
+	unsigned long long ts_map_mismatch;
+	unsigned long long ssrc_map_mismatch;
+	unsigned long long pt_map_mismatch;
+	unsigned long long duplicate_packets;
+	unsigned long long out_of_order;
 	unsigned short last_seq;
 	uint32_t last_ts;
 	uint32_t last_ssrc;
@@ -66,13 +77,35 @@ typedef struct {
 } leg_rx_stats_t;
 
 typedef struct {
+	char pad0[64];
+	unsigned long long tx;
+	unsigned long long tx_errors;
+	unsigned long long rx;
+	unsigned long long rx_bad;
+	unsigned long long tx_m;
+	unsigned long long rx_m;
+	unsigned long long lat_samples;
+	unsigned long long lat_clipped;
+	unsigned long long lat_buckets[64];
+	char pad1[64];
+} __attribute__((aligned(64))) worker_stats_t;
+
+typedef struct {
 	volatile int go;
 	volatile int stop_tx;
 	volatile int quit;
+	volatile int measure_epoch;
+	volatile uint32_t trim_start_us;
+	volatile uint32_t trim_len_us;
 	unsigned long long tx_total;
 	unsigned long long tx_errors;
 	unsigned long long rx_total;
 	unsigned long long rx_bad;
+	unsigned long long lat_buckets[64];
+	unsigned long long lat_samples;
+	unsigned long long lat_clipped;
+	/* per-peer-worker cacheline-isolated shards */
+	worker_stats_t wstats[32];
 	unsigned long long rx_per_leg[MAX_LEGS];
 	leg_rx_stats_t leg_stats[MAX_LEGS];
 	struct sockaddr_in fs_addr[MAX_LEGS];
@@ -106,6 +139,7 @@ typedef struct {
 	int pps;
 	int proxy;
 	int ticking;
+	const char *rtcp_mode;
 	const char *json_path;
 	const char *conf_dir;
 } cfg_t;
@@ -114,6 +148,7 @@ static cfg_t g_cfg;
 static call_t g_calls[MAX_CALLS];
 static peer_leg_t g_peer_legs[MAX_LEGS];
 static shared_stats_t *g_shared;
+static int g_worker_idx;
 static int g_have_shared;
 
 /* ------------------------- benchmark endpoint ------------------------- */
@@ -330,7 +365,8 @@ static switch_core_session_t *create_media_session(const char *name, uint16_t pe
 			 "c=IN IP4 127.0.0.1\n"
 			 "t=0 0\n"
 			 "m=audio %u RTP/AVP 0\n"
-			 "a=rtpmap:0 PCMU/8000\n", peer_port);
+			 "a=rtpmap:0 PCMU/8000\n"
+			 "a=ssrc:1234 cname:bench\n", peer_port);
 	if (switch_core_media_prepare_codecs(session, SWITCH_FALSE) != SWITCH_STATUS_SUCCESS) {
 		return NULL;
 	}
@@ -381,6 +417,32 @@ static double mono_sec(void)
 	return (double) ts.tv_sec + (double) ts.tv_nsec / 1e9;
 }
 
+static uint64_t mono_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
+}
+
+static void lat_record(uint32_t tsend_us)
+{
+	uint32_t nsend_us = (uint32_t) (mono_ns() / 1000ULL);
+	uint32_t delta = nsend_us - tsend_us;
+	unsigned long long dus, b = 0;
+	if (delta < 1000000u) {
+		dus = delta;
+		while (dus > 1ULL && b < 63ULL) {
+			dus >>= 1;
+			b++;
+		}
+		__atomic_fetch_add(&g_shared->wstats[g_worker_idx & 31].lat_buckets[b], 1, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&g_shared->wstats[g_worker_idx & 31].lat_samples, 1, __ATOMIC_RELAXED);
+	} else {
+		__atomic_fetch_add(&g_shared->wstats[g_worker_idx & 31].lat_clipped, 1, __ATOMIC_RELAXED);
+	}
+}
+
 static struct pollfd g_child_pfds[MAX_LEGS];
 static unsigned long long g_child_seq[MAX_LEGS];
 static double g_child_next_send[MAX_LEGS];
@@ -411,10 +473,6 @@ static int child_run(int start_idx, int count)
 	for (i = 0; i < count; i++) {
 		int gi = start_idx + i;
 		peer_leg_t *leg = &g_peer_legs[gi];
-		int fl = fcntl(leg->fd, F_GETFL, 0);
-		if (fl >= 0) {
-			fcntl(leg->fd, F_SETFL, fl | O_NONBLOCK);
-		}
 		pfds[i].fd = leg->fd;
 		pfds[i].events = POLLIN;
 		seq[i] = 0;
@@ -450,7 +508,7 @@ static int child_run(int start_idx, int count)
 					continue;
 				}
 				for (;;) {
-					ssize_t n = recv(pfds[i].fd, rbuf, sizeof(rbuf), 0);
+					ssize_t n = recv(pfds[i].fd, rbuf, sizeof(rbuf), MSG_DONTWAIT);
 					if (n <= 0) {
 						break;
 					}
@@ -461,7 +519,7 @@ static int child_run(int start_idx, int count)
 						int j;
 						int mismatch = 0;
 						unsigned char expected = (unsigned char) (0x40 + ((gi ^ 1) & 0x3f));
-						__atomic_fetch_add(&g_shared->rx_total, 1, __ATOMIC_RELAXED);
+						__atomic_fetch_add(&g_shared->wstats[g_worker_idx & 31].rx, 1, __ATOMIC_RELAXED);
 						g_shared->rx_per_leg[gi]++;
 						ls->rx_count++;
 						seq_n = (uint16_t) ((rbuf[2] << 8) | rbuf[3]);
@@ -469,21 +527,49 @@ static int child_run(int start_idx, int count)
 							((uint32_t) rbuf[6] << 8) | (uint32_t) rbuf[7];
 						ssrc = ((uint32_t) rbuf[8] << 24) | ((uint32_t) rbuf[9] << 16) |
 							((uint32_t) rbuf[10] << 8) | (uint32_t) rbuf[11];
+						{
+							uint32_t epmark = 0;
+							uint32_t tsend_us = 0;
+							uint32_t tstart = __atomic_load_n(&g_shared->trim_start_us, __ATOMIC_ACQUIRE);
+							uint32_t tlen = __atomic_load_n(&g_shared->trim_len_us, __ATOMIC_ACQUIRE);
+							if (n >= 20) {
+								memcpy(&epmark, rbuf + 16, 4);
+								memcpy(&tsend_us, rbuf + 12, 4);
+							}
+							if (epmark == 1u && tlen > 0u && (uint32_t) (tsend_us - tstart) < tlen) {
+								__atomic_fetch_add(&g_shared->wstats[g_worker_idx & 31].rx_m, 1, __ATOMIC_RELAXED);
+							}
+						}
+						if ((rbuf[0] & 0x3f) != 0) {
+							ls->bad_ccxp++;
+						}
 						if ((rbuf[1] & 0x7f) != 0) {
 							ls->bad_pt++;
+							ls->pt_map_mismatch++;
+						}
+						if ((rbuf[1] & 0x80) != 0) {
+							ls->marker_mismatch++;
 						}
 						if ((int) n != pkt_len) {
 							ls->bad_len++;
+							ls->bad_frame_len++;
 						}
 						if (ls->has_seq) {
-							if ((uint16_t) (seq_n != (uint16_t) (ls->last_seq + 1))) {
+							int16_t sdiff = (int16_t) (seq_n - ls->last_seq);
+							if (sdiff == 0) {
+								ls->duplicate_packets++;
+							} else if (sdiff != 1) {
 								ls->seq_gaps++;
+								ls->seq_map_mismatch++;
+								if (sdiff < 0) ls->out_of_order++;
 							}
 							if (ts != ls->last_ts + (uint32_t) (uint32_t) samples) {
 								ls->ts_jumps++;
+								ls->ts_map_mismatch++;
 							}
 							if (ssrc != ls->last_ssrc) {
 								ls->ssrc_changes++;
+								ls->ssrc_map_mismatch++;
 							}
 						}
 						ls->last_seq = seq_n;
@@ -491,11 +577,21 @@ static int child_run(int start_idx, int count)
 						ls->last_ssrc = ssrc;
 						ls->has_seq = 1;
 						if ((int) n == pkt_len) {
-							for (j = 12; j < pkt_len; j++) {
-								if (rbuf[j] != expected) {
-									mismatch = 1;
-									break;
-								}
+							uint32_t tsend;
+							uint32_t epmark = 0;
+							uint32_t tstart = __atomic_load_n(&g_shared->trim_start_us, __ATOMIC_ACQUIRE);
+							uint32_t tlen = __atomic_load_n(&g_shared->trim_len_us, __ATOMIC_ACQUIRE);
+							uint64_t pat = 0x0101010101010101ULL * (uint64_t) expected;
+							memcpy(&tsend, rbuf + 12, 4);
+							memcpy(&epmark, rbuf + 16, 4);
+							if (epmark == 1u && tlen > 0u && (uint32_t) (tsend - tstart) < tlen) lat_record(tsend);
+							for (j = 20; j + 8 <= pkt_len; j += 8) {
+								uint64_t v;
+								memcpy(&v, rbuf + j, sizeof(v));
+								if (v != pat) { mismatch = 1; break; }
+							}
+							for (; !mismatch && j < pkt_len; j++) {
+								if (rbuf[j] != expected) mismatch = 1;
 							}
 							if (mismatch) {
 								ls->payload_mismatch++;
@@ -506,7 +602,7 @@ static int child_run(int start_idx, int count)
 						if (n >= 12) {
 							g_shared->leg_stats[gi_bad].bad_ver++;
 						} else {
-							__atomic_fetch_add(&g_shared->rx_bad, 1, __ATOMIC_RELAXED);
+							__atomic_fetch_add(&g_shared->wstats[g_worker_idx & 31].rx_bad, 1, __ATOMIC_RELAXED);
 						}
 					}
 				}
@@ -527,15 +623,32 @@ static int child_run(int start_idx, int count)
 						uint32_t ts32 = htonl((uint32_t) (seq[i] * (uint32_t) samples));
 						uint32_t ssrc32 = htonl(0x10000000u + (uint32_t) gi);
 						ssize_t n;
+						uint32_t tsend = (uint32_t) (mono_ns() / 1000ULL);
+						int ep = __atomic_load_n(&g_shared->measure_epoch, __ATOMIC_ACQUIRE);
+						uint32_t ep32 = (uint32_t) ep;
 						memcpy(p + 2, &s16, 2);
 						memcpy(p + 4, &ts32, 4);
 						memcpy(p + 8, &ssrc32, 4);
-						n = sendto(g_peer_legs[gi].fd, p, (size_t) pkt_len, 0,
-								   (struct sockaddr *) &g_shared->fs_addr[gi], sizeof(g_shared->fs_addr[gi]));
+						memcpy(p + 12, &tsend, 4);
+						memcpy(p + 16, &ep32, 4);
+						{
+							int tries;
+							for (tries = 0; tries < 4; tries++) {
+								n = sendto(g_peer_legs[gi].fd, p, (size_t) pkt_len, 0,
+										   (struct sockaddr *) &g_shared->fs_addr[gi], sizeof(g_shared->fs_addr[gi]));
+								if (n == pkt_len || (errno != EAGAIN && errno != ENOBUFS && errno != EINTR && errno != EPERM)) break;
+							}
+						}
 						if (n == pkt_len) {
-							__atomic_fetch_add(&g_shared->tx_total, 1, __ATOMIC_RELAXED);
+							uint32_t tstart = __atomic_load_n(&g_shared->trim_start_us, __ATOMIC_ACQUIRE);
+							uint32_t tlen = __atomic_load_n(&g_shared->trim_len_us, __ATOMIC_ACQUIRE);
+							__atomic_fetch_add(&g_shared->wstats[g_worker_idx & 31].tx, 1, __ATOMIC_RELAXED);
+							if (ep == 1 && tlen > 0u && (uint32_t) (tsend - tstart) < tlen)
+								__atomic_fetch_add(&g_shared->wstats[g_worker_idx & 31].tx_m, 1, __ATOMIC_RELAXED);
 						} else {
-							__atomic_fetch_add(&g_shared->tx_errors, 1, __ATOMIC_RELAXED);
+							int e = errno;
+							__atomic_fetch_add(&g_shared->wstats[g_worker_idx & 31].tx_errors, 1, __ATOMIC_RELAXED);
+							fprintf(stderr, "fs_stage0: peer send error gi=%d errno=%d\n", gi, e);
 						}
 						seq[i]++;
 						next_send[i] += period;
@@ -576,7 +689,68 @@ static void usage(void)
 {
 	fprintf(stderr,
 			"Usage: fs_stage0 [--cthis] --calls N --mode proxy|normal --timer ticking|notick "
-			"--seconds S --warmup S --idle S --pps P --json FILE --conf DIR [--peer-workers N]\n");
+			"--seconds S --warmup S --idle S --pps P --json FILE --conf DIR [--peer-workers N] [--rtcp off|on]\n");
+}
+
+static unsigned long long peer_stat_sum(int which, int n)
+{
+	unsigned long long v = 0;
+	int i;
+	for (i = 0; i < n && i < 32; i++) {
+		worker_stats_t *ws = &g_shared->wstats[i];
+		switch (which) {
+		case 0: v += __atomic_load_n(&ws->tx, __ATOMIC_RELAXED); break;
+		case 1: v += __atomic_load_n(&ws->tx_errors, __ATOMIC_RELAXED); break;
+		case 2: v += __atomic_load_n(&ws->rx, __ATOMIC_RELAXED); break;
+		case 3: v += __atomic_load_n(&ws->rx_bad, __ATOMIC_RELAXED); break;
+		case 4: v += __atomic_load_n(&ws->lat_samples, __ATOMIC_RELAXED); break;
+		case 5: v += __atomic_load_n(&ws->lat_clipped, __ATOMIC_RELAXED); break;
+		}
+	}
+	return v;
+}
+
+static void peer_lat_snapshot(unsigned long long out[64], int n)
+{
+	int b, w;
+	for (b = 0; b < 64; b++) {
+		unsigned long long v = 0;
+		for (w = 0; w < n && w < 32; w++) v += __atomic_load_n(&g_shared->wstats[w].lat_buckets[b], __ATOMIC_RELAXED);
+		out[b] = v;
+	}
+}
+
+static unsigned long long peer_lat_samples(int n) { return peer_stat_sum(4, n); }
+static unsigned long long peer_lat_clipped(int n) { return peer_stat_sum(5, n); }
+static void sum_fs_rtp_stats(unsigned long long *in, unsigned long long *out)
+{
+	int i;
+	unsigned long long si = 0, so = 0;
+	for (i = 0; i < g_cfg.calls; i++) {
+		switch_core_session_t *ss[2] = { g_calls[i].sa, g_calls[i].sb };
+		int j;
+		for (j = 0; j < 2; j++) {
+			switch_rtp_stats_t *st = switch_core_media_get_stats(ss[j], SWITCH_MEDIA_TYPE_AUDIO, NULL);
+			if (st) {
+				si += st->inbound.packet_count;
+				so += st->outbound.packet_count;
+			}
+		}
+	}
+	*in = si;
+	*out = so;
+}
+
+static unsigned long long peer_m_sum(int which, int n)
+{
+	unsigned long long v = 0;
+	int i;
+	for (i = 0; i < n && i < 32; i++) {
+		worker_stats_t *ws = &g_shared->wstats[i];
+		if (which == 0) v += __atomic_load_n(&ws->tx_m, __ATOMIC_RELAXED);
+		else v += __atomic_load_n(&ws->rx_m, __ATOMIC_RELAXED);
+	}
+	return v;
 }
 
 int main(int argc, char **argv)
@@ -585,8 +759,12 @@ int main(int argc, char **argv)
 	int active = 0;
 	struct rusage r_warm0, r_meas0, r_meas1, r_idle0, r_idle1;
 	unsigned long long tx_warm, rx_warm, tx_meas, rx_meas, rx_idle, tx_idle;
+	unsigned long long fs_in0 = 0, fs_out0 = 0, fs_in1 = 0, fs_out1 = 0;
+	unsigned long long fs_rx_win = 0, fs_tx_attempt_win = 0, fs_tx_success_win = 0, fs_tx_drop_win = 0;
+	switch_media_plane_totals_t lt0, lt1;
 	double cpu_meas, cpu_idle, wall_meas, wall_idle;
 	int path_ok = 1;
+	int oracle_ok = 0;
 	int sessions_created = 0, rtp_ready = 0, pump_legs = 0, proxy_legs = 0;
 	int timer_legs = 0, notimer_flag_legs = 0;
 	uint64_t stats_in = 0, stats_out = 0;
@@ -595,6 +773,12 @@ int main(int argc, char **argv)
 	unsigned long long tx_final, rx_final, bad_final, tx_err_final;
 	unsigned long long o_bad_ver = 0, o_bad_pt = 0, o_bad_len = 0, o_seq_gaps = 0, o_ts_jumps = 0,
 		o_ssrc_changes = 0, o_payload_mismatch = 0;
+	unsigned long long o_bad_ccxp = 0, o_bad_frame_len = 0, o_source_drops = 0, o_marker_mismatch = 0,
+		o_seq_map = 0, o_ts_map = 0, o_ssrc_map = 0, o_pt_map = 0, o_dup = 0, o_ooo = 0;
+	unsigned long long lat_b0[64], lat_b1[64];
+	unsigned long long lat_clipped0 = 0, lat_clipped1 = 0;
+	double lat_p50 = 0.0, lat_p99 = 0.0, lat_p999 = 0.0;
+	unsigned long long lat_meas_samples = 0;
 	pid_t peer_pids[64];
 	int peer_workers = 0;
 	int peer_forked = 0;
@@ -609,6 +793,7 @@ int main(int argc, char **argv)
 	g_cfg.pps = 50;
 	g_cfg.proxy = 0;
 	g_cfg.ticking = 1;
+	g_cfg.rtcp_mode = "off";
 	g_cfg.conf_dir = "tools/media-plane-bench/conf";
 	setbuf(stdout, NULL);
 	setbuf(stderr, NULL);
@@ -632,6 +817,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "--json") && v) { g_cfg.json_path = v; i++; }
 		else if (!strcmp(a, "--conf") && v) { g_cfg.conf_dir = v; i++; }
 		else if (!strcmp(a, "--peer-workers") && v) { peer_workers = atoi(v); i++; }
+		else if (!strcmp(a, "--rtcp") && v) { g_cfg.rtcp_mode = v; i++; }
 		else if (!strcmp(a, "--help")) { usage(); return 0; }
 		else { fprintf(stderr, "unknown arg: %s\n", a); usage(); return 2; }
 	}
@@ -675,7 +861,10 @@ int main(int argc, char **argv)
 		int s1 = (int) ((long) nlegs * (i + 1) / peer_workers);
 		pid_t pid = fork();
 		if (pid == 0) {
-			int rc = child_run(s0, s1 - s0);
+			int rc;
+			g_worker_idx = i;
+			if (getenv("FS_PEER_NICE")) nice(atoi(getenv("FS_PEER_NICE")));
+			rc = child_run(s0, s1 - s0);
 			_exit(rc);
 		}
 		if (pid < 0) {
@@ -733,6 +922,9 @@ int main(int argc, char **argv)
 		goto out;
 	}
 
+	/* Start peer RTP pacing before bridge threads enter their media loops so
+	 * no bridge thread can hit a zero-traffic read timeout during setup. */
+	__atomic_store_n(&g_shared->go, 1, __ATOMIC_RELEASE);
 	for (i = 0; i < g_cfg.calls; i++) {
 		pthread_attr_t attr;
 		pthread_attr_init(&attr);
@@ -806,7 +998,7 @@ int main(int argc, char **argv)
 	/* wait for traffic to start */
 	{
 		double deadline = mono_sec() + 5.0;
-		while (mono_sec() < deadline && __atomic_load_n(&g_shared->tx_total, __ATOMIC_RELAXED) == 0) {
+		while (mono_sec() < deadline && peer_stat_sum(0, peer_forked) == 0) {
 			usleep(1000);
 		}
 	}
@@ -814,26 +1006,111 @@ int main(int argc, char **argv)
 		usleep((useconds_t) g_cfg.warmup_secs * 1000000);
 	}
 
+	memset(&lt0, 0, sizeof(lt0));
+	memset(&lt1, 0, sizeof(lt1));
+	(void) r_meas0;
+	/* Measurement window with 10ms trim at both ends: trim_start_us marks the
+	 * first packet send time included in tx/rx/latency counters, epoch 1
+	 * separates the window from warmup/idle, and stop_tx + drain makes the loss
+	 * denominator exact even when queue depth is changing. */
+	{
+		uint64_t t0_ns = mono_ns();
+		uint32_t tlen = (uint32_t) ((uint64_t) g_cfg.measure_secs * 1000000ULL > 20000ULL ?
+									(uint64_t) g_cfg.measure_secs * 1000000ULL - 20000ULL : 0ULL);
+		__atomic_store_n(&g_shared->trim_len_us, tlen, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_shared->trim_start_us, (uint32_t) (t0_ns / 1000ULL + 10000ULL), __ATOMIC_RELEASE);
+		__atomic_store_n(&g_shared->measure_epoch, 1, __ATOMIC_RELEASE);
+		usleep(10000);
+	}
+	if (g_cfg.proxy) {
+		switch_media_plane_get_totals(&lt0);
+	}
+	sum_fs_rtp_stats(&fs_in0, &fs_out0);
 	getrusage(RUSAGE_SELF, &r_warm0);
-	tx_warm = __atomic_load_n(&g_shared->tx_total, __ATOMIC_RELAXED);
-	rx_warm = __atomic_load_n(&g_shared->rx_total, __ATOMIC_RELAXED);
+	{
+		int li;
+		peer_lat_snapshot(lat_b0, peer_forked);
+		lat_clipped0 = peer_lat_clipped(peer_forked);
+	}
 	{
 		double w0 = mono_sec();
-		usleep((useconds_t) g_cfg.measure_secs * 1000000);
+		useconds_t body_us = (useconds_t) ((uint64_t) g_cfg.measure_secs * 1000000ULL > 20000ULL ?
+										  (uint64_t) g_cfg.measure_secs * 1000000ULL - 20000ULL : 0ULL);
+		usleep(body_us);
 		wall_meas = mono_sec() - w0;
 	}
 	getrusage(RUSAGE_SELF, &r_meas1);
-	tx_meas = __atomic_load_n(&g_shared->tx_total, __ATOMIC_RELAXED);
-	rx_meas = __atomic_load_n(&g_shared->rx_total, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_shared->measure_epoch, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_shared->stop_tx, 1, __ATOMIC_RELEASE);
 	cpu_meas = proc_cpu_sec(&r_meas1) - proc_cpu_sec(&r_warm0);
 	maxrss_kb = r_meas1.ru_maxrss;
 #ifdef __APPLE__
 	maxrss_kb /= 1024;
 #endif
-	/* snapshot before stop? r_meas0 needed; use r_warm0 as baseline; */
-	(void) r_meas0;
-
-	__atomic_store_n(&g_shared->stop_tx, 1, __ATOMIC_RELEASE);
+	{
+		unsigned long long last = peer_m_sum(1, peer_forked);
+		double d0 = mono_sec();
+		int stable = 0;
+		while (mono_sec() - d0 < 2.0) {
+			unsigned long long cur;
+			usleep(10000);
+			cur = peer_m_sum(1, peer_forked);
+			if (cur == last) {
+				if (++stable >= 5) break;
+			} else {
+				stable = 0;
+				last = cur;
+			}
+		}
+	}
+	tx_warm = 0;
+	rx_warm = 0;
+	tx_meas = peer_m_sum(0, peer_forked);
+	rx_meas = peer_m_sum(1, peer_forked);
+	if (g_cfg.proxy) {
+		switch_media_plane_get_totals(&lt1);
+	}
+	sum_fs_rtp_stats(&fs_in1, &fs_out1);
+	{
+		unsigned long long lrx = lt1.rx_rtp_valid >= lt0.rx_rtp_valid ? lt1.rx_rtp_valid - lt0.rx_rtp_valid : 0;
+		unsigned long long lta = lt1.tx_rtp_attempt >= lt0.tx_rtp_attempt ? lt1.tx_rtp_attempt - lt0.tx_rtp_attempt : 0;
+		unsigned long long lts = lt1.tx_rtp_success >= lt0.tx_rtp_success ? lt1.tx_rtp_success - lt0.tx_rtp_success : 0;
+		unsigned long long ltd = lt1.tx_rtp_drop >= lt0.tx_rtp_drop ? lt1.tx_rtp_drop - lt0.tx_rtp_drop : 0;
+		if (g_cfg.proxy && switch_media_plane_enabled() && (lta || lts || lrx)) {
+			fs_rx_win = lrx;
+			fs_tx_attempt_win = lta;
+			fs_tx_success_win = lts;
+			fs_tx_drop_win = ltd;
+		} else {
+			fs_rx_win = fs_in1 >= fs_in0 ? fs_in1 - fs_in0 : 0;
+			fs_tx_attempt_win = fs_out1 >= fs_out0 ? fs_out1 - fs_out0 : 0;
+			fs_tx_success_win = fs_tx_attempt_win;
+			fs_tx_drop_win = 0;
+		}
+	}
+	{
+		int li;
+		unsigned long long ltot = 0, cum = 0;
+		{
+			unsigned long long lat_now[64];
+			peer_lat_snapshot(lat_now, peer_forked);
+			for (li = 0; li < 64; li++) {
+				lat_b1[li] = lat_now[li] - lat_b0[li];
+				ltot += lat_b1[li];
+			}
+		}
+		lat_meas_samples = ltot;
+		lat_clipped1 = peer_lat_clipped(peer_forked) - lat_clipped0;
+		if (ltot > 0) {
+			int g50 = 0, g99 = 0, g999 = 0;
+			for (li = 0; li < 64; li++) {
+				cum += lat_b1[li];
+				if (!g50 && cum * 100 >= ltot * 50) { lat_p50 = (double) (1ULL << li); g50 = 1; }
+				if (!g99 && cum * 100 >= ltot * 99) { lat_p99 = (double) (1ULL << li); g99 = 1; }
+				if (!g999 && cum * 1000 >= ltot * 999) { lat_p999 = (double) (1ULL << li); g999 = 1; }
+			}
+		}
+	}
 	usleep(100000);
 	getrusage(RUSAGE_SELF, &r_idle0);
 	{
@@ -843,8 +1120,8 @@ int main(int argc, char **argv)
 	}
 	getrusage(RUSAGE_SELF, &r_idle1);
 	cpu_idle = proc_cpu_sec(&r_idle1) - proc_cpu_sec(&r_idle0);
-	tx_idle = __atomic_load_n(&g_shared->tx_total, __ATOMIC_RELAXED);
-	rx_idle = __atomic_load_n(&g_shared->rx_total, __ATOMIC_RELAXED);
+	tx_idle = peer_stat_sum(0, peer_forked);
+	rx_idle = peer_stat_sum(2, peer_forked);
 	__atomic_store_n(&g_shared->quit, 1, __ATOMIC_RELEASE);
 	for (i = 0; i < peer_forked; i++) {
 		struct rusage r_child;
@@ -860,10 +1137,10 @@ int main(int argc, char **argv)
 		}
 	}
 
-	tx_final = __atomic_load_n(&g_shared->tx_total, __ATOMIC_RELAXED);
-	rx_final = __atomic_load_n(&g_shared->rx_total, __ATOMIC_RELAXED);
-	bad_final = __atomic_load_n(&g_shared->rx_bad, __ATOMIC_RELAXED);
-	tx_err_final = __atomic_load_n(&g_shared->tx_errors, __ATOMIC_RELAXED);
+	tx_final = peer_stat_sum(0, peer_forked);
+	rx_final = peer_stat_sum(2, peer_forked);
+	bad_final = peer_stat_sum(3, peer_forked);
+	tx_err_final = peer_stat_sum(1, peer_forked);
 
 	for (i = 0; i < nlegs; i++) {
 		double r = (double) g_shared->rx_per_leg[i];
@@ -893,9 +1170,29 @@ int main(int argc, char **argv)
 		o_ts_jumps += ls->ts_jumps;
 		o_ssrc_changes += ls->ssrc_changes;
 		o_payload_mismatch += ls->payload_mismatch;
+		o_bad_ccxp += ls->bad_ccxp;
+		o_bad_frame_len += ls->bad_frame_len;
+		o_source_drops += ls->source_drops;
+		o_marker_mismatch += ls->marker_mismatch;
+		o_seq_map += ls->seq_map_mismatch;
+		o_ts_map += ls->ts_map_mismatch;
+		o_ssrc_map += ls->ssrc_map_mismatch;
+		o_pt_map += ls->pt_map_mismatch;
+		o_dup += ls->duplicate_packets;
+		o_ooo += ls->out_of_order;
 	}
+	oracle_ok = (o_bad_ver == 0 && o_bad_pt == 0 && o_bad_len == 0 && o_bad_ccxp == 0 &&
+		o_bad_frame_len == 0 && o_source_drops == 0 && o_marker_mismatch == 0 &&
+		o_seq_gaps == 0 && o_ts_jumps == 0 && o_ssrc_changes == 0 && o_payload_mismatch == 0 &&
+		o_seq_map == 0 && o_ts_map == 0 && o_ssrc_map == 0 && o_pt_map == 0 &&
+		o_dup == 0 && o_ooo == 0 &&
+		(g_cfg.proxy || !g_cfg.ticking ? (o_ts_jumps == 0) : 1));
 	if (!stats_in || !stats_out || legs_forwarded != nlegs || rx_meas <= rx_warm || tx_meas <= tx_warm ||
-		o_bad_ver != 0 || o_bad_pt != 0 || o_bad_len != 0) {
+		!oracle_ok || tx_err_final != 0) {
+		path_ok = 0;
+	}
+	if (switch_media_plane_enabled() && g_cfg.proxy &&
+		switch_media_plane_active_pairs() != (uint32_t) g_cfg.calls) {
 		path_ok = 0;
 	}
 	if (g_cfg.proxy == 0) {
@@ -928,8 +1225,11 @@ int main(int argc, char **argv)
 		}
 		fprintf(out,
 				"{\n"
+				"  \"schema_version\": 1,\n"
 				"  \"mode\": \"%s\",\n"
 				"  \"timer\": \"%s\",\n"
+				"  \"rtcp_mode\": \"%s\",\n"
+				"  \"rtcp_packets_tx\": %llu,\n"
 				"  \"calls\": %d,\n"
 				"  \"legs\": %d,\n"
 				"  \"pps_per_leg\": %d,\n"
@@ -937,15 +1237,28 @@ int main(int argc, char **argv)
 				"  \"seconds\": %d,\n"
 				"  \"warmup_seconds\": %d,\n"
 				"  \"idle_seconds\": %d,\n"
+				"  \"offered_pps\": %d,\n"
 				"  \"wall_measure_s\": %.6f,\n"
 				"  \"wall_idle_s\": %.6f,\n"
 				"  \"cpu_measure_s\": %.6f,\n"
 				"  \"cpu_idle_s\": %.6f,\n"
 				"  \"tx_packets\": %llu,\n"
 				"  \"rx_packets\": %llu,\n"
+				"  \"fs_rx_rtp_valid\": %llu,\n"
+				"  \"fs_tx_rtp_attempt\": %llu,\n"
+				"  \"fs_tx_rtp_success\": %llu,\n"
+				"  \"fs_tx_rtp_drop\": %llu,\n"
+				"  \"lane_rx_rtp_valid_total\": %llu,\n"
+				"  \"lane_tx_rtp_attempt_total\": %llu,\n"
+				"  \"lane_tx_rtp_success_total\": %llu,\n"
+				"  \"lane_tx_rtp_drop_total\": %llu,\n"
+				"  \"peer_tx_rtp\": %llu,\n"
+				"  \"peer_rx_forwarded_valid\": %llu,\n"
 				"  \"tx_pps_actual\": %.3f,\n"
 				"  \"rx_pps_actual\": %.3f,\n"
 				"  \"cpu_us_per_rx_pkt\": %.4f,\n"
+				"  \"cpu_us_per_peer_forwarded_pkt\": %.4f,\n"
+				"  \"cpu_us_per_fs_rx_valid_pkt\": %.4f,\n"
 				"  \"cpu_us_per_processed_pkt\": %.4f,\n"
 				"  \"cores_used\": %.6f,\n"
 				"  \"core_percent_per_leg\": %.6f,\n"
@@ -954,10 +1267,17 @@ int main(int argc, char **argv)
 				"  \"loadavg1_start\": %.2f,\n"
 				"  \"loadavg1_end\": %.2f,\n"
 				"  \"fs_maxrss_kb\": %ld,\n"
+				"  \"rss_peak_kb\": %ld,\n"
+				"  \"rss_per_leg_kb\": %.3f,\n"
 				"  \"peer_cpu_s\": %.4f,\n"
 				"  \"ctx_vol\": %ld,\n"
 				"  \"ctx_invol\": %ld,\n"
 				"  \"ctx_per_rx_pkt\": %.4f,\n"
+				"  \"latency_us\": {\"p50\": %.1f, \"p99\": %.1f, \"p999\": %.1f},\n"
+				"  \"lat_samples\": %llu,\n"
+				"  \"lat_clipped_over_1s\": %llu,\n"
+				"  \"syscalls\": {\"note\": \"not exposed by stage0 harness\"},\n"
+				"  \"drops\": {\"tx_packets\": %llu, \"rx_packets\": %llu, \"delta\": %lld},\n"
 				"  \"path_proof\": {\n"
 				"    \"ok\": %s,\n"
 				"    \"sessions\": %d,\n"
@@ -973,7 +1293,9 @@ int main(int argc, char **argv)
 				"    \"peer_rx_bad\": %llu,\n"
 				"    \"peer_tx_errors\": %llu,\n"
 				"    \"rtp_stats_in_packets\": %llu,\n"
-				"    \"rtp_stats_out_packets\": %llu\n"
+				"    \"rtp_stats_out_packets\": %llu,\n"
+				"    \"lane_pairs\": %u,\n"
+				"    \"dataplane_enabled\": %d\n"
 				"  },\n"
 				"  \"oracle\": {\n"
 				"    \"ok\": %s,\n"
@@ -981,32 +1303,57 @@ int main(int argc, char **argv)
 				"    \"bad_version\": %llu,\n"
 				"    \"bad_pt\": %llu,\n"
 				"    \"bad_len\": %llu,\n"
+				"    \"bad_frame_len\": %llu,\n"
+				"    \"bad_ccxp\": %llu,\n"
+				"    \"source_drops\": %llu,\n"
 				"    \"seq_gaps\": %llu,\n"
 				"    \"ts_jumps\": %llu,\n"
 				"    \"ssrc_changes\": %llu,\n"
-				"    \"payload_mismatch\": %llu\n"
+				"    \"payload_mismatch\": %llu,\n"
+				"    \"marker_mismatch\": %llu,\n"
+				"    \"seq_map_mismatch\": %llu,\n"
+				"    \"ts_map_mismatch\": %llu,\n"
+				"    \"ssrc_map_mismatch\": %llu,\n"
+				"    \"pt_map_mismatch\": %llu,\n"
+				"    \"duplicate_packets\": %llu,\n"
+				"    \"out_of_order\": %llu\n"
 				"  }\n"
 				"}\n",
 				g_cfg.proxy ? "proxy" : "normal",
 				g_cfg.ticking ? "ticking" : "notick",
+				g_cfg.rtcp_mode ? g_cfg.rtcp_mode : "off",
+				0ULL,
 				g_cfg.calls, nlegs, g_cfg.pps, peer_workers, g_cfg.measure_secs, g_cfg.warmup_secs, g_cfg.idle_secs,
+				nlegs * g_cfg.pps,
 				wall_meas, wall_idle, cpu_meas, cpu_idle,
+				dtx, drx, fs_rx_win, fs_tx_attempt_win, fs_tx_success_win, fs_tx_drop_win,
+				(unsigned long long) lt1.rx_rtp_valid, (unsigned long long) lt1.tx_rtp_attempt,
+				(unsigned long long) lt1.tx_rtp_success, (unsigned long long) lt1.tx_rtp_drop,
 				dtx, drx,
 				wall_meas > 0.0 ? (double) dtx / wall_meas : 0.0,
 				wall_meas > 0.0 ? (double) drx / wall_meas : 0.0,
-				us_per_rx, us_per_proc, cores, pct_per_leg,
+				us_per_rx, us_per_rx, (dtx && cpu_meas > 0.0) ? cpu_meas * 1e6 / (double) dtx : 0.0,
+				us_per_proc, cores, pct_per_leg,
 				idle_cores, idle_pct_per_leg,
-				la_start, la_end, maxrss_kb, peer_cpu,
+				la_start, la_end, maxrss_kb, maxrss_kb, nlegs ? (double) maxrss_kb / (double) nlegs : 0.0,
+				peer_cpu,
 				r_meas1.ru_nvcsw - r_warm0.ru_nvcsw,
 				r_meas1.ru_nivcsw - r_warm0.ru_nivcsw,
 				drx ? (double) (r_meas1.ru_nvcsw - r_warm0.ru_nvcsw + r_meas1.ru_nivcsw - r_warm0.ru_nivcsw) / (double) drx : 0.0,
+				lat_p50, lat_p99, lat_p999,
+				lat_meas_samples,
+				lat_clipped1,
+				dtx, drx, (long long) ((long long) dtx - (long long) drx),
 				path_ok ? "true" : "false", sessions_created, rtp_ready, pump_legs, proxy_legs,
 				timer_legs, notimer_flag_legs, active, legs_forwarded,
 				min_rx < 0 ? 0.0 : min_rx, max_rx, bad_final, tx_err_final,
 				(unsigned long long) stats_in, (unsigned long long) stats_out,
-				(o_bad_ver == 0 && o_bad_pt == 0 && o_bad_len == 0 &&
-				 o_ssrc_changes == 0 && o_payload_mismatch == 0) ? "true" : "false",
-				rx_final, o_bad_ver, o_bad_pt, o_bad_len, o_seq_gaps, o_ts_jumps, o_ssrc_changes, o_payload_mismatch);
+				(unsigned int) switch_media_plane_active_pairs(),
+				(int) switch_media_plane_enabled(),
+				oracle_ok ? "true" : "false",
+				rx_final, o_bad_ver, o_bad_pt, o_bad_len, o_bad_frame_len, o_bad_ccxp, o_source_drops,
+				o_seq_gaps, o_ts_jumps, o_ssrc_changes, o_payload_mismatch,
+				o_marker_mismatch, o_seq_map, o_ts_map, o_ssrc_map, o_pt_map, o_dup, o_ooo);
 		if (out != stdout) {
 			fclose(out);
 		}

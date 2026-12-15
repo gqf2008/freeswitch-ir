@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://freeswitch.org/schema/stage1-run.schema.json",
+  "title": "FreeSWITCH media dataplane Stage 1 benchmark run v1",
+  "type": "object",
+  "required": [
+    "schema_version", "run_id", "timestamp_utc", "host", "kernel", "cpu", "cores",
+    "loadavg1_start", "loadavg1_end", "commit", "binary_sha256", "lib_sha256",
+    "harness_sha256", "cflags", "config", "calls", "legs", "pps_per_leg",
+    "seconds", "warmup_seconds", "idle_seconds", "offered_pps", "tx_pps_actual",
+    "peer_tx_rtp", "peer_rx_forwarded_valid", "fs_rx_rtp_valid",
+    "fs_tx_rtp_attempt", "fs_tx_rtp_success", "fs_tx_rtp_drop",
+    "peer_tx_errors", "drops", "cpu_measure_s", "cores_used",
+    "cpu_us_per_peer_forwarded_pkt", "cpu_us_per_fs_rx_valid_pkt",
+    "path_proof", "oracle", "valid", "invalid_reasons",
+    "rss_peak_kb", "rss_per_leg_kb", "rtcp_mode", "rtcp_packets_tx",
+    "latency_us", "syscalls", "lat_clipped_over_1s"
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "valid": {"type": "boolean"},
+    "invalid_reasons": {"type": "array", "items": {"type": "string"}},
+    "path_proof": {
+      "type": "object",
+      "required": ["ok", "sessions", "rtp_ready_legs", "pump_legs", "bridges_active", "legs_forwarded"],
+      "properties": {"ok": {"type": "boolean"}}
+    },
+    "oracle": {
+      "type": "object",
+      "required": ["ok", "rx_packets", "bad_version", "bad_pt", "bad_len",
+                   "bad_frame_len", "bad_ccxp", "source_drops", "seq_gaps",
+                   "ts_jumps", "ssrc_changes", "payload_mismatch",
+                   "marker_mismatch", "seq_map_mismatch", "ts_map_mismatch",
+                   "ssrc_map_mismatch", "pt_map_mismatch", "duplicate_packets",
+                   "out_of_order"],
+      "properties": {"ok": {"type": "boolean"}}
+    },
+    "drops": {"type": "object"},
+    "latency_us": {
+      "type": "object",
+      "required": ["p50", "p99", "p999"],
+      "properties": {"p50": {"type": "number"}, "p99": {"type": "number"}, "p999": {"type": "number"}}
+    },
+    "syscalls": {"type": "object"}
+  }
+}
