@@ -910,6 +910,8 @@ int main(void)
 			usleep(1000);
 		}
 		CHECK(got_ev);
+		CHECK(switch_media_plane_pair_downgrade_bits(NULL, SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_BAD_PT) == 0);
+		CHECK(switch_media_plane_pair_downgrade_bits(pair, SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_BAD_PT) == 0);
 		/* malformed-header downgrade: 3 bad PTs inside 100ms set the bit;
 		 * two bad packets plus a >100ms pause do not. */
 		{
@@ -940,6 +942,18 @@ int main(void)
 				usleep(1000);
 			}
 			CHECK((sa.downgrade_reason & SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_BAD_PT) != 0);
+		}
+		{
+			uint32_t bad_bit = SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_BAD_PT;
+			CHECK(switch_media_plane_pair_downgrade_bits(NULL, bad_bit) == 0);
+			CHECK(switch_media_plane_pair_downgrade_bits(pair, 0) == 0);
+			CHECK(switch_media_plane_pair_downgrade_bits(pair, bad_bit) == bad_bit);
+			CHECK(switch_media_plane_pair_downgrade_bits(pair, SWITCH_RTP_MEDIA_PLANE_FAULT_SOCKET_FATAL) == 0);
+			memset(&sa, 0, sizeof(sa));
+			memset(&sb, 0, sizeof(sb));
+			switch_media_plane_get_pair_snapshot(pair, &sa, &sb);
+			CHECK((sa.downgrade_reason & bad_bit) != 0);
+			CHECK((sb.downgrade_reason & bad_bit) != 0);
 		}
 		memset(&sa, 0, sizeof(sa));
 		memset(&sb, 0, sizeof(sb));

@@ -564,6 +564,15 @@ SWITCH_DECLARE(void) switch_media_plane_get_pair_snapshot(switch_media_plane_pai
 	}
 }
 
+SWITCH_DECLARE(uint32_t) switch_media_plane_pair_downgrade_bits(switch_media_plane_pair_t *pair, uint32_t mask)
+{
+	uint32_t bits = 0;
+	if (!pair) return 0;
+	if (pair->a) bits |= atomic_load_explicit(&pair->a->snap.downgrade_reason, memory_order_relaxed);
+	if (pair->b) bits |= atomic_load_explicit(&pair->b->snap.downgrade_reason, memory_order_relaxed);
+	return bits & mask;
+}
+
 SWITCH_DECLARE(void *) switch_media_plane_pair_acquire_leg(switch_media_plane_pair_t *pair, int leg)
 {
 	if (!pair || (leg != 0 && leg != 1)) return NULL;

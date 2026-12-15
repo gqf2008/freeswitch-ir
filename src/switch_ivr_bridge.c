@@ -442,16 +442,11 @@ static void *mp_fast_coordinator(void *arg)
 				if (mp_bridge_should_end(n->ca, n->cb)) {
 					need_signal = 1;
 				} else {
-					switch_rtp_media_plane_snapshot_t snap_a, snap_b;
 					uint32_t bits = SWITCH_RTP_MEDIA_PLANE_FAULT_SOCKET_FATAL |
 						SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_RTCP_OVERFLOW |
 						SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_PAYLOAD_LEN |
 						SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_BAD_PT;
-					memset(&snap_a, 0, sizeof(snap_a));
-					memset(&snap_b, 0, sizeof(snap_b));
-					switch_media_plane_get_pair_snapshot(mp->lane_pair, &snap_a, &snap_b);
-					if ((snap_a.valid && (snap_a.downgrade_reason & bits)) ||
-						(snap_b.valid && (snap_b.downgrade_reason & bits)))
+					if (switch_media_plane_pair_downgrade_bits(mp->lane_pair, bits))
 						need_signal = 1;
 				}
 			}

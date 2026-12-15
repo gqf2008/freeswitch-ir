@@ -74,6 +74,9 @@ SWITCH_DECLARE(switch_status_t) switch_media_plane_remove_pair_ex(switch_media_p
 SWITCH_DECLARE(void) switch_media_plane_get_pair_snapshot(switch_media_plane_pair_t *pair,
 													   switch_rtp_media_plane_snapshot_t *a,
 													   switch_rtp_media_plane_snapshot_t *b);
+/* Cheap fault publish check for coordinator polling: returns the OR of both
+ * legs' published downgrade bits masked by mask without copying snapshots. */
+SWITCH_DECLARE(uint32_t) switch_media_plane_pair_downgrade_bits(switch_media_plane_pair_t *pair, uint32_t mask);
 SWITCH_DECLARE(uint64_t) switch_media_plane_now_ns(void);
 /* Refcounted leg handle: acquire before pair removal; the handle stays valid
  * after remove_pair until switch_media_plane_leg_release(). */

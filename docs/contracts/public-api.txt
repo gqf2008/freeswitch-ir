@@ -1466,6 +1466,7 @@ switch_media_plane_leg_release	src/include/switch_media_plane.h
 switch_media_plane_leg_snapshot	src/include/switch_media_plane.h
 switch_media_plane_now_ns	src/include/switch_media_plane.h
 switch_media_plane_pair_acquire_leg	src/include/switch_media_plane.h
+switch_media_plane_pair_downgrade_bits	src/include/switch_media_plane.h
 switch_media_plane_remove_pair	src/include/switch_media_plane.h
 switch_media_plane_remove_pair_ex	src/include/switch_media_plane.h
 switch_media_plane_start	src/include/switch_media_plane.h
