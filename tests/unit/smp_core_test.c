@@ -540,6 +540,7 @@ int main(void)
 		unsigned char pkt[172];
 		struct pollfd pfd;
 		uint64_t now_us, seeded_ns;
+		int k;
 		switch_media_plane_config_init(&cfg);
 		cfg.enabled = 1;
 		cfg.threads = 1;
@@ -589,6 +590,10 @@ int main(void)
 		CHECK(sendto(pa, pkt, sizeof(pkt), 0, (struct sockaddr *) &fsa_addr, sizeof(fsa_addr)) == (ssize_t) sizeof(pkt));
 		pfd.fd = pb; pfd.events = POLLIN;
 		CHECK(poll(&pfd, 1, 500) == 1);
+		{
+			unsigned char drain[172];
+			CHECK(recvfrom(pb, drain, sizeof(drain), 0, NULL, NULL) == (ssize_t) sizeof(pkt));
+		}
 		memset(&sa, 0, sizeof(sa)); memset(&sb, 0, sizeof(sb));
 		switch_media_plane_get_pair_snapshot(pair, &sa, &sb);
 		CHECK(sa.inbound_packets == 1 && sa.inbound_bytes == sizeof(pkt));
@@ -615,6 +620,64 @@ int main(void)
 		CHECK(switch_media_plane_remove_pair_ex(pair, &sa, &sb) == SWITCH_STATUS_SUCCESS);
 		CHECK(sa.last_activity_valid == 0 && sa.inbound_packets == 0);
 		CHECK(switch_media_plane_active_pairs() == 0);
+		/* epoll/kqueue downgrade matrix: oversize never downgrades, 3 bad
+		 * frame lengths in 100ms do, and post-downgrade packets quiesce. */
+		{
+			unsigned char big[2100];
+			unsigned char longpkt[200];
+			pair = NULL;
+			CHECK(switch_media_plane_add_pair(&ia, &ib, 80, &pair) == SWITCH_STATUS_SUCCESS);
+			memcpy(big, pkt, sizeof(pkt));
+			memset(big + sizeof(pkt), 0x55, sizeof(big) - sizeof(pkt));
+			big[1] = 0;
+			for (k = 0; k < 3; k++) {
+				CHECK(sendto(pa, big, sizeof(big), 0, (struct sockaddr *) &fsa_addr, sizeof(fsa_addr)) == (ssize_t) sizeof(big));
+			}
+			usleep(20000);
+			memset(&sa, 0, sizeof(sa));
+			switch_media_plane_get_pair_snapshot(pair, &sa, NULL);
+			CHECK(sa.valid == 1 && sa.oversize_drops == 3);
+			CHECK((sa.downgrade_reason & (SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_BAD_PT |
+				SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_PAYLOAD_LEN)) == 0);
+			memcpy(longpkt, pkt, sizeof(pkt));
+			memset(longpkt + sizeof(pkt), 0x55, sizeof(longpkt) - sizeof(pkt));
+			longpkt[1] = 0;
+			/* wrong-source malformed-headers must not feed the downgrade window */
+			{
+				unsigned char badpt[172];
+				memcpy(badpt, pkt, sizeof(pkt));
+				badpt[1] = 8;
+				for (k = 0; k < 3; k++) {
+					CHECK(sendto(pb, badpt, sizeof(badpt), 0, (struct sockaddr *) &fsa_addr, sizeof(fsa_addr)) == (ssize_t) sizeof(badpt));
+				}
+				usleep(20000);
+				memset(&sa, 0, sizeof(sa));
+				switch_media_plane_get_pair_snapshot(pair, &sa, NULL);
+				CHECK(sa.valid == 1 && sa.source_drops >= 3);
+				CHECK((sa.downgrade_reason & (SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_BAD_PT |
+					SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_PAYLOAD_LEN)) == 0);
+			}
+			/* two short frames + one long frame = 3 bad_frame_len in window */
+			CHECK(sendto(pa, pkt, 100, 0, (struct sockaddr *) &fsa_addr, sizeof(fsa_addr)) == (ssize_t) 100);
+			CHECK(sendto(pa, pkt, 100, 0, (struct sockaddr *) &fsa_addr, sizeof(fsa_addr)) == (ssize_t) 100);
+			CHECK(sendto(pa, longpkt, sizeof(longpkt), 0, (struct sockaddr *) &fsa_addr, sizeof(fsa_addr)) == (ssize_t) sizeof(longpkt));
+			for (k = 0; k < 200; k++) {
+				memset(&sa, 0, sizeof(sa));
+				switch_media_plane_get_pair_snapshot(pair, &sa, NULL);
+				if (sa.valid && (sa.downgrade_reason & SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_PAYLOAD_LEN)) break;
+				usleep(1000);
+			}
+			CHECK(sa.valid == 1 && (sa.downgrade_reason & SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_PAYLOAD_LEN) != 0);
+			CHECK(sendto(pa, pkt, sizeof(pkt), 0, (struct sockaddr *) &fsa_addr, sizeof(fsa_addr)) == (ssize_t) sizeof(pkt));
+			pfd.fd = pb; pfd.events = POLLIN;
+			CHECK(poll(&pfd, 1, 50) == 0);
+			memset(&sa, 0, sizeof(sa));
+			switch_media_plane_get_pair_snapshot(pair, &sa, NULL);
+			CHECK(sa.valid == 1 && sa.quiesce_drops >= 1);
+			CHECK(switch_media_plane_remove_pair_ex(pair, &sa, &sb) == SWITCH_STATUS_SUCCESS);
+			CHECK(sa.valid == 1 && sb.valid == 1);
+			CHECK(switch_media_plane_active_pairs() == 0);
+		}
 		switch_media_plane_stop();
 		close(fs_a); close(fs_b); close(pa); close(pb);
 	}
@@ -707,6 +770,37 @@ int main(void)
 		}
 		CHECK(sa.last_activity_ns > act_before);
 		CHECK(sa.rtcp_event_drops == 0);
+		/* malformed-header downgrade: 3 bad PTs inside 100ms set the bit;
+		 * two bad packets plus a >100ms pause do not. */
+		{
+			unsigned char bad[172];
+			int k;
+			memcpy(bad, pkt, sizeof(bad));
+			bad[1] = 8;
+			CHECK(sendto(pa, bad, sizeof(bad), 0, (struct sockaddr *) &fsa_addr, sizeof(fsa_addr)) == (ssize_t) sizeof(bad));
+			CHECK(sendto(pa, bad, sizeof(bad), 0, (struct sockaddr *) &fsa_addr, sizeof(fsa_addr)) == (ssize_t) sizeof(bad));
+			usleep(20000);
+			memset(&sa, 0, sizeof(sa));
+			switch_media_plane_get_pair_snapshot(pair, &sa, NULL);
+			CHECK(sa.valid == 1 && (sa.downgrade_reason & SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_BAD_PT) == 0);
+			usleep(120000);
+			CHECK(sendto(pa, bad, sizeof(bad), 0, (struct sockaddr *) &fsa_addr, sizeof(fsa_addr)) == (ssize_t) sizeof(bad));
+			CHECK(sendto(pa, bad, sizeof(bad), 0, (struct sockaddr *) &fsa_addr, sizeof(fsa_addr)) == (ssize_t) sizeof(bad));
+			usleep(20000);
+			memset(&sa, 0, sizeof(sa));
+			switch_media_plane_get_pair_snapshot(pair, &sa, NULL);
+			CHECK(sa.valid == 1 && (sa.downgrade_reason & SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_BAD_PT) == 0);
+			for (k = 0; k < 2; k++) {
+				CHECK(sendto(pa, bad, sizeof(bad), 0, (struct sockaddr *) &fsa_addr, sizeof(fsa_addr)) == (ssize_t) sizeof(bad));
+			}
+			for (k = 0; k < 200; k++) {
+				memset(&sa, 0, sizeof(sa));
+				switch_media_plane_get_pair_snapshot(pair, &sa, NULL);
+				if (sa.valid && (sa.downgrade_reason & SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_BAD_PT)) break;
+				usleep(1000);
+			}
+			CHECK((sa.downgrade_reason & SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_BAD_PT) != 0);
+		}
 		memset(&sa, 0, sizeof(sa));
 		memset(&sb, 0, sizeof(sb));
 		CHECK(switch_media_plane_remove_pair_ex(pair, &sa, &sb) == SWITCH_STATUS_SUCCESS);

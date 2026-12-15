@@ -621,6 +621,8 @@ typedef struct switch_rtp_media_plane_info {
 } switch_rtp_media_plane_info_t;
 
 #define SWITCH_RTP_MEDIA_PLANE_FAULT_SOCKET_FATAL (1u << 4)
+#define SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_PAYLOAD_LEN (1u << 2)
+#define SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_BAD_PT (1u << 3)
 
 #define SWITCH_RTP_MEDIA_PLANE_SESSION_OWNED 0
 #define SWITCH_RTP_MEDIA_PLANE_WAIT_CONTROL  1

@@ -259,6 +259,10 @@ typedef struct __attribute__((aligned(64))) smp_leg {
 	uint16_t uring_rtp_errors;
 	uint16_t uring_rtcp_errors;
 	uint16_t send_errors;
+	uint64_t bad_pt_times[3];
+	uint64_t bad_len_times[3];
+	uint8_t bad_pt_n;
+	uint8_t bad_len_n;
 	uint64_t generation;
 	uint64_t rtp_token;
 	uint64_t rtcp_token;

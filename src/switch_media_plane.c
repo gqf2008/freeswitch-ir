@@ -1053,6 +1053,45 @@ static int smp_leg_socket_error(smp_leg_t *leg, int err, uint16_t *counter)
 	return 1;
 }
 
+/* Sliding 100ms window: three malformed-header packets escalate to a
+ * reliable downgrade bit (the caller publishes the leg). */
+static int smp_leg_note_bad_header(smp_leg_t *leg, int kind)
+{
+	uint64_t now;
+	uint64_t *times;
+	uint8_t *n;
+	uint32_t bit;
+	if (!leg) return 0;
+	now = smp_now_mono_ns();
+	times = kind == 0 ? leg->bad_pt_times : leg->bad_len_times;
+	n = kind == 0 ? &leg->bad_pt_n : &leg->bad_len_n;
+	bit = kind == 0 ? SMP_FAULT_BAD_PT : SMP_FAULT_PAYLOAD_LEN;
+	if (*n < 3) {
+		times[*n] = now;
+		(*n)++;
+	} else {
+		times[0] = times[1];
+		times[1] = times[2];
+		times[2] = now;
+	}
+	if (*n == 3 && now >= times[0] && (now - times[0]) <= 100000000ULL &&
+		!(leg->hot.downgrade_reason & bit)) {
+		leg->hot.downgrade_reason |= bit;
+		if (leg->partner) leg->partner->hot.downgrade_reason |= bit;
+		if (leg->wake) smp_wake_signal(leg->wake, SMP_PENDING_FAULT, bit);
+		return 1;
+	}
+	return 0;
+}
+
+#if defined(__linux__)
+static void smp_leg_publish_pair(smp_leg_t *leg)
+{
+	smp_leg_publish(leg);
+	if (leg && leg->partner) smp_leg_publish(leg->partner);
+}
+#endif
+
 static void smp_leg_export_activity(smp_leg_t *leg, switch_rtp_media_plane_snapshot_t *out)
 {
 	uint32_t valid;
@@ -1436,8 +1475,10 @@ static void smp_lane_publish_totals(smp_lane_t *lane)
 
 static void smp_lane_process_rtp(smp_lane_t *lane, smp_leg_t *leg, int fd)
 {
-	unsigned char buf[2048];
+	unsigned char buf[SMP_MAX_RTCP_EVENT_BYTES];
 	struct sockaddr_storage from;
+	struct msghdr mh;
+	struct iovec iov;
 	socklen_t flen = sizeof(from);
 	uint64_t now_ns;
 	uint32_t seq, ssrc, ts, in_seq;
@@ -1445,12 +1486,28 @@ static void smp_lane_process_rtp(smp_lane_t *lane, smp_leg_t *leg, int fd)
 	smp_leg_t *out;
 	if (!leg) return;
 	memset(&from, 0, sizeof(from));
-	n = recvfrom(fd, buf, sizeof(buf), MSG_DONTWAIT, (struct sockaddr *) &from, &flen);
+	memset(&mh, 0, sizeof(mh));
+	iov.iov_base = buf;
+	iov.iov_len = sizeof(buf);
+	mh.msg_name = &from;
+	mh.msg_namelen = sizeof(from);
+	mh.msg_iov = &iov;
+	mh.msg_iovlen = 1;
+	n = recvmsg(fd, &mh, MSG_DONTWAIT);
 	if (n < 0) {
 		(void) smp_leg_socket_error(leg, errno, &leg->uring_rtp_errors);
 		return;
 	}
+	flen = mh.msg_namelen;
 	leg->uring_rtp_errors = 0;
+	if (leg->hot.downgrade_reason & (SMP_FAULT_BAD_PT | SMP_FAULT_PAYLOAD_LEN)) {
+		leg->hot.quiesce_drops++;
+		return;
+	}
+	if ((mh.msg_flags & MSG_TRUNC) || (size_t) n > sizeof(buf)) {
+		leg->hot.oversize_drops++;
+		return;
+	}
 	if (n < 12) {
 		leg->hot.short_drops++;
 		return;
@@ -1459,20 +1516,22 @@ static void smp_lane_process_rtp(smp_lane_t *lane, smp_leg_t *leg, int fd)
 		leg->hot.bad_version++;
 		return;
 	}
+	if (!smp_addr_equal(&leg->peer_addr, leg->peer_addr_len, &from, flen)) {
+		leg->hot.source_drops++;
+		return;
+	}
 	if ((buf[0] & 0x3fu) != 0u) {
 		leg->hot.bad_ccxp++;
 		return;
 	}
 	if ((buf[1] & 0x7fu) != leg->pt) {
 		leg->hot.bad_pt++;
+		(void) smp_leg_note_bad_header(leg, 0);
 		return;
 	}
 	if (n != (ssize_t) (12 + leg->frame_len)) {
 		leg->hot.bad_frame_len++;
-		return;
-	}
-	if (!smp_addr_equal(&leg->peer_addr, leg->peer_addr_len, &from, flen)) {
-		leg->hot.source_drops++;
+		(void) smp_leg_note_bad_header(leg, 1);
 		return;
 	}
 	now_ns = smp_now_mono_ns();
@@ -2221,9 +2280,14 @@ static void smp_uring_handle_cqe(smp_lane_t *lane, struct io_uring_cqe *cqe)
 	if (kind == 0) {
 		int n = res;
 		int ok = 1;
+		int downgraded = 0;
 		unsigned char *b = ul->buf;
 		smp_leg_t *out;
 		smp_uring_clear_armed(leg, SMP_URING_BIT_RTP_RECV);
+		if (leg->hot.downgrade_reason & (SMP_FAULT_BAD_PT | SMP_FAULT_PAYLOAD_LEN)) {
+			leg->hot.quiesce_drops++;
+			return;
+		}
 		if (n == -ECANCELED) {
 			smp_uring_try_arm_rtp(lane, leg);
 			return;
@@ -2242,7 +2306,7 @@ static void smp_uring_handle_cqe(smp_lane_t *lane, struct io_uring_cqe *cqe)
 			return;
 		}
 		leg->uring_rtp_errors = 0;
-		if ((size_t) n > sizeof(ul->buf)) {
+		if ((size_t) n > (size_t) SMP_MAX_RTCP_EVENT_BYTES) {
 			leg->hot.oversize_drops++; ok = 0;
 		} else if (n < 12) {
 			if (n > 0) leg->hot.short_drops++;
@@ -2253,11 +2317,19 @@ static void smp_uring_handle_cqe(smp_lane_t *lane, struct io_uring_cqe *cqe)
 			leg->hot.bad_ccxp++; ok = 0;
 		} else if ((b[1] & 0x7fu) != leg->pt) {
 			leg->hot.bad_pt++; ok = 0;
+			if (smp_leg_note_bad_header(leg, 0)) {
+				downgraded = 1;
+				smp_leg_publish_pair(leg);
+			}
 		} else if (n != (int) (12 + leg->frame_len)) {
 			leg->hot.bad_frame_len++; ok = 0;
+			if (smp_leg_note_bad_header(leg, 1)) {
+				downgraded = 1;
+				smp_leg_publish_pair(leg);
+			}
 		}
 		if (!ok) {
-			smp_uring_try_arm_rtp(lane, leg);
+			if (!downgraded) smp_uring_try_arm_rtp(lane, leg);
 			return;
 		}
 		{

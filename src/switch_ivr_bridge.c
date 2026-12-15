@@ -615,6 +615,20 @@ static int mp_bridge_fault_due(switch_media_plane_pair_t *pair, int leg)
 	return snap->valid && (snap->downgrade_reason & SWITCH_RTP_MEDIA_PLANE_FAULT_SOCKET_FATAL) ? 1 : 0;
 }
 
+static int mp_bridge_downgrade_due(switch_media_plane_pair_t *pair, int leg)
+{
+	switch_rtp_media_plane_snapshot_t snap_a, snap_b;
+	const switch_rtp_media_plane_snapshot_t *snap;
+	uint32_t bits = SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_PAYLOAD_LEN |
+		SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_BAD_PT;
+	if (!pair) return 0;
+	memset(&snap_a, 0, sizeof(snap_a));
+	memset(&snap_b, 0, sizeof(snap_b));
+	switch_media_plane_get_pair_snapshot(pair, &snap_a, &snap_b);
+	snap = leg ? &snap_b : &snap_a;
+	return snap->valid && (snap->downgrade_reason & bits) ? 1 : 0;
+}
+
 static void mp_bridge_fire_fault(switch_channel_t *channel)
 {
 	switch_call_cause_t cause;
@@ -642,6 +656,9 @@ static void mp_bridge_fast_wait(switch_core_session_t *sa, switch_core_session_t
 			}
 			if (mp_bridge_fault_due(mp->lane_pair, 0)) {
 				faulted = 1;
+				break;
+			}
+			if (mp_bridge_downgrade_due(mp->lane_pair, 0)) {
 				break;
 			}
 			if (mp_bridge_timeout_due(mp->lane_pair, 0, my_rtp)) {
@@ -707,23 +724,32 @@ static void mp_bridge_fast_wait(switch_core_session_t *sa, switch_core_session_t
 	} else {
 		int timed_out = 0;
 		int faulted = 0;
+		int downgraded = 0;
 		switch_rtp_t *my_rtp = switch_core_media_get_rtp_session(sa, SWITCH_MEDIA_TYPE_AUDIO);
 		switch_mutex_lock(mp->mutex);
 		while (!mp->done) {
 			if (mp->state == 2 && mp_bridge_fault_due(mp->lane_pair, 1)) {
 				mp->signaled = 1;
 				faulted = 1;
+				switch_thread_cond_broadcast(mp->cond);
+				break;
+			}
+			if (mp->state == 2 && mp_bridge_downgrade_due(mp->lane_pair, 1)) {
+				mp->signaled = 1;
+				downgraded = 1;
+				switch_thread_cond_broadcast(mp->cond);
 				break;
 			}
 			if (mp->state == 2 && mp_bridge_timeout_due(mp->lane_pair, 1, my_rtp)) {
 				mp->signaled = 1;
 				timed_out = 1;
+				switch_thread_cond_broadcast(mp->cond);
 				break;
 			}
 			switch_thread_cond_timedwait(mp->cond, mp->mutex, 10000);
 		}
 		switch_mutex_unlock(mp->mutex);
-		if (timed_out || faulted) {
+		if (timed_out || faulted || downgraded) {
 			/* Let the originator finish lane teardown and state import before
 			 * running channel hangup handlers on this leg. */
 			switch_mutex_lock(mp->mutex);
@@ -732,7 +758,7 @@ static void mp_bridge_fast_wait(switch_core_session_t *sa, switch_core_session_t
 			}
 			switch_mutex_unlock(mp->mutex);
 			if (timed_out) mp_bridge_fire_timeout(ca);
-			else {
+			else if (faulted) {
 				mp_bridge_fire_fault(ca);
 				mp_bridge_fire_fault(cb);
 			}
