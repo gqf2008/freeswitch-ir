@@ -50,6 +50,28 @@ static int udp_bind_v4(struct sockaddr_in *addr)
 	return fd;
 }
 
+static int g_recv_rtcp_events;
+static char g_recv_rtcp_ssrc[32];
+static char g_recv_rtcp_last_ts[32];
+static char g_recv_rtcp_rate[32];
+
+static void recv_rtcp_event_handler(switch_event_t *event)
+{
+	const char *name = switch_event_get_header(event, "Event-Name");
+	const char *v;
+	if (!name || strcmp(name, "RECV_RTCP_MESSAGE")) return;
+	if ((v = switch_event_get_header(event, "SSRC"))) {
+		snprintf(g_recv_rtcp_ssrc, sizeof(g_recv_rtcp_ssrc), "%s", v);
+	}
+	if ((v = switch_event_get_header(event, "Last-RTP-Timestamp"))) {
+		snprintf(g_recv_rtcp_last_ts, sizeof(g_recv_rtcp_last_ts), "%s", v);
+	}
+	if ((v = switch_event_get_header(event, "RTP-Rate"))) {
+		snprintf(g_recv_rtcp_rate, sizeof(g_recv_rtcp_rate), "%s", v);
+	}
+	__atomic_add_fetch(&g_recv_rtcp_events, 1, __ATOMIC_RELEASE);
+}
+
 /* Find a free UDP port pair (p, p+1) for the RTP and RTCP input sockets. */
 static switch_port_t pick_rtp_port_pair(void)
 {
@@ -412,6 +434,273 @@ FST_TEST_BEGIN(rtcp_adjust_updates_rtcp_dtls_output)
 	if (pool) {
 		switch_core_destroy_memory_pool(&pool);
 	}
+}
+FST_TEST_END()
+
+FST_TEST_BEGIN(media_plane_rtcp_session_sync_input)
+{
+	switch_core_session_t *session = NULL;
+	switch_call_cause_t cause;
+	switch_memory_pool_t *pool = NULL;
+	switch_rtp_t *rtp = NULL;
+	const char *err = NULL;
+	switch_rtp_flag_t flags[SWITCH_RTP_FLAG_INVALID] = { 0 };
+	switch_rtp_media_plane_info_t info;
+	switch_rtp_media_plane_snapshot_t snap;
+	switch_rtp_stats_t *st;
+	switch_rtcp_frame_t frame;
+	unsigned char sr[28], padsr[32], comp[36], bad[28], rr8[8], pad[28], big[2049];
+	switch_event_node_t *event_node = NULL;
+	switch_port_t local_port = pick_rtp_port_pair();
+	switch_port_t peer_port = 0;
+	int i;
+
+	fst_requires(local_port != 0);
+	for (i = 0; i < 50; i++) {
+		peer_port = pick_rtp_port_pair();
+		if (peer_port != 0 && peer_port != local_port) break;
+	}
+	fst_requires(peer_port != 0 && peer_port != local_port);
+
+	fst_xcheck(switch_ivr_originate(NULL, &session, &cause, "null/+15553334444", 2, NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS && session != NULL,
+			   "originate null session");
+	if (!session) goto done;
+	switch_core_new_memory_pool(&pool);
+	switch_core_memory_pool_set_data(pool, "__session", session);
+	rtp = switch_rtp_new("127.0.0.1", local_port, "127.0.0.1", peer_port, 0, 8000, 20 * 1000,
+						 flags, "soft", &err, pool, 0, 0);
+	fst_xcheck(rtp != NULL && switch_rtp_ready(rtp), "create RTP session");
+	if (!rtp) goto done;
+	fst_xcheck(switch_rtp_activate_rtcp(rtp, 100, (switch_port_t) (peer_port + 1), 0) == SWITCH_STATUS_SUCCESS,
+			   "activate RTCP");
+
+	memset(&snap, 0, sizeof(snap));
+	snap.valid = 1;
+	snap.last_activity_valid = 1;
+	snap.last_activity_ns = 1;
+	snap.last_in_seq_valid = 1;
+	snap.last_in_seq = 9;
+	snap.last_in_ts = 800;
+	snap.last_sent_ts = 900;
+	snap.inbound_packets = 10;
+	snap.inbound_bytes = 10 * 172;
+	snap.outbound_packets = 5;
+	snap.outbound_bytes = 5 * 172;
+	snap.rtcp_enabled = 1;
+	snap.rtcp.ssrc = 0x11223344u;
+	snap.rtcp.peer_ssrc = 0x55667788u;
+	snap.rtcp.packet_count = 77;
+	snap.rtcp.octet_count = 12345;
+	snap.rtcp.last_rpt_ts = 333;
+	snap.rtcp.last_rpt_ext_seq = 7;
+	snap.rtcp.last_rpt_cycle = 1;
+	snap.rtcp.period_pkt_count = 4;
+	snap.rtcp.pkt_count = 10;
+	snap.rtcp.sent_pkt_count = 5;
+	snap.rtcp.rtcp_rtp_count = 2;
+	snap.rtcp.high_ext_seq_recv = 9;
+	snap.rtcp.cycle = 1;
+	snap.rtcp.bad_seq = 65537;
+	snap.rtcp.base_seq = 0;
+	snap.rtcp.cum_lost = 3;
+	snap.rtcp.last_recv_lsr_local = 0x1111;
+	snap.rtcp.last_recv_lsr_peer = 0x2222;
+	snap.rtcp.init = 1;
+	snap.rtcp.last_pkt_tsdiff = 7;
+	snap.rtcp.inter_jitter = 12.5;
+	snap.rtcp_sent_packets = 1;
+	snap.rtcp_interval = 100;
+	snap.rtcp_last_sent_us = 12345678;
+	snap.rtcp_tx_drops = 3;
+	snap.rtp_since_last_report = 5;
+
+	switch_rtp_media_plane_sync_stats(rtp, &snap);
+	switch_rtp_media_plane_sync_stats(rtp, &snap); /* duplicate sync must not double-count */
+	st = switch_rtp_get_stats(rtp, pool);
+	fst_requires(st != NULL);
+	fst_check(st->inbound.packet_count == 10 && st->inbound.raw_bytes == 10 * 172);
+	fst_check(st->inbound.media_packet_count == 10 && st->inbound.media_bytes == 10 * 172);
+	fst_check(st->outbound.packet_count == 5 && st->outbound.raw_bytes == 5 * 172);
+	fst_check(st->rtcp.ssrc == 0x11223344u && st->rtcp.peer_ssrc == 0x55667788u);
+	fst_check(st->rtcp.packet_count == 77 && st->rtcp.octet_count == 12345);
+	fst_check(st->rtcp.pkt_count == 10 && st->rtcp.period_pkt_count == 4 && st->rtcp.sent_pkt_count == 5);
+	fst_check(st->rtcp.high_ext_seq_recv == 9 && st->rtcp.cum_lost == 3);
+	fst_check(st->rtcp.rtcp_rtp_count == 2 && st->rtcp.inter_jitter == 12.5);
+	memset(&info, 0, sizeof(info));
+	fst_xcheck(switch_rtp_media_plane_export(rtp, &info) == SWITCH_STATUS_SUCCESS, "export synced RTCP state");
+	fst_check(info.rtcp_enabled == 1 && info.rtcp_interval == 100);
+	fst_check(info.rtcp_sent_packets == 1 && info.rtcp_last_sent_us == 12345678);
+	fst_check(info.rtcp.cum_lost == 3 && info.rtcp.inter_jitter == 12.5);
+
+	snap.inbound_packets = 12;
+	snap.inbound_bytes = 12 * 172;
+	snap.last_in_seq = 11;
+	snap.last_in_ts = 960;
+	snap.outbound_packets = 7;
+	snap.outbound_bytes = 7 * 172;
+	snap.rtcp.pkt_count = 12;
+	snap.rtcp.high_ext_seq_recv = 11;
+	snap.rtcp.cum_lost = 5;
+	snap.rtcp.sent_pkt_count = 2;
+	snap.rtcp_sent_packets = 2;
+	snap.rtcp_last_sent_us = 22345678;
+	snap.rtcp_tx_drops = 4;
+	snap.rtp_since_last_report = 2;
+	switch_rtp_media_plane_sync_stats(rtp, &snap);
+	switch_rtp_media_plane_sync_stats(rtp, &snap);
+	st = switch_rtp_get_stats(rtp, pool);
+	fst_check(st->inbound.packet_count == 12 && st->inbound.raw_bytes == 12 * 172);
+	fst_check(st->outbound.packet_count == 7 && st->outbound.raw_bytes == 7 * 172);
+	fst_check(st->rtcp.pkt_count == 12 && st->rtcp.high_ext_seq_recv == 11);
+	fst_check(st->rtcp.sent_pkt_count == 2 && st->rtcp.cum_lost == 5);
+	memset(&info, 0, sizeof(info));
+	fst_xcheck(switch_rtp_media_plane_export(rtp, &info) == SWITCH_STATUS_SUCCESS, "export updated RTCP state");
+	fst_check(info.rtcp_sent_packets == 2 && info.rtcp_last_sent_us == 22345678);
+
+	__atomic_store_n(&g_recv_rtcp_events, 0, __ATOMIC_RELAXED);
+	g_recv_rtcp_ssrc[0] = g_recv_rtcp_last_ts[0] = g_recv_rtcp_rate[0] = '\0';
+	fst_xcheck(switch_event_bind_removable("mp-rtcp-test", SWITCH_EVENT_RECV_RTCP_MESSAGE, SWITCH_EVENT_SUBCLASS_ANY,
+										  recv_rtcp_event_handler, NULL, &event_node) == SWITCH_STATUS_SUCCESS,
+			   "bind RECV_RTCP_MESSAGE handler");
+	memset(sr, 0, sizeof(sr));
+	sr[0] = 0x80; sr[1] = 200; sr[2] = 0; sr[3] = 6;
+	sr[4] = 0x11; sr[5] = 0x22; sr[6] = 0x33; sr[7] = 0x44;
+	sr[8] = 0xe0; sr[9] = 0; sr[10] = 0; sr[11] = 1;
+	sr[12] = 0x80; sr[13] = 0; sr[14] = 0; sr[15] = 0;
+	sr[16] = 0x12; sr[17] = 0x34; sr[18] = 0x56; sr[19] = 0x78;
+	sr[20] = 0; sr[21] = 0; sr[22] = 0; sr[23] = 100;
+	sr[24] = 0; sr[25] = 0; sr[26] = 0x10; sr[27] = 0;
+	fst_xcheck(switch_rtp_media_plane_rtcp_input(rtp, sr, sizeof(sr)) == SWITCH_STATUS_SUCCESS,
+			   "parse SR datagram");
+	memset(&frame, 0, sizeof(frame));
+	fst_xcheck(switch_rtcp_zerocopy_read_frame(rtp, &frame) == SWITCH_STATUS_SUCCESS,
+			   "fresh RTCP frame available");
+	fst_check(frame.packet_type == 200 && frame.ssrc == 0x11223344u);
+	fst_check(frame.ntp_msw == 0xe0000001u && frame.ntp_lsw == 0x80000000u);
+	fst_check(frame.timestamp == 0x12345678u && frame.packet_count == 100 && frame.octect_count == 4096);
+	fst_check(switch_rtcp_zerocopy_read_frame(rtp, &frame) == SWITCH_STATUS_TIMEOUT);
+	st = switch_rtp_get_stats(rtp, pool);
+	fst_check(st->rtcp.peer_ssrc == 0x11223344u && st->rtcp.packet_count == 100 && st->rtcp.octet_count == 4096);
+	switch_core_media_fire_rtcp_event(session, &frame, 960, 8000);
+	for (i = 0; i < 500 && !__atomic_load_n(&g_recv_rtcp_events, __ATOMIC_ACQUIRE); i++) {
+		usleep(1000);
+	}
+	fst_check(__atomic_load_n(&g_recv_rtcp_events, __ATOMIC_ACQUIRE) == 1);
+	fst_check(!strcmp(g_recv_rtcp_ssrc, "11223344"));
+	fst_check(!strcmp(g_recv_rtcp_last_ts, "960"));
+	fst_check(!strcmp(g_recv_rtcp_rate, "8000"));
+	{
+		switch_rtcp_frame_t badframe;
+		memset(&badframe, 0, sizeof(badframe));
+		badframe.report_count = MAX_REPORT_BLOCKS + 4;
+		__atomic_store_n(&g_recv_rtcp_events, 0, __ATOMIC_RELAXED);
+		switch_core_media_fire_rtcp_event(session, &badframe, 0, 8000);
+		for (i = 0; i < 500 && !__atomic_load_n(&g_recv_rtcp_events, __ATOMIC_ACQUIRE); i++) {
+			usleep(1000);
+		}
+		fst_check(__atomic_load_n(&g_recv_rtcp_events, __ATOMIC_ACQUIRE) == 1);
+	}
+
+	memcpy(padsr, sr, sizeof(sr));
+	memset(padsr + sizeof(sr), 0, sizeof(padsr) - sizeof(sr));
+	padsr[0] = 0xa0; /* P set */
+	padsr[2] = 0; padsr[3] = 7; /* 32 bytes total */
+	padsr[31] = 4; /* valid padding count */
+	fst_xcheck(switch_rtp_media_plane_rtcp_input(rtp, padsr, sizeof(padsr)) == SWITCH_STATUS_SUCCESS,
+			   "parse padded SR");
+	memset(&frame, 0, sizeof(frame));
+	fst_check(switch_rtcp_zerocopy_read_frame(rtp, &frame) == SWITCH_STATUS_SUCCESS && frame.ssrc == 0x11223344u);
+	padsr[31] = (unsigned char) sizeof(padsr); /* padding may not cover the header */
+	fst_check(switch_rtp_media_plane_rtcp_input(rtp, padsr, sizeof(padsr)) != SWITCH_STATUS_SUCCESS);
+	padsr[31] = 4;
+	padsr[28] = 1; /* non-zero padding octet */
+	fst_check(switch_rtp_media_plane_rtcp_input(rtp, padsr, sizeof(padsr)) != SWITCH_STATUS_SUCCESS);
+	padsr[28] = 0;
+	memset(bad, 0, sizeof(bad));
+	bad[0] = 0x40; bad[1] = 200;
+	fst_check(switch_rtp_media_plane_rtcp_input(rtp, bad, sizeof(bad)) != SWITCH_STATUS_SUCCESS);
+	memset(rr8, 0, sizeof(rr8));
+	rr8[0] = 0x80; rr8[1] = 201; rr8[3] = 1;
+	fst_check(switch_rtp_media_plane_rtcp_input(rtp, rr8, sizeof(rr8)) != SWITCH_STATUS_SUCCESS);
+	memcpy(pad, sr, sizeof(pad));
+	pad[0] = 0xa0;
+	fst_check(switch_rtp_media_plane_rtcp_input(rtp, pad, sizeof(pad)) != SWITCH_STATUS_SUCCESS);
+	memset(big, 0, sizeof(big));
+	big[0] = 0x80; big[1] = 200;
+	fst_check(switch_rtp_media_plane_rtcp_input(rtp, big, sizeof(big)) != SWITCH_STATUS_SUCCESS);
+	/* Compound SR+RR: RR updates peer SSRC while preserving SR fields. */
+	memset(comp, 0, sizeof(comp));
+	memcpy(comp, sr, sizeof(sr));
+	comp[28] = 0x80; comp[29] = 201; comp[31] = 1;
+	comp[32] = 0x55; comp[33] = 0x66; comp[34] = 0x77; comp[35] = 0x88;
+	fst_xcheck(switch_rtp_media_plane_rtcp_input(rtp, comp, sizeof(comp)) == SWITCH_STATUS_SUCCESS,
+			   "parse compound SR+RR");
+	memset(&frame, 0, sizeof(frame));
+	fst_check(switch_rtcp_zerocopy_read_frame(rtp, &frame) == SWITCH_STATUS_SUCCESS);
+	fst_check(frame.packet_type == 200 && frame.ssrc == 0x11223344u);
+	fst_check(frame.ntp_msw == 0xe0000001u && frame.packet_count == 100);
+	st = switch_rtp_get_stats(rtp, pool);
+	fst_check(st->rtcp.peer_ssrc == 0x55667788u);
+	/* A failed parse must discard any stale fresh-frame flag. */
+	fst_xcheck(switch_rtp_media_plane_rtcp_input(rtp, sr, sizeof(sr)) == SWITCH_STATUS_SUCCESS,
+			   "parse SR to arm fresh frame");
+	fst_check(switch_rtp_media_plane_rtcp_input(rtp, bad, sizeof(bad)) != SWITCH_STATUS_SUCCESS);
+	fst_check(switch_rtcp_zerocopy_read_frame(rtp, &frame) == SWITCH_STATUS_TIMEOUT);
+
+	/* LANE_OWNED resets the sync delta counters for a new fast phase. */
+	switch_rtp_media_plane_set_state(rtp, SWITCH_RTP_MEDIA_PLANE_LANE_OWNED);
+	snap.rtcp_enabled = 0;
+	snap.inbound_packets = 3;
+	snap.inbound_bytes = 3 * 172;
+	snap.outbound_packets = 1;
+	snap.outbound_bytes = 172;
+	switch_rtp_media_plane_sync_stats(rtp, &snap);
+	st = switch_rtp_get_stats(rtp, pool);
+	fst_check(st->inbound.packet_count == 15 && st->inbound.raw_bytes == 15 * 172);
+	fst_check(st->outbound.packet_count == 8 && st->outbound.raw_bytes == 8 * 172);
+
+	/* Import restores the lane snapshot and RTCP state at handoff. */
+	snap.rtcp_enabled = 1;
+	snap.inbound_packets = 4;
+	snap.inbound_bytes = 4 * 172;
+	snap.outbound_packets = 2;
+	snap.outbound_bytes = 2 * 172;
+	snap.last_in_seq_valid = 1;
+	snap.last_in_seq = 20;
+	snap.last_in_ts = 2000;
+	snap.last_sent_ts = 3000;
+	snap.ssrc = 0x22222222u;
+	snap.next_seq = 30;
+	snap.rtcp.pkt_count = 4;
+	snap.rtcp.high_ext_seq_recv = 20;
+	snap.rtcp.base_seq = 15;
+	snap.rtcp.cum_lost = 2;
+	snap.rtcp.sent_pkt_count = 1;
+	snap.rtcp_sent_packets = 2;
+	snap.rtcp_last_sent_us = 999;
+	snap.rtcp_tx_drops = 1;
+	snap.last_activity_valid = 1;
+	snap.last_activity_ns = 1;
+	switch_rtp_media_plane_import(rtp, &snap);
+	st = switch_rtp_get_stats(rtp, pool);
+	fst_check(st->inbound.packet_count == 16 && st->inbound.raw_bytes == 16 * 172);
+	fst_check(st->outbound.packet_count == 9 && st->outbound.raw_bytes == 9 * 172);
+	fst_check(st->rtcp.pkt_count == 4 && st->rtcp.high_ext_seq_recv == 20 && st->rtcp.cum_lost == 2);
+	switch_rtp_media_plane_set_state(rtp, SWITCH_RTP_MEDIA_PLANE_SESSION_OWNED);
+	memset(&info, 0, sizeof(info));
+	fst_xcheck(switch_rtp_media_plane_export(rtp, &info) == SWITCH_STATUS_SUCCESS, "export imported state");
+	fst_check(info.ssrc == 0x22222222u && info.seq == 30 && info.last_write_ts == 3000);
+	fst_check(info.rtcp_sent_packets == 2 && info.rtcp_last_sent_us == 999);
+	fst_check(info.rtcp_tx_drops == 1 && info.rtcp.cum_lost == 2);
+
+ done:
+	if (event_node) switch_event_unbind(&event_node);
+	if (rtp) switch_rtp_destroy(&rtp);
+	if (session) {
+		switch_channel_hangup(switch_core_session_get_channel(session), SWITCH_CAUSE_NORMAL_CLEARING);
+		switch_core_session_rwunlock(session);
+	}
+	if (pool) switch_core_destroy_memory_pool(&pool);
 }
 FST_TEST_END()
 

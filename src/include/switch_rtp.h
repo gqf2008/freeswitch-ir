@@ -618,9 +618,20 @@ typedef struct switch_rtp_media_plane_info {
 	int max_missed_explicit;
 	int rtcp_enabled;
 	int auto_adj_confirmed;
+	int rtcp_only_receiver;
+	uint32_t remote_ssrc;
+	uint32_t rtcp_interval;
+	uint32_t rtcp_sent_packets;
+	uint64_t rtcp_last_sent_us;
+	switch_rtcp_numbers_t rtcp;
+	uint64_t outbound_packets_base;
+	uint64_t outbound_bytes_base;
+	uint64_t rtcp_tx_drops;
+	uint32_t last_in_ts;
 } switch_rtp_media_plane_info_t;
 
 #define SWITCH_RTP_MEDIA_PLANE_FAULT_SOCKET_FATAL (1u << 4)
+#define SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_RTCP_OVERFLOW (1u << 0)
 #define SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_PAYLOAD_LEN (1u << 2)
 #define SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_BAD_PT (1u << 3)
 
@@ -667,6 +678,12 @@ typedef struct switch_rtp_media_plane_snapshot {
 	uint64_t input_ssrc_changes;
 	uint32_t downgrade_reason;
 	uint32_t media_timeout;
+	uint32_t rtcp_enabled;
+	uint32_t rtcp_sent_packets;
+	uint32_t rtcp_interval;
+	uint64_t rtcp_tx_drops;
+	uint64_t rtcp_last_sent_us;
+	switch_rtcp_numbers_t rtcp;
 } switch_rtp_media_plane_snapshot_t;
 
 SWITCH_DECLARE(void) switch_rtp_set_max_missed_explicit(switch_rtp_t *rtp_session, switch_bool_t explicit_flag);
@@ -677,6 +694,8 @@ SWITCH_DECLARE(void) switch_rtp_media_plane_set_state(switch_rtp_t *rtp_session,
 SWITCH_DECLARE(int) switch_rtp_media_plane_get_state(switch_rtp_t *rtp_session);
 SWITCH_DECLARE(uint64_t) switch_rtp_media_plane_reset_ns(switch_rtp_t *rtp_session);
 SWITCH_DECLARE(uint32_t) switch_rtp_media_plane_timeout(switch_rtp_t *rtp_session);
+SWITCH_DECLARE(switch_status_t) switch_rtp_media_plane_rtcp_input(switch_rtp_t *rtp_session, const void *data, uint32_t len);
+SWITCH_DECLARE(void) switch_rtp_media_plane_sync_stats(switch_rtp_t *rtp_session, const switch_rtp_media_plane_snapshot_t *snapshot);
 /*!
   \}
 */

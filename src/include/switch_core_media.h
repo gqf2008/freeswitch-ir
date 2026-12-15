@@ -228,6 +228,10 @@ SWITCH_DECLARE(switch_status_t) switch_core_media_set_codec(switch_core_session_
 SWITCH_DECLARE(void) switch_core_media_check_video_codecs(switch_core_session_t *session);
 SWITCH_DECLARE(switch_status_t) switch_core_media_read_frame(switch_core_session_t *session, switch_frame_t **frame,
 															 switch_io_flag_t flags, int stream_id, switch_media_type_t type);
+SWITCH_DECLARE(void) switch_core_media_fire_rtcp_event(switch_core_session_t *session,
+													 const switch_rtcp_frame_t *rtcp_frame,
+													 uint32_t last_rtp_timestamp, uint32_t rtp_rate);
+SWITCH_DECLARE(void) switch_core_media_flush_pending_rtcp_event(switch_core_session_t *session);
 SWITCH_DECLARE(switch_status_t) switch_core_media_write_frame(switch_core_session_t *session,
 															  switch_frame_t *frame, switch_io_flag_t flags, int stream_id, switch_media_type_t type);
 SWITCH_DECLARE(int) switch_core_media_check_nat(switch_media_handle_t *smh, const char *network_ip);

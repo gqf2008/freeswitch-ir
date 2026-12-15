@@ -58,12 +58,25 @@ struct switch_media_plane_pair {
 static int smp_snapshot_export_public(const smp_snapshot_t *s, switch_rtp_media_plane_snapshot_t *out);
 static void smp_leg_disconnect(smp_leg_t *leg);
 static void smp_leg_export_activity(smp_leg_t *leg, switch_rtp_media_plane_snapshot_t *out);
+static void smp_leg_rtcp_rx_rtp(smp_leg_t *leg, uint32_t in_ssrc, uint32_t seq, uint32_t ts, uint64_t now_ns);
+static void smp_leg_rtcp_parse_rx(smp_leg_t *leg, const unsigned char *data, uint32_t len);
+static void smp_leg_rtcp_tick(smp_leg_t *leg, uint64_t now_ns);
+static void smp_lane_rtcp_leg_add(smp_lane_t *lane, smp_leg_t *leg);
+static void smp_lane_rtcp_leg_remove(smp_lane_t *lane, smp_leg_t *leg);
+static void smp_lane_rtcp_tick_all(smp_lane_t *lane, uint64_t now_ns);
 
 #if defined(__linux__)
 static int smp_uring_setup_lane(smp_lane_t *lane);
 static void *smp_lane_thread_uring(void *arg);
 static void smp_uring_destroy_lane(smp_lane_t *lane);
+static void smp_uring_finalize_leg(smp_lane_t *lane, smp_leg_t *leg);
 #endif
+
+static switch_status_t smp_add_pair_impl(const switch_rtp_media_plane_info_t *a,
+										 const switch_rtp_media_plane_info_t *b,
+										 uint32_t pair_token,
+										 switch_media_plane_pair_t **out_pair);
+static pthread_mutex_t g_plane_lifecycle_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 SWITCH_DECLARE(void) switch_media_plane_config_init(switch_media_plane_config_t *cfg)
 {
@@ -102,7 +115,6 @@ SWITCH_DECLARE(switch_status_t) switch_media_plane_start(const switch_media_plan
 		cfg->key_ring < 64 || cfg->key_ring > 256 ||
 		cfg->normal_ring < 16 || cfg->normal_ring > 4096 ||
 		cfg->rtcp_ring_cap < 1 || cfg->rtcp_ring_cap > 8 ||
-		(cfg->rtcp_ring_cap & (cfg->rtcp_ring_cap - 1)) != 0 ||
 		cfg->control_check_packets < 1 || cfg->control_check_packets > 4096) {
 		return SWITCH_STATUS_FALSE;
 	}
@@ -144,7 +156,9 @@ SWITCH_DECLARE(void) switch_media_plane_stop(void)
 {
 	uint32_t i;
 	int expected = SMP_STATE_RUNNING;
+	pthread_mutex_lock(&g_plane_lifecycle_mutex);
 	if (!atomic_compare_exchange_strong(&g_plane_state, &expected, SMP_STATE_DRAINING)) {
+		pthread_mutex_unlock(&g_plane_lifecycle_mutex);
 		return;
 	}
 	for (i = 0; i < g_lanes_count; i++) {
@@ -155,6 +169,7 @@ SWITCH_DECLARE(void) switch_media_plane_stop(void)
 	}
 	g_lanes_count = 0;
 	atomic_store(&g_plane_state, SMP_STATE_STOPPED);
+	pthread_mutex_unlock(&g_plane_lifecycle_mutex);
 }
 
 SWITCH_DECLARE(switch_media_plane_state_t) switch_media_plane_get_state(void)
@@ -192,10 +207,10 @@ SWITCH_DECLARE(void) switch_media_plane_get_totals(switch_media_plane_totals_t *
 	}
 }
 
-SWITCH_DECLARE(switch_status_t) switch_media_plane_add_pair(const switch_rtp_media_plane_info_t *a,
-															const switch_rtp_media_plane_info_t *b,
-															uint32_t pair_token,
-															switch_media_plane_pair_t **out_pair)
+static switch_status_t smp_add_pair_impl(const switch_rtp_media_plane_info_t *a,
+										 const switch_rtp_media_plane_info_t *b,
+										 uint32_t pair_token,
+										 switch_media_plane_pair_t **out_pair)
 {
 	smp_leg_t *la, *lb;
 	switch_media_plane_pair_t *pair;
@@ -208,6 +223,29 @@ SWITCH_DECLARE(switch_status_t) switch_media_plane_add_pair(const switch_rtp_med
 	if (a->peer_addr_len <= 0 || b->peer_addr_len <= 0 ||
 		a->peer_addr_len > (int) sizeof(struct sockaddr_storage) ||
 		b->peer_addr_len > (int) sizeof(struct sockaddr_storage)) return SWITCH_STATUS_FALSE;
+	if ((a->rtcp_enabled && (a->rtcp_fd < 0 || a->rtcp_fd == a->fd ||
+		 a->rtcp_peer_addr_len <= 0 ||
+		 a->rtcp_peer_addr_len > (int) sizeof(a->rtcp_peer_addr) ||
+		 a->rtcp_peer_addr_len > (int) sizeof(struct sockaddr_storage))) ||
+		(b->rtcp_enabled && (b->rtcp_fd < 0 || b->rtcp_fd == b->fd ||
+		 b->rtcp_peer_addr_len <= 0 ||
+		 b->rtcp_peer_addr_len > (int) sizeof(b->rtcp_peer_addr) ||
+		 b->rtcp_peer_addr_len > (int) sizeof(struct sockaddr_storage)))) return SWITCH_STATUS_FALSE;
+	if ((a->rtcp_enabled &&
+		 ((const struct sockaddr *) a->peer_addr)->sa_family != ((const struct sockaddr *) a->rtcp_peer_addr)->sa_family) ||
+		(b->rtcp_enabled &&
+		 ((const struct sockaddr *) b->peer_addr)->sa_family != ((const struct sockaddr *) b->rtcp_peer_addr)->sa_family)) {
+		return SWITCH_STATUS_FALSE;
+	}
+	if (a->rtcp_enabled && b->rtcp_enabled) {
+		if (a->rtcp_fd == b->rtcp_fd || a->rtcp_fd == b->fd || b->rtcp_fd == a->fd) {
+			return SWITCH_STATUS_FALSE;
+		}
+	} else if (a->rtcp_enabled) {
+		if (a->rtcp_fd == b->fd) return SWITCH_STATUS_FALSE;
+	} else if (b->rtcp_enabled) {
+		if (b->rtcp_fd == a->fd) return SWITCH_STATUS_FALSE;
+	}
 	/* Assign pairs to lanes in small contiguous chunks so a lane's legs stay
 	 * packed in the leg pool (better TLB/cache locality) while remaining
 	 * balanced across lanes over time. */
@@ -231,6 +269,8 @@ SWITCH_DECLARE(switch_status_t) switch_media_plane_add_pair(const switch_rtp_med
 	if (b->rtcp_enabled && b->rtcp_fd >= 0) smp_leg_set_rtcp_fd(lb, b->rtcp_fd);
 	smp_leg_seed_activity(la, a->last_media_us, a->media_timeout);
 	smp_leg_seed_activity(lb, b->last_media_us, b->media_timeout);
+	smp_leg_seed_rtcp(la, a);
+	smp_leg_seed_rtcp(lb, b);
 	pair = calloc(1, sizeof(*pair));
 	if (!pair) {
 		smp_leg_release(la);
@@ -250,6 +290,18 @@ SWITCH_DECLARE(switch_status_t) switch_media_plane_add_pair(const switch_rtp_med
 	atomic_fetch_add_explicit(&g_active_pairs, 1, memory_order_release);
 	*out_pair = pair;
 	return SWITCH_STATUS_SUCCESS;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_media_plane_add_pair(const switch_rtp_media_plane_info_t *a,
+															const switch_rtp_media_plane_info_t *b,
+															uint32_t pair_token,
+															switch_media_plane_pair_t **out_pair)
+{
+	switch_status_t st;
+	pthread_mutex_lock(&g_plane_lifecycle_mutex);
+	st = smp_add_pair_impl(a, b, pair_token, out_pair);
+	pthread_mutex_unlock(&g_plane_lifecycle_mutex);
+	return st;
 }
 
 static void smp_reap_dead_leg(smp_lane_t *lane, smp_leg_t *leg)
@@ -274,12 +326,33 @@ static void smp_reap_dead_leg(smp_lane_t *lane, smp_leg_t *leg)
 	}
 	if (!claimed) return;
 	atomic_store_explicit(&leg->state, SMP_LEG_REMOVED, memory_order_release);
+	smp_lane_rtcp_leg_remove(lane, leg);
 	smp_leg_release(leg); /* lane active reference */
 	if (leg->uring_op_ref) {
 		leg->uring_op_ref = 0;
 		smp_leg_release(leg);
 	}
 }
+
+#if defined(__linux__)
+static void smp_lane_purge_remove_q(smp_lane_t *lane, smp_leg_t *leg)
+{
+	int i;
+	if (!lane || !leg) return;
+	pthread_mutex_lock(&lane->remove_mutex);
+	for (i = 0; i < lane->remove_q_n; ) {
+		if (lane->remove_q[i] == leg) {
+			smp_leg_t *drop = lane->remove_q[i];
+			lane->remove_q[i] = lane->remove_q[lane->remove_q_n - 1];
+			lane->remove_q_n--;
+			if (drop) smp_leg_release(drop);
+		} else {
+			i++;
+		}
+	}
+	pthread_mutex_unlock(&lane->remove_mutex);
+}
+#endif
 
 static switch_status_t smp_remove_pair_impl(switch_media_plane_pair_t *pair,
 											switch_rtp_media_plane_snapshot_t *sa,
@@ -330,7 +403,14 @@ static switch_status_t smp_remove_pair_impl(switch_media_plane_pair_t *pair,
 					smp_reap_dead_leg(lane, pair->a);
 					smp_reap_dead_leg(lane, pair->b);
 				} else {
+#if defined(__linux__)
+					smp_uring_finalize_leg(lane, pair->a);
+					smp_uring_finalize_leg(lane, pair->b);
+					smp_lane_purge_remove_q(lane, pair->a);
+					smp_lane_purge_remove_q(lane, pair->b);
+#else
 					status = SWITCH_STATUS_TIMEOUT;
+#endif
 				}
 				break;
 			}
@@ -338,20 +418,38 @@ static switch_status_t smp_remove_pair_impl(switch_media_plane_pair_t *pair,
 			usleep(1000);
 		}
 	}
+	if (lane->backend == 1 && atomic_load_explicit(&lane->thread_exited, memory_order_acquire)) {
+		if (atomic_load_explicit(&pair->a->state, memory_order_acquire) != SMP_LEG_REMOVED) {
+#if defined(__linux__)
+			smp_uring_finalize_leg(lane, pair->a);
+			smp_lane_purge_remove_q(lane, pair->a);
+#endif
+		}
+		if (atomic_load_explicit(&pair->b->state, memory_order_acquire) != SMP_LEG_REMOVED) {
+#if defined(__linux__)
+			smp_uring_finalize_leg(lane, pair->b);
+			smp_lane_purge_remove_q(lane, pair->b);
+#endif
+		}
+	}
 	removed_a = atomic_load_explicit(&pair->a->state, memory_order_acquire) == SMP_LEG_REMOVED;
 	removed_b = atomic_load_explicit(&pair->b->state, memory_order_acquire) == SMP_LEG_REMOVED;
 	if (removed_a && removed_b) status = SWITCH_STATUS_SUCCESS;
 	if (removed_a) smp_leg_publish(pair->a);
 	if (removed_b) smp_leg_publish(pair->b);
+	if (removed_a) smp_leg_rtcp_publish(pair->a);
+	if (removed_b) smp_leg_rtcp_publish(pair->b);
 	if (sa && removed_a) {
 		smp_snapshot_export_public(&pair->a->snap, sa);
 		smp_leg_export_activity(pair->a, sa);
 		sa->media_timeout = pair->a->media_timeout;
+		(void) smp_leg_export_rtcp(pair->a, sa);
 	}
 	if (sb && removed_b) {
 		smp_snapshot_export_public(&pair->b->snap, sb);
 		smp_leg_export_activity(pair->b, sb);
 		sb->media_timeout = pair->b->media_timeout;
+		(void) smp_leg_export_rtcp(pair->b, sb);
 	}
 	if (removed_a) smp_leg_disconnect(pair->a);
 	if (removed_b) smp_leg_disconnect(pair->b);
@@ -364,14 +462,20 @@ static switch_status_t smp_remove_pair_impl(switch_media_plane_pair_t *pair,
 
 SWITCH_DECLARE(void) switch_media_plane_remove_pair(switch_media_plane_pair_t *pair)
 {
+	pthread_mutex_lock(&g_plane_lifecycle_mutex);
 	(void) smp_remove_pair_impl(pair, NULL, NULL);
+	pthread_mutex_unlock(&g_plane_lifecycle_mutex);
 }
 
 SWITCH_DECLARE(switch_status_t) switch_media_plane_remove_pair_ex(switch_media_plane_pair_t *pair,
 														  switch_rtp_media_plane_snapshot_t *a,
 														  switch_rtp_media_plane_snapshot_t *b)
 {
-	return smp_remove_pair_impl(pair, a, b);
+	switch_status_t st;
+	pthread_mutex_lock(&g_plane_lifecycle_mutex);
+	st = smp_remove_pair_impl(pair, a, b);
+	pthread_mutex_unlock(&g_plane_lifecycle_mutex);
+	return st;
 }
 
 SWITCH_DECLARE(void) switch_media_plane_get_pair_snapshot(switch_media_plane_pair_t *pair,
@@ -388,6 +492,7 @@ SWITCH_DECLARE(void) switch_media_plane_get_pair_snapshot(switch_media_plane_pai
 		if (smp_snapshot_export_public(&pair->a->snap, a)) {
 			smp_leg_export_activity(pair->a, a);
 			a->media_timeout = pair->a->media_timeout;
+			(void) smp_leg_export_rtcp(pair->a, a);
 		}
 	}
 	if (b) {
@@ -395,8 +500,56 @@ SWITCH_DECLARE(void) switch_media_plane_get_pair_snapshot(switch_media_plane_pai
 		if (smp_snapshot_export_public(&pair->b->snap, b)) {
 			smp_leg_export_activity(pair->b, b);
 			b->media_timeout = pair->b->media_timeout;
+			(void) smp_leg_export_rtcp(pair->b, b);
 		}
 	}
+}
+
+SWITCH_DECLARE(void *) switch_media_plane_pair_acquire_leg(switch_media_plane_pair_t *pair, int leg)
+{
+	if (!pair || (leg != 0 && leg != 1)) return NULL;
+	return (void *) smp_leg_ref(leg ? pair->b : pair->a);
+}
+
+SWITCH_DECLARE(void) switch_media_plane_leg_release(void *leg_handle)
+{
+	if (leg_handle) smp_leg_release((smp_leg_t *) leg_handle);
+}
+
+SWITCH_DECLARE(switch_status_t) switch_media_plane_leg_pop_rtcp(void *leg_handle,
+														switch_media_plane_rtcp_event_t *out)
+{
+	smp_leg_t *leg = (smp_leg_t *) leg_handle;
+	if (!leg || !out) return SWITCH_STATUS_FALSE;
+	if (!smp_rtcp_ring_pop(&leg->rtcp_ring, out)) return SWITCH_STATUS_TIMEOUT;
+	return SWITCH_STATUS_SUCCESS;
+}
+
+SWITCH_DECLARE(uint32_t) switch_media_plane_leg_discard_rtcp(void *leg_handle)
+{
+	smp_leg_t *leg = (smp_leg_t *) leg_handle;
+	smp_rtcp_event_t ev;
+	uint32_t dropped = 0;
+	if (!leg) return 0;
+	while (smp_rtcp_ring_pop(&leg->rtcp_ring, &ev)) dropped++;
+	if (dropped) {
+		leg->hot.stale_event_drops += dropped;
+		smp_leg_publish(leg);
+	}
+	return dropped;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_media_plane_leg_snapshot(void *leg_handle,
+														switch_rtp_media_plane_snapshot_t *out)
+{
+	smp_leg_t *leg = (smp_leg_t *) leg_handle;
+	if (!leg || !out) return SWITCH_STATUS_FALSE;
+	memset(out, 0, sizeof(*out));
+	if (!smp_snapshot_export_public(&leg->snap, out)) return SWITCH_STATUS_FALSE;
+	smp_leg_export_activity(leg, out);
+	out->media_timeout = leg->media_timeout;
+	(void) smp_leg_export_rtcp(leg, out);
+	return SWITCH_STATUS_SUCCESS;
 }
 
 SWITCH_DECLARE(uint64_t) smp_now_mono_ns(void)
@@ -529,7 +682,7 @@ SWITCH_DECLARE(void) smp_mpsc_destroy(smp_mpsc_ring_t *r)
 	if (!r) return;
 	free(__atomic_load_n(&r->slots, __ATOMIC_ACQUIRE));
 	__atomic_store_n(&r->slots, NULL, __ATOMIC_RELEASE);
-	r->cap = r->mask = 0;
+	r->cap = 0;
 }
 
 SWITCH_DECLARE(int) smp_mpsc_push(smp_mpsc_ring_t *r, const smp_cmd_t *cmd)
@@ -650,11 +803,13 @@ SWITCH_DECLARE(void) smp_completion_finish(smp_completion_t *c, int result, int 
 
 SWITCH_DECLARE(switch_status_t) smp_rtcp_ring_init(smp_rtcp_ring_t *r, uint32_t cap)
 {
-	if (!r || cap < 1 || cap > 8 || (cap & (cap - 1)) != 0) return SWITCH_STATUS_FALSE;
+	smp_rtcp_event_t *slots;
+	if (!r || cap < 1 || cap > 8) return SWITCH_STATUS_FALSE;
 	memset(r, 0, sizeof(*r));
+	slots = calloc(cap, sizeof(*slots));
+	if (!slots) return SWITCH_STATUS_MEMERR;
 	r->cap = cap;
-	r->mask = cap - 1;
-	r->slots = NULL;
+	r->slots = slots;
 	atomic_init(&r->head, 0);
 	atomic_init(&r->tail, 0);
 	return SWITCH_STATUS_SUCCESS;
@@ -665,37 +820,31 @@ SWITCH_DECLARE(void) smp_rtcp_ring_destroy(smp_rtcp_ring_t *r)
 	if (!r) return;
 	free(r->slots);
 	r->slots = NULL;
-	r->cap = r->mask = 0;
+	r->cap = 0;
 }
 
 SWITCH_DECLARE(int) smp_rtcp_ring_push(smp_rtcp_ring_t *r, const smp_rtcp_event_t *ev)
 {
-	uint32_t h, t;
-	if (!r || r->cap < 1 || !ev) return 0;
-	if (!__atomic_load_n(&r->slots, __ATOMIC_ACQUIRE)) {
-		smp_rtcp_event_t *slots = calloc(r->cap, sizeof(*slots));
-		if (!slots) return 0;
-		__atomic_store_n(&r->slots, slots, __ATOMIC_RELEASE);
-	}
+	uint64_t h, t;
+	if (!r || !r->slots || r->cap < 1 || !ev) return 0;
 	h = atomic_load_explicit(&r->head, memory_order_relaxed);
 	t = atomic_load_explicit(&r->tail, memory_order_acquire);
 	if (h - t >= r->cap) return 0;
-	memcpy(&r->slots[h & r->mask], ev, sizeof(*ev));
+	memcpy(&r->slots[h % r->cap], ev, sizeof(*ev));
 	atomic_store_explicit(&r->head, h + 1, memory_order_release);
 	return 1;
 }
 
 SWITCH_DECLARE(int) smp_rtcp_ring_pop(smp_rtcp_ring_t *r, smp_rtcp_event_t *out)
 {
-	uint32_t h, t;
+	uint64_t h, t;
 	smp_rtcp_event_t *slots;
-	if (!r || !out) return 0;
+	if (!r || !r->slots || !out) return 0;
 	t = atomic_load_explicit(&r->tail, memory_order_relaxed);
 	h = atomic_load_explicit(&r->head, memory_order_acquire);
 	if (h == t) return 0;
-	slots = __atomic_load_n(&r->slots, __ATOMIC_ACQUIRE);
-	if (!slots) return 0;
-	memcpy(out, &slots[t & r->mask], sizeof(*out));
+	slots = r->slots;
+	memcpy(out, &slots[t % r->cap], sizeof(*out));
 	atomic_store_explicit(&r->tail, t + 1, memory_order_release);
 	return 1;
 }
@@ -780,6 +929,40 @@ static smp_leg_t *smp_leg_alloc_storage(void)
 static void smp_leg_free_storage(smp_leg_t *leg) { free(leg); }
 #endif
 
+static void smp_rtcp_tx_init(smp_rtcp_tx_t *tx)
+{
+	if (!tx) return;
+	memset(tx, 0, sizeof(*tx));
+	atomic_init(&tx->pub.version, 0);
+	atomic_init(&tx->pub.enabled, 0);
+	atomic_init(&tx->pub.interval_ms, 0);
+	atomic_init(&tx->pub.ssrc, 0);
+	atomic_init(&tx->pub.peer_ssrc, 0);
+	atomic_init(&tx->pub.packet_count, 0);
+	atomic_init(&tx->pub.octet_count, 0);
+	atomic_init(&tx->pub.last_rpt_ts, 0);
+	atomic_init(&tx->pub.last_rpt_ext_seq, 0);
+	atomic_init(&tx->pub.last_rpt_cycle, 0);
+	atomic_init(&tx->pub.period_pkt_count, 0);
+	atomic_init(&tx->pub.pkt_count, 0);
+	atomic_init(&tx->pub.sent_pkt_count, 0);
+	atomic_init(&tx->pub.rtcp_rtp_count, 0);
+	atomic_init(&tx->pub.high_ext_seq_recv, 0);
+	atomic_init(&tx->pub.cycle, 0);
+	atomic_init(&tx->pub.bad_seq, 0);
+	atomic_init(&tx->pub.base_seq, 0);
+	atomic_init(&tx->pub.cum_lost, 0);
+	atomic_init(&tx->pub.last_recv_lsr_local, 0);
+	atomic_init(&tx->pub.last_recv_lsr_peer, 0);
+	atomic_init(&tx->pub.init, 0);
+	atomic_init(&tx->pub.last_pkt_tsdiff, 0);
+	atomic_init(&tx->pub.inter_jitter_bits, 0);
+	atomic_init(&tx->pub.rtcp_sent_packets, 0);
+	atomic_init(&tx->pub.rtcp_last_sent_us, 0);
+	atomic_init(&tx->pub.rtp_since_last_report, 0);
+	atomic_init(&tx->pub.rtcp_tx_drops, 0);
+}
+
 SWITCH_DECLARE(smp_leg_t *) smp_leg_create(int sock_fd, uint32_t pair_token, uint32_t rtcp_cap)
 {
 	smp_leg_t *leg = smp_leg_alloc_storage();
@@ -828,9 +1011,18 @@ SWITCH_DECLARE(smp_leg_t *) smp_leg_create(int sock_fd, uint32_t pair_token, uin
 	SMP_INIT_SNAP(input_ssrc_changes);
 	SMP_INIT_SNAP(downgrade_reason);
 #undef SMP_INIT_SNAP
-	if (rtcp_cap && smp_rtcp_ring_init(&leg->rtcp_ring, rtcp_cap) != SWITCH_STATUS_SUCCESS) {
-		smp_leg_free_storage(leg);
-		return NULL;
+	if (rtcp_cap) {
+		if (smp_rtcp_ring_init(&leg->rtcp_ring, rtcp_cap) != SWITCH_STATUS_SUCCESS) {
+			smp_leg_free_storage(leg);
+			return NULL;
+		}
+		leg->rtcp_tx = calloc(1, sizeof(*leg->rtcp_tx));
+		if (!leg->rtcp_tx) {
+			smp_rtcp_ring_destroy(&leg->rtcp_ring);
+			smp_leg_free_storage(leg);
+			return NULL;
+		}
+		smp_rtcp_tx_init(leg->rtcp_tx);
 	}
 	return leg;
 }
@@ -847,6 +1039,8 @@ SWITCH_DECLARE(void) smp_leg_release(smp_leg_t *leg)
 	if (atomic_fetch_sub_explicit(&leg->refcount, 1, memory_order_acq_rel) == 1) {
 		if (leg->wake) smp_wake_release(leg->wake);
 		smp_rtcp_ring_destroy(&leg->rtcp_ring);
+		free(leg->rtcp_tx);
+		leg->rtcp_tx = NULL;
 		smp_leg_free_storage(leg);
 	}
 }
@@ -1100,13 +1294,11 @@ static int smp_leg_track_in_ssrc(smp_leg_t *leg, uint32_t in_ssrc)
 	return 0;
 }
 
-#if defined(__linux__)
 static void smp_leg_publish_pair(smp_leg_t *leg)
 {
 	smp_leg_publish(leg);
 	if (leg && leg->partner) smp_leg_publish(leg->partner);
 }
-#endif
 
 static void smp_leg_export_activity(smp_leg_t *leg, switch_rtp_media_plane_snapshot_t *out)
 {
@@ -1154,9 +1346,22 @@ SWITCH_DECLARE(void) smp_leg_publish(smp_leg_t *leg)
 	atomic_store_explicit(&s->outbound_bytes, leg->hot.outbound_bytes, memory_order_relaxed);
 	{
 		uint64_t op = leg->hot.outbound_packets;
-		atomic_store_explicit(&s->sr_packet_count_total, op, memory_order_relaxed);
-		atomic_store_explicit(&s->sr_octet_count_total, op * (uint64_t) leg->frame_len, memory_order_relaxed);
-		atomic_store_explicit(&s->rtp_since_last_report, (uint32_t) op, memory_order_relaxed);
+		uint64_t ob = leg->hot.outbound_bytes;
+		uint64_t sop = op, sob = ob;
+		uint64_t hdr_bytes;
+		uint32_t since;
+		if (leg->rtcp_tx && leg->rtcp_tx->enabled) {
+			sop += leg->rtcp_tx->outbound_packets_base;
+			sob += leg->rtcp_tx->outbound_bytes_base;
+		}
+		hdr_bytes = sop * 12u;
+		since = (leg->rtcp_tx && leg->rtcp_tx->enabled) ?
+			(uint32_t) leg->rtcp_tx->stats.sent_pkt_count : (uint32_t) op;
+		atomic_store_explicit(&s->sr_packet_count_total, sop, memory_order_relaxed);
+		atomic_store_explicit(&s->sr_octet_count_total, sob > hdr_bytes ? sob - hdr_bytes : 0, memory_order_relaxed);
+		atomic_store_explicit(&s->rtp_since_last_report, since, memory_order_relaxed);
+		(void) op;
+		(void) ob;
 	}
 	atomic_store_explicit(&s->tx_drops, leg->hot.tx_drops, memory_order_relaxed);
 	atomic_store_explicit(&s->rx_drops, leg->hot.rx_drops, memory_order_relaxed);
@@ -1173,6 +1378,561 @@ SWITCH_DECLARE(void) smp_leg_publish(smp_leg_t *leg)
 	atomic_store_explicit(&s->input_ssrc_changes, leg->hot.input_ssrc_changes, memory_order_relaxed);
 	atomic_store_explicit(&s->downgrade_reason, leg->hot.downgrade_reason, memory_order_relaxed);
 	smp_snapshot_write_end(s);
+}
+
+/* ---------------- lane RTCP state / generation ---------------- */
+
+struct smp_rtcp_report_block {
+	uint32_t ssrc;
+	unsigned int fraction:8;
+	int lost:24;
+	uint32_t highest_sequence_number_received;
+	uint32_t jitter;
+	uint32_t lsr;
+	uint32_t dlsr;
+};
+
+struct smp_rtcp_sender_info {
+	uint32_t ntp_msw;
+	uint32_t ntp_lsw;
+	uint32_t ts;
+	uint32_t pc;
+	uint32_t oc;
+};
+
+struct smp_rtcp_sender_report {
+	uint32_t ssrc;
+	struct smp_rtcp_sender_info sender_info;
+	struct smp_rtcp_report_block report_block;
+};
+
+struct smp_rtcp_receiver_report {
+	uint32_t ssrc;
+	struct smp_rtcp_report_block report_block;
+};
+
+struct smp_sdes_unit {
+	unsigned char type;
+	unsigned char length;
+	char value[];
+};
+
+static uint32_t smp_be32(const unsigned char *p)
+{
+	return ((uint32_t) p[0] << 24) | ((uint32_t) p[1] << 16) |
+		((uint32_t) p[2] << 8) | (uint32_t) p[3];
+}
+
+static uint32_t smp_calc_local_lsr_now(void)
+{
+	switch_time_t now = switch_micro_time_now();
+	uint32_t sec = (uint32_t) (now / 1000000);
+	uint32_t ntp_sec = sec + 2208988800UL;
+	uint32_t ntp_usec = (uint32_t) (now - ((switch_time_t) sec * 1000000));
+	return (uint32_t) (ntp_usec * 0.065536) | (ntp_sec & 0x0000ffffu) << 16;
+}
+
+static void smp_leg_rtcp_pub_begin(smp_rtcp_pub_t *p)
+{
+	atomic_fetch_add_explicit(&p->version, 1, memory_order_acq_rel);
+}
+
+static void smp_leg_rtcp_pub_end(smp_rtcp_pub_t *p)
+{
+	atomic_fetch_add_explicit(&p->version, 1, memory_order_release);
+}
+
+SWITCH_DECLARE(void) smp_leg_rtcp_publish(smp_leg_t *leg)
+{
+	smp_rtcp_tx_t *tx;
+	smp_rtcp_pub_t *p;
+	double jitter = 0.0;
+	uint64_t jitter_bits = 0;
+	uint32_t since;
+	if (!leg || !leg->rtcp_tx) return;
+	tx = leg->rtcp_tx;
+	p = &tx->pub;
+	jitter = tx->stats.inter_jitter;
+	memcpy(&jitter_bits, &jitter, sizeof(jitter_bits));
+	since = (uint32_t) tx->stats.sent_pkt_count;
+	smp_leg_rtcp_pub_begin(p);
+	atomic_store_explicit(&p->enabled, tx->enabled ? 1u : 0u, memory_order_relaxed);
+	atomic_store_explicit(&p->interval_ms, tx->interval_ms, memory_order_relaxed);
+	atomic_store_explicit(&p->ssrc, tx->stats.ssrc, memory_order_relaxed);
+	atomic_store_explicit(&p->peer_ssrc, tx->stats.peer_ssrc, memory_order_relaxed);
+	atomic_store_explicit(&p->packet_count, tx->stats.packet_count, memory_order_relaxed);
+	atomic_store_explicit(&p->octet_count, tx->stats.octet_count, memory_order_relaxed);
+	atomic_store_explicit(&p->last_rpt_ts, tx->stats.last_rpt_ts, memory_order_relaxed);
+	atomic_store_explicit(&p->last_rpt_ext_seq, tx->stats.last_rpt_ext_seq, memory_order_relaxed);
+	atomic_store_explicit(&p->last_rpt_cycle, tx->stats.last_rpt_cycle, memory_order_relaxed);
+	atomic_store_explicit(&p->period_pkt_count, tx->stats.period_pkt_count, memory_order_relaxed);
+	atomic_store_explicit(&p->pkt_count, tx->stats.pkt_count, memory_order_relaxed);
+	atomic_store_explicit(&p->sent_pkt_count, tx->stats.sent_pkt_count, memory_order_relaxed);
+	atomic_store_explicit(&p->rtcp_rtp_count, tx->stats.rtcp_rtp_count, memory_order_relaxed);
+	atomic_store_explicit(&p->high_ext_seq_recv, tx->stats.high_ext_seq_recv, memory_order_relaxed);
+	atomic_store_explicit(&p->cycle, tx->stats.cycle, memory_order_relaxed);
+	atomic_store_explicit(&p->bad_seq, tx->stats.bad_seq, memory_order_relaxed);
+	atomic_store_explicit(&p->base_seq, tx->stats.base_seq, memory_order_relaxed);
+	atomic_store_explicit(&p->cum_lost, tx->stats.cum_lost, memory_order_relaxed);
+	atomic_store_explicit(&p->last_recv_lsr_local, tx->stats.last_recv_lsr_local, memory_order_relaxed);
+	atomic_store_explicit(&p->last_recv_lsr_peer, tx->stats.last_recv_lsr_peer, memory_order_relaxed);
+	atomic_store_explicit(&p->init, tx->stats.init, memory_order_relaxed);
+	atomic_store_explicit(&p->last_pkt_tsdiff, tx->stats.last_pkt_tsdiff, memory_order_relaxed);
+	atomic_store_explicit(&p->inter_jitter_bits, jitter_bits, memory_order_relaxed);
+	atomic_store_explicit(&p->rtcp_sent_packets, tx->sent_packets, memory_order_relaxed);
+	atomic_store_explicit(&p->rtcp_last_sent_us, tx->last_sent_us, memory_order_relaxed);
+	atomic_store_explicit(&p->rtp_since_last_report, since, memory_order_relaxed);
+	atomic_store_explicit(&p->rtcp_tx_drops, tx->tx_drops, memory_order_relaxed);
+	smp_leg_rtcp_pub_end(p);
+}
+
+SWITCH_DECLARE(int) smp_leg_export_rtcp(smp_leg_t *leg, switch_rtp_media_plane_snapshot_t *out)
+{
+	smp_rtcp_tx_t *tx;
+	smp_rtcp_pub_t *p;
+	uint64_t v1, v2, jitter_bits;
+	double jitter;
+	int tries;
+	if (!leg || !out || !leg->rtcp_tx) return 0;
+	tx = leg->rtcp_tx;
+	p = &tx->pub;
+	for (tries = 0; tries < 4096; tries++) {
+		v1 = atomic_load_explicit(&p->version, memory_order_acquire);
+		if (v1 & 1u) continue;
+		out->rtcp_enabled = atomic_load_explicit(&p->enabled, memory_order_relaxed);
+		out->rtcp_interval = atomic_load_explicit(&p->interval_ms, memory_order_relaxed);
+		out->rtcp.ssrc = atomic_load_explicit(&p->ssrc, memory_order_relaxed);
+		out->rtcp.peer_ssrc = atomic_load_explicit(&p->peer_ssrc, memory_order_relaxed);
+		out->rtcp.packet_count = atomic_load_explicit(&p->packet_count, memory_order_relaxed);
+		out->rtcp.octet_count = atomic_load_explicit(&p->octet_count, memory_order_relaxed);
+		out->rtcp.last_rpt_ts = atomic_load_explicit(&p->last_rpt_ts, memory_order_relaxed);
+		out->rtcp.last_rpt_ext_seq = atomic_load_explicit(&p->last_rpt_ext_seq, memory_order_relaxed);
+		out->rtcp.last_rpt_cycle = (uint16_t) atomic_load_explicit(&p->last_rpt_cycle, memory_order_relaxed);
+		out->rtcp.period_pkt_count = (uint16_t) atomic_load_explicit(&p->period_pkt_count, memory_order_relaxed);
+		out->rtcp.pkt_count = (uint16_t) atomic_load_explicit(&p->pkt_count, memory_order_relaxed);
+		out->rtcp.sent_pkt_count = (uint16_t) atomic_load_explicit(&p->sent_pkt_count, memory_order_relaxed);
+		out->rtcp.rtcp_rtp_count = atomic_load_explicit(&p->rtcp_rtp_count, memory_order_relaxed);
+		out->rtcp.high_ext_seq_recv = atomic_load_explicit(&p->high_ext_seq_recv, memory_order_relaxed);
+		out->rtcp.cycle = (uint16_t) atomic_load_explicit(&p->cycle, memory_order_relaxed);
+		out->rtcp.bad_seq = atomic_load_explicit(&p->bad_seq, memory_order_relaxed);
+		out->rtcp.base_seq = (uint16_t) atomic_load_explicit(&p->base_seq, memory_order_relaxed);
+		out->rtcp.cum_lost = atomic_load_explicit(&p->cum_lost, memory_order_relaxed);
+		out->rtcp.last_recv_lsr_local = atomic_load_explicit(&p->last_recv_lsr_local, memory_order_relaxed);
+		out->rtcp.last_recv_lsr_peer = atomic_load_explicit(&p->last_recv_lsr_peer, memory_order_relaxed);
+		out->rtcp.init = atomic_load_explicit(&p->init, memory_order_relaxed);
+		out->rtcp.last_pkt_tsdiff = atomic_load_explicit(&p->last_pkt_tsdiff, memory_order_relaxed);
+		jitter_bits = atomic_load_explicit(&p->inter_jitter_bits, memory_order_relaxed);
+		memcpy(&jitter, &jitter_bits, sizeof(jitter));
+		out->rtcp.inter_jitter = jitter;
+		out->rtcp_sent_packets = atomic_load_explicit(&p->rtcp_sent_packets, memory_order_relaxed);
+		out->rtcp_last_sent_us = atomic_load_explicit(&p->rtcp_last_sent_us, memory_order_relaxed);
+		out->rtp_since_last_report = atomic_load_explicit(&p->rtp_since_last_report, memory_order_relaxed);
+		out->rtcp_tx_drops = atomic_load_explicit(&p->rtcp_tx_drops, memory_order_relaxed);
+		atomic_thread_fence(memory_order_acquire);
+		v2 = atomic_load_explicit(&p->version, memory_order_relaxed);
+		if (v2 == v1) return 1;
+	}
+	memset(&out->rtcp, 0, sizeof(out->rtcp));
+	out->rtcp_enabled = 0;
+	out->rtcp_sent_packets = 0;
+	out->rtcp_interval = 0;
+	out->rtcp_last_sent_us = 0;
+	out->rtcp_tx_drops = 0;
+	return 0;
+}
+
+static void smp_lane_rtcp_stats_reset(smp_rtcp_tx_t *tx, uint32_t in_ssrc, uint16_t seq, uint64_t now_ns)
+{
+	switch_rtcp_numbers_t *st;
+	if (!tx) return;
+	st = &tx->stats;
+	st->ssrc = in_ssrc;
+	st->last_rpt_ts = (uint32_t) (now_ns / 125000ULL);
+	st->init = 1;
+	st->last_rpt_ext_seq = 0;
+	st->last_rpt_cycle = 0;
+	st->last_pkt_tsdiff = 0;
+	st->inter_jitter = 0;
+	st->cycle = 0;
+	st->high_ext_seq_recv = seq;
+	st->base_seq = seq;
+	st->bad_seq = (1u << 16) + 1u;
+	st->cum_lost = 0;
+	st->period_pkt_count = 0;
+	st->sent_pkt_count = 0;
+	st->pkt_count = 0;
+	st->rtcp_rtp_count = 0;
+	tx->jitter_primed = 0;
+}
+
+static void smp_leg_rtcp_rx_rtp(smp_leg_t *leg, uint32_t in_ssrc, uint32_t seq, uint32_t ts, uint64_t now_ns)
+{
+	smp_rtcp_tx_t *tx;
+	switch_rtcp_numbers_t *st;
+	uint16_t pkt_seq;
+	uint16_t max_seq;
+	uint16_t seq_diff;
+	uint32_t pkt_tsdiff;
+	uint32_t diff;
+	if (!leg || !leg->rtcp_tx || !leg->rtcp_tx->enabled) return;
+	tx = leg->rtcp_tx;
+	st = &tx->stats;
+	pkt_seq = (uint16_t) seq;
+	max_seq = (uint16_t) (st->high_ext_seq_recv & 0xffffu);
+	seq_diff = (uint16_t) (pkt_seq - max_seq);
+	if (seq_diff < 3000) {
+		uint32_t ext;
+		if (pkt_seq < max_seq) st->cycle++;
+		ext = ((uint32_t) st->cycle << 16) | pkt_seq;
+		if (ext > st->high_ext_seq_recv) st->high_ext_seq_recv = ext;
+	} else if (seq_diff <= (uint16_t) (65536 - 100)) {
+		if ((uint32_t) pkt_seq == st->bad_seq) {
+			smp_lane_rtcp_stats_reset(tx, in_ssrc, pkt_seq, now_ns);
+		} else {
+			st->bad_seq = (uint32_t) ((pkt_seq + 1) & 0xffffu);
+		}
+		return;
+	}
+	if (in_ssrc != st->ssrc || !st->init) {
+		smp_lane_rtcp_stats_reset(tx, in_ssrc, pkt_seq, now_ns);
+	}
+	st->period_pkt_count++;
+	st->pkt_count++;
+	{
+		uint32_t arrival = (uint32_t) (now_ns / 125000ULL);
+		int32_t d = (int32_t) (arrival - ts);
+		if (d < 0) d = -d;
+		pkt_tsdiff = (uint32_t) d;
+	}
+	if (st->pkt_count < 2 || !tx->jitter_primed) {
+		st->last_pkt_tsdiff = pkt_tsdiff;
+		tx->jitter_primed = 1;
+	} else {
+		int32_t d = (int32_t) (pkt_tsdiff - st->last_pkt_tsdiff);
+		if (d < 0) d = -d;
+		diff = (uint32_t) d;
+		st->last_pkt_tsdiff = pkt_tsdiff;
+		st->inter_jitter += (((double) diff - st->inter_jitter) / 16.0);
+	}
+	tx->dirty = 1;
+}
+
+static void smp_leg_rtcp_parse_rx(smp_leg_t *leg, const unsigned char *data, uint32_t len)
+{
+	smp_rtcp_tx_t *tx;
+	switch_rtcp_numbers_t *st;
+	uint32_t off = 0;
+	int changed = 0;
+	if (!leg || !data || !leg->rtcp_tx || !leg->rtcp_tx->enabled) return;
+	tx = leg->rtcp_tx;
+	st = &tx->stats;
+	while (off + 4 <= len) {
+		uint8_t pt = data[off + 1];
+		uint32_t plen = (((uint32_t) data[off + 2] << 8) | (uint32_t) data[off + 3]) * 4u + 4u;
+		if (plen < 4u || plen > len - off) break;
+		if (pt == _RTCP_PT_SR && plen >= 28u) {
+			uint32_t ssrc = smp_be32(data + off + 4);
+			uint32_t ntp_msw = smp_be32(data + off + 8);
+			uint32_t ntp_lsw = smp_be32(data + off + 12);
+			uint32_t lsr = ((ntp_lsw & 0xffff0000u) >> 16) | ((ntp_msw & 0x0000ffffu) << 16);
+			st->peer_ssrc = ssrc;
+			st->packet_count = smp_be32(data + off + 20);
+			st->octet_count = smp_be32(data + off + 24);
+			st->last_recv_lsr_peer = htonl(lsr);
+			st->last_recv_lsr_local = smp_calc_local_lsr_now();
+			changed = 1;
+		} else if (pt == _RTCP_PT_RR && plen >= 8u) {
+			st->peer_ssrc = smp_be32(data + off + 4);
+			changed = 1;
+		}
+		off += plen;
+	}
+	if (changed) {
+		tx->dirty = 1;
+		smp_leg_rtcp_publish(leg);
+		tx->dirty = 0;
+	}
+}
+
+SWITCH_DECLARE(void) smp_leg_seed_rtcp(smp_leg_t *leg, const switch_rtp_media_plane_info_t *info)
+{
+	smp_rtcp_tx_t *tx;
+	if (!leg || !leg->rtcp_tx || !info) return;
+	tx = leg->rtcp_tx;
+	tx->enabled = (info->rtcp_enabled && leg->rtcp_fd >= 0) ? 1u : 0u;
+	tx->interval_ms = info->rtcp_interval;
+	tx->sent_packets = info->rtcp_sent_packets;
+	tx->last_sent_us = info->rtcp_last_sent_us;
+	tx->remote_ssrc = info->remote_ssrc;
+	tx->only_receiver = info->rtcp_only_receiver ? 1u : 0u;
+	tx->send_rr = 0;
+	tx->stats = info->rtcp;
+	tx->tx_drops = info->rtcp_tx_drops;
+	tx->outbound_packets_base = info->outbound_packets_base;
+	tx->outbound_bytes_base = info->outbound_bytes_base;
+	tx->jitter_primed = 0;
+	tx->stats.last_pkt_tsdiff = 0;
+	if (info->last_in_ts) leg->hot.last_in_ts = info->last_in_ts;
+	smp_leg_publish(leg);
+	smp_leg_rtcp_publish(leg);
+	tx->dirty = 0;
+}
+
+static void smp_rtcp_fill_sender_info(const smp_leg_t *leg, const smp_rtcp_tx_t *tx,
+									  struct smp_rtcp_sender_info *si)
+{
+	switch_time_t now = switch_micro_time_now();
+	uint32_t sec = (uint32_t) (now / 1000000);
+	uint32_t ntp_sec = sec + 2208988800UL;
+	uint32_t ntp_usec = (uint32_t) (now - ((switch_time_t) sec * 1000000));
+	uint64_t total_packets = leg->hot.outbound_packets + tx->outbound_packets_base;
+	uint64_t total_bytes = leg->hot.outbound_bytes + tx->outbound_bytes_base;
+	uint64_t hdr_bytes = total_packets * (uint64_t) sizeof(switch_rtp_hdr_t);
+	uint64_t oc = total_bytes > hdr_bytes ? total_bytes - hdr_bytes : 0;
+	si->ntp_msw = htonl(ntp_sec);
+	si->ntp_lsw = htonl((uint32_t) (ntp_usec * (double) (((uint64_t) 1) << 32) * 1.0e-6));
+	si->ts = htonl(leg->hot.last_sent_ts);
+	si->pc = htonl((uint32_t) total_packets);
+	si->oc = htonl((uint32_t) oc);
+}
+
+static void smp_rtcp_fill_report_block(smp_rtcp_tx_t *tx, struct smp_rtcp_report_block *rb, int16_t extra_expected)
+{
+	switch_rtcp_numbers_t *st = &tx->stats;
+	uint32_t expected_pkt;
+	int32_t pkt_lost;
+	uint32_t dlsr = 0;
+	if (st->rtcp_rtp_count == 0) {
+		expected_pkt = st->high_ext_seq_recv - st->base_seq + 1u;
+	} else {
+		expected_pkt = st->high_ext_seq_recv - st->last_rpt_ext_seq + extra_expected;
+	}
+	pkt_lost = (int32_t) expected_pkt - (int32_t) st->period_pkt_count;
+	if (pkt_lost < 0) pkt_lost = 0;
+	st->cum_lost = st->cum_lost + (uint32_t) pkt_lost;
+	if (expected_pkt > 0 && pkt_lost > 0) {
+		rb->fraction = (pkt_lost == (int32_t) expected_pkt ? 255u : (uint8_t) ((uint32_t) pkt_lost * 256u / expected_pkt));
+	} else {
+		rb->fraction = 0;
+	}
+#if SWITCH_BYTE_ORDER == __BIG_ENDIAN
+	rb->lost = st->cum_lost;
+#else
+	rb->lost = htonl(st->cum_lost) >> 8;
+#endif
+	rb->highest_sequence_number_received = htonl(st->high_ext_seq_recv);
+	rb->jitter = htonl((uint32_t) st->inter_jitter);
+	if (st->last_recv_lsr_local) {
+		uint32_t lsr_now = smp_calc_local_lsr_now();
+		if (lsr_now > st->last_recv_lsr_local) dlsr = lsr_now - st->last_recv_lsr_local;
+	}
+	rb->lsr = st->last_recv_lsr_peer;
+	rb->dlsr = htonl(dlsr);
+	if (st->peer_ssrc) {
+		rb->ssrc = htonl(st->peer_ssrc);
+	} else {
+		rb->ssrc = htonl(tx->remote_ssrc);
+	}
+	st->rtcp_rtp_count++;
+}
+
+static void smp_leg_rtcp_send_packet(smp_leg_t *leg, const unsigned char *pkt, size_t len)
+{
+	smp_rtcp_tx_t *tx = leg->rtcp_tx;
+	ssize_t sent;
+	if (leg->rtcp_fd < 0 || leg->rtcp_peer_addr_len <= 0) return;
+	if (leg->rtcp_conn_owned) {
+		sent = send(leg->rtcp_fd, pkt, len, MSG_DONTWAIT);
+	} else {
+		sent = sendto(leg->rtcp_fd, pkt, len, MSG_DONTWAIT,
+					  (const struct sockaddr *) &leg->rtcp_peer_addr, leg->rtcp_peer_addr_len);
+	}
+	if (sent != (ssize_t) len) {
+		tx->tx_drops++;
+		if (sent < 0) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "media-plane RTCP send failed: %d\n", errno);
+		}
+	}
+}
+
+static void smp_leg_rtcp_tick(smp_leg_t *leg, uint64_t now_ns)
+{
+	smp_rtcp_tx_t *tx;
+	switch_rtcp_numbers_t *st;
+	unsigned char pkt[512];
+	switch_rtcp_hdr_t *hdr;
+	size_t rtcp_bytes;
+	int64_t now_us;
+	int rate;
+	int rtcp_ok = 0;
+	int force_send_rr = 0;
+	int is_only_receiver = 0;
+	uint64_t drops_before;
+	if (!leg || !leg->rtcp_tx) return;
+	tx = leg->rtcp_tx;
+	if (!tx->enabled || leg->rtcp_fd < 0) return;
+	if (tx->interval_ms == 0 || leg->hot.downgrade_reason) {
+		if (tx->dirty) {
+			smp_leg_rtcp_publish(leg);
+			tx->dirty = 0;
+		}
+		return;
+	}
+	st = &tx->stats;
+	now_us = (int64_t) switch_micro_time_now();
+	rate = (int) tx->interval_ms;
+	if (tx->send_rr) {
+		tx->send_rr = 0;
+		rtcp_ok = 1;
+		force_send_rr = 1;
+	}
+	if (tx->sent_packets < 4) {
+		rate = 4000;
+	}
+	if (!rtcp_ok && (tx->last_sent_us == 0 ||
+					 (int) ((now_us - (int64_t) tx->last_sent_us) / 1000) > rate)) {
+		rtcp_ok = 1;
+	}
+	if (!rtcp_ok) {
+		if (tx->dirty) {
+			smp_leg_rtcp_publish(leg);
+			tx->dirty = 0;
+		}
+		return;
+	}
+	tx->last_sent_us = (uint64_t) now_us;
+	tx->sent_packets++;
+	is_only_receiver = tx->only_receiver ? 1 : 0;
+	memset(pkt, 0, sizeof(pkt));
+	hdr = (switch_rtcp_hdr_t *) pkt;
+	hdr->version = 2;
+	hdr->p = 0;
+	if (!st->sent_pkt_count || is_only_receiver || force_send_rr) {
+		struct smp_rtcp_receiver_report *rr;
+		hdr->type = _RTCP_PT_RR;
+		hdr->count = 1;
+		rr = (struct smp_rtcp_receiver_report *) (pkt + 4);
+		rr->ssrc = htonl(leg->hot.ssrc);
+		rtcp_bytes = sizeof(switch_rtcp_hdr_t) + sizeof(uint32_t) + sizeof(struct smp_rtcp_report_block);
+		smp_rtcp_fill_report_block(tx, &rr->report_block, 0);
+	} else {
+		struct smp_rtcp_sender_report *sr;
+		hdr->type = _RTCP_PT_SR;
+		hdr->count = 1;
+		sr = (struct smp_rtcp_sender_report *) (pkt + 4);
+		sr->ssrc = htonl(leg->hot.ssrc);
+		rtcp_bytes = sizeof(switch_rtcp_hdr_t) + sizeof(uint32_t) + sizeof(struct smp_rtcp_sender_info);
+		smp_rtcp_fill_sender_info(leg, tx, &sr->sender_info);
+		rtcp_bytes += sizeof(struct smp_rtcp_report_block);
+		smp_rtcp_fill_report_block(tx, &sr->report_block, 0);
+		st->sent_pkt_count = 0;
+	}
+	hdr->length = htons((uint16_t) (rtcp_bytes / 4) - 1);
+	{
+		size_t sdes_bytes = sizeof(switch_rtcp_hdr_t) + sizeof(uint32_t);
+		unsigned char *sp = pkt + rtcp_bytes;
+		switch_rtcp_hdr_t *sdes = (switch_rtcp_hdr_t *) sp;
+		uint32_t ssrc_be = htonl(leg->hot.ssrc);
+		unsigned char *p;
+		struct smp_sdes_unit *unit;
+		char value[80];
+		sdes->version = 2;
+		sdes->p = 0;
+		sdes->count = 1;
+		sdes->type = _RTCP_PT_SDES;
+		memcpy(sp + sizeof(switch_rtcp_hdr_t), &ssrc_be, sizeof(ssrc_be));
+		p = sp + sdes_bytes;
+		unit = (struct smp_sdes_unit *) p;
+		unit->type = _RTCP_SDES_CNAME;
+		snprintf(value, sizeof(value), "%x", leg->hot.ssrc);
+		unit->length = (unsigned char) strlen(value);
+		memcpy(unit->value, value, unit->length);
+		sdes_bytes += sizeof(*unit) + unit->length;
+		p = sp + sdes_bytes;
+		unit = (struct smp_sdes_unit *) p;
+		unit->type = _RTCP_SDES_NOTE;
+		snprintf(value, sizeof(value), "FreeSWITCH.org -- Come to ClueCon.com");
+		unit->length = (unsigned char) strlen(value);
+		memcpy(unit->value, value, unit->length);
+		sdes_bytes += sizeof(*unit) + unit->length;
+		sdes_bytes++;
+		sdes_bytes += 4 - (sdes_bytes % 4);
+		sdes->length = htons((uint16_t) (sdes_bytes / 4) - 1);
+		if (rtcp_bytes + sdes_bytes > sizeof(pkt)) sdes_bytes = sizeof(pkt) - rtcp_bytes;
+		rtcp_bytes += sdes_bytes;
+	}
+	if (hdr->count) {
+		st->last_rpt_cycle = st->cycle;
+		st->last_rpt_ext_seq = st->high_ext_seq_recv;
+		st->last_rpt_ts = (uint32_t) (now_ns / 125000ULL);
+		st->period_pkt_count = 0;
+	}
+	smp_leg_rtcp_publish(leg);
+	tx->dirty = 0;
+	drops_before = tx->tx_drops;
+	smp_leg_rtcp_send_packet(leg, pkt, rtcp_bytes);
+	if (tx->tx_drops != drops_before) tx->dirty = 1;
+	(void) st;
+}
+
+static void smp_lane_rtcp_leg_add(smp_lane_t *lane, smp_leg_t *leg)
+{
+	uint32_t i;
+	if (!lane || !leg || leg->rtcp_fd < 0 || !leg->rtcp_tx) return;
+	pthread_mutex_lock(&lane->rtcp_legs_mutex);
+	for (i = 0; i < lane->rtcp_legs_n; i++) {
+		if (lane->rtcp_legs[i] == leg) {
+			pthread_mutex_unlock(&lane->rtcp_legs_mutex);
+			return;
+		}
+	}
+	if (lane->rtcp_legs_n < SMP_MAX_SLOTS) {
+		lane->rtcp_legs[lane->rtcp_legs_n++] = leg;
+	}
+	pthread_mutex_unlock(&lane->rtcp_legs_mutex);
+}
+
+static void smp_lane_rtcp_leg_remove(smp_lane_t *lane, smp_leg_t *leg)
+{
+	uint32_t i;
+	if (!lane || !leg || !lane->rtcp_legs) return;
+	pthread_mutex_lock(&lane->rtcp_legs_mutex);
+	for (i = 0; i < lane->rtcp_legs_n; i++) {
+		if (lane->rtcp_legs[i] == leg) {
+			lane->rtcp_legs[i] = lane->rtcp_legs[lane->rtcp_legs_n - 1];
+			lane->rtcp_legs_n--;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&lane->rtcp_legs_mutex);
+}
+
+static void smp_lane_rtcp_tick_all(smp_lane_t *lane, uint64_t now_ns)
+{
+	smp_leg_t *chunk[128];
+	uint32_t off = 0;
+	if (!lane || !lane->rtcp_legs) return;
+	if (now_ns - lane->last_rtcp_tick_ns < 10000000ULL) return;
+	lane->last_rtcp_tick_ns = now_ns;
+	for (;;) {
+		uint32_t i, n;
+		pthread_mutex_lock(&lane->rtcp_legs_mutex);
+		if (off >= lane->rtcp_legs_n) {
+			pthread_mutex_unlock(&lane->rtcp_legs_mutex);
+			break;
+		}
+		n = lane->rtcp_legs_n - off;
+		if (n > (uint32_t) (sizeof(chunk) / sizeof(chunk[0]))) n = (uint32_t) (sizeof(chunk) / sizeof(chunk[0]));
+		for (i = 0; i < n; i++) chunk[i] = lane->rtcp_legs[off + i];
+		off += n;
+		pthread_mutex_unlock(&lane->rtcp_legs_mutex);
+		for (i = 0; i < n; i++) {
+			smp_leg_t *leg = chunk[i];
+			if (leg && atomic_load_explicit(&leg->state, memory_order_acquire) == SMP_LEG_ACTIVE) {
+				smp_leg_rtcp_tick(leg, now_ns);
+			}
+		}
+	}
 }
 
 /* ---------------- lane poll/relay ---------------- */
@@ -1345,11 +2105,13 @@ SWITCH_DECLARE(switch_status_t) smp_lane_init(smp_lane_t *lane, uint32_t idx, ui
 	lane->uring_ctx = NULL;
 	lane->slots = calloc(SMP_MAX_SLOTS, sizeof(*lane->slots));
 	lane->legs = calloc(SMP_MAX_SLOTS, sizeof(*lane->legs));
+	lane->rtcp_legs = calloc(SMP_MAX_SLOTS, sizeof(*lane->rtcp_legs));
 	lane->add_q = calloc(SMP_MAX_SLOTS, sizeof(*lane->add_q));
 	lane->remove_q = calloc(SMP_MAX_SLOTS, sizeof(*lane->remove_q));
-	if (!lane->slots || !lane->legs || !lane->add_q || !lane->remove_q) {
+	if (!lane->slots || !lane->legs || !lane->rtcp_legs || !lane->add_q || !lane->remove_q) {
 		free(lane->slots);
 		free(lane->legs);
+		free(lane->rtcp_legs);
 		free(lane->add_q);
 		free(lane->remove_q);
 		close(lane->epfd);
@@ -1365,6 +2127,7 @@ SWITCH_DECLARE(switch_status_t) smp_lane_init(smp_lane_t *lane, uint32_t idx, ui
 		smp_mpsc_destroy(&lane->normal_ring);
 		free(lane->slots);
 		free(lane->legs);
+		free(lane->rtcp_legs);
 		free(lane->add_q);
 		free(lane->remove_q);
 		close(lane->epfd);
@@ -1372,6 +2135,9 @@ SWITCH_DECLARE(switch_status_t) smp_lane_init(smp_lane_t *lane, uint32_t idx, ui
 		close(lane->wake_wr);
 		return SWITCH_STATUS_GENERR;
 	}
+	pthread_mutex_init(&lane->rtcp_legs_mutex, NULL);
+	lane->rtcp_legs_n = 0;
+	lane->last_rtcp_tick_ns = 0;
 	atomic_init(&lane->stop, 0);
 	atomic_init(&lane->drain, 0);
 	atomic_init(&lane->remove_retry, 0);
@@ -1390,8 +2156,10 @@ SWITCH_DECLARE(switch_status_t) smp_lane_init(smp_lane_t *lane, uint32_t idx, ui
 	if (smp_poll_add(lane->epfd, lane->wake_rd, tok0) != 0) {
 		smp_mpsc_destroy(&lane->key_ring);
 		smp_mpsc_destroy(&lane->normal_ring);
+		pthread_mutex_destroy(&lane->rtcp_legs_mutex);
 		free(lane->slots);
 		free(lane->legs);
+		free(lane->rtcp_legs);
 		free(lane->add_q);
 		free(lane->remove_q);
 		close(lane->epfd);
@@ -1456,8 +2224,10 @@ SWITCH_DECLARE(void) smp_lane_destroy(smp_lane_t *lane)
 	smp_mpsc_destroy(&lane->normal_ring);
 	free(lane->slots);
 	free(lane->legs);
+	free(lane->rtcp_legs);
 	free(lane->add_q);
 	free(lane->remove_q);
+	pthread_mutex_destroy(&lane->rtcp_legs_mutex);
 	if (lane->epfd >= 0) close(lane->epfd);
 	if (lane->wake_rd >= 0) close(lane->wake_rd);
 	if (lane->wake_wr >= 0) close(lane->wake_wr);
@@ -1497,7 +2267,7 @@ static void smp_lane_process_rtp(smp_lane_t *lane, smp_leg_t *leg, int fd)
 	struct iovec iov;
 	socklen_t flen = sizeof(from);
 	uint64_t now_ns;
-	uint32_t seq, ssrc, ts, in_seq;
+	uint32_t seq, ssrc, ts, in_seq, in_ssrc, in_ts;
 	ssize_t n;
 	smp_leg_t *out;
 	if (!leg) return;
@@ -1552,16 +2322,19 @@ static void smp_lane_process_rtp(smp_lane_t *lane, smp_leg_t *leg, int fd)
 	}
 	now_ns = smp_now_mono_ns();
 	in_seq = ((uint32_t) buf[2] << 8) | (uint32_t) buf[3];
-	smp_leg_track_in_ssrc(leg, ((uint32_t) buf[8] << 24) | ((uint32_t) buf[9] << 16) |
-		((uint32_t) buf[10] << 8) | (uint32_t) buf[11]);
+	in_ssrc = ((uint32_t) buf[8] << 24) | ((uint32_t) buf[9] << 16) |
+		((uint32_t) buf[10] << 8) | (uint32_t) buf[11];
+	in_ts = ((uint32_t) buf[4] << 24) | ((uint32_t) buf[5] << 16) |
+		((uint32_t) buf[6] << 8) | (uint32_t) buf[7];
+	smp_leg_track_in_ssrc(leg, in_ssrc);
 	leg->hot.last_in_seq = in_seq;
 	leg->hot.last_in_seq_valid = 1;
-	leg->hot.last_in_ts = ((uint32_t) buf[4] << 24) | ((uint32_t) buf[5] << 16) |
-		((uint32_t) buf[6] << 8) | (uint32_t) buf[7];
+	leg->hot.last_in_ts = in_ts;
 	leg->hot.inbound_packets++;
 	leg->hot.inbound_bytes += (uint64_t) n;
 	leg->hot.last_rx_ns = now_ns;
 	smp_leg_mark_activity(leg, now_ns);
+	smp_leg_rtcp_rx_rtp(leg, in_ssrc, in_seq, in_ts, now_ns);
 	lane->stat_rx_valid++;
 	lane->stat_tx_attempt++;
 	out = leg->partner;
@@ -1586,6 +2359,10 @@ static void smp_lane_process_rtp(smp_lane_t *lane, smp_leg_t *leg, int fd)
 			out->hot.outbound_packets++;
 			out->hot.outbound_bytes += (uint64_t) n;
 			out->hot.last_tx_ns = smp_now_mono_ns();
+			if (out->rtcp_tx && out->rtcp_tx->enabled) {
+				out->rtcp_tx->stats.sent_pkt_count++;
+				out->rtcp_tx->dirty = 1;
+			}
 		} else {
 			lane->stat_tx_drop++;
 			out->hot.tx_drops++;
@@ -1597,35 +2374,87 @@ static void smp_lane_process_rtp(smp_lane_t *lane, smp_leg_t *leg, int fd)
 	(void) lane;
 }
 
+SWITCH_DECLARE(int) smp_rtcp_validate_datagram(const unsigned char *data, uint32_t len, uint32_t *fresh_out)
+{
+	uint32_t off = 0;
+	uint32_t fresh = 0;
+	if (!data || len < 12u || len > SWITCH_MEDIA_PLANE_RTCP_EVENT_MAX || !fresh_out) return 0;
+	while (off + 4 <= len) {
+		uint32_t plen;
+		uint32_t rc;
+		uint8_t pt;
+		if ((data[off] >> 6) != 2u) return 0;
+		pt = data[off + 1];
+		if (pt < 195 || pt > 209) return 0;
+		plen = (((uint32_t) data[off + 2] << 8) | (uint32_t) data[off + 3]) * 4u + 4u;
+		if (plen < 4u || plen > len - off) return 0;
+		{
+			uint32_t min_len = 4u;
+			if (pt == 200 || pt == 201) {
+				rc = (uint32_t) (data[off] & 0x1fu);
+				min_len = pt == 200 ? 28u + rc * 24u : 8u + rc * 24u;
+				if (plen < min_len) return 0;
+				fresh = 1;
+			}
+			if (data[off] & 0x20u) {
+				uint32_t pad, k;
+				if (off + plen != len) return 0;
+				pad = data[off + plen - 1];
+				if (pad < 1u || pad > plen - min_len) return 0;
+				for (k = off + plen - pad; k + 1u < off + plen; k++) {
+					if (data[k] != 0) return 0;
+				}
+			}
+		}
+		off += plen;
+	}
+	if (off != len) return 0;
+	*fresh_out = fresh;
+	return 1;
+}
+
 static void smp_leg_handle_rtcp(smp_leg_t *leg, const unsigned char *data, uint32_t len,
 								const struct sockaddr_storage *from, socklen_t flen)
 {
 	smp_rtcp_event_t ev;
+	uint32_t fresh = 0;
 	if (!leg || !data) return;
 	if (len > (uint32_t) sizeof(ev.data)) {
 		leg->hot.oversize_drops++;
 		return;
 	}
-	if (len < 8 || (data[0] >> 6) != 2u) return;
 	if (from && flen > 0 && leg->rtcp_peer_addr_len &&
 		!smp_addr_equal(&leg->rtcp_peer_addr, leg->rtcp_peer_addr_len, from, flen)) {
+		leg->hot.source_drops++;
 		return;
 	}
+	if (!smp_rtcp_validate_datagram(data, len, &fresh)) {
+		leg->hot.rx_drops++;
+		return;
+	}
+	smp_leg_rtcp_parse_rx(leg, data, len);
+	smp_leg_mark_activity(leg, smp_now_mono_ns());
+	if (!fresh) return;
 	memset(&ev, 0, sizeof(ev));
 	memcpy(ev.data, data, len);
 	ev.len = len;
+	ev.fresh = fresh;
+	ev.rtp_ts = leg->hot.last_in_ts;
 	if (from && flen > 0) {
-		ev.addrlen = (uint32_t) flen;
-		memcpy(&ev.src, from, flen <= (socklen_t) sizeof(ev.src) ? flen : sizeof(ev.src));
+		ev.addrlen = (uint32_t) (flen <= (socklen_t) sizeof(ev.src) ? flen : (socklen_t) sizeof(ev.src));
+		memcpy(ev.src, from, ev.addrlen);
 	}
-	ev.fresh = (data[1] == 200 || data[1] == 201) ? 1u : 0u;
 	if (!smp_rtcp_ring_push(&leg->rtcp_ring, &ev)) {
+		/* Ring is full: count/drop the triggering datagram and request downgrade
+		 * (v4.2 §3); queued FIFO entries remain drainable by the session. */
 		leg->hot.rtcp_event_drops++;
+		leg->hot.downgrade_reason |= SMP_FAULT_RTCP_OVERFLOW;
+		if (leg->partner) leg->partner->hot.downgrade_reason |= SMP_FAULT_RTCP_OVERFLOW;
 		if (leg->wake) smp_wake_signal(leg->wake, SMP_PENDING_FAULT, SMP_FAULT_RTCP_OVERFLOW);
-	} else if (ev.fresh && leg->wake) {
+		smp_leg_publish_pair(leg);
+	} else if (leg->wake) {
 		smp_wake_signal(leg->wake, SMP_PENDING_RTCP_EVENT, 0);
 	}
-	smp_leg_mark_activity(leg, smp_now_mono_ns());
 }
 
 static void smp_lane_process_rtcp(smp_lane_t *lane, smp_leg_t *leg, int fd)
@@ -1710,7 +2539,11 @@ static void *smp_lane_thread(void *arg)
 				}
 			} else if (role == SMP_ROLE_RTCP_INPUT) {
 				smp_lane_process_rtcp(lane, leg, fd);
-				if (slot < SMP_MAX_SLOTS && lane->legs[slot]) smp_leg_publish(leg);
+				if (slot < SMP_MAX_SLOTS && lane->legs[slot]) {
+					smp_leg_t *partner = leg->partner;
+					smp_leg_publish(leg);
+					if (partner) smp_leg_publish(partner);
+				}
 			}
 		}
 		smp_lane_publish_totals(lane);
@@ -1743,10 +2576,12 @@ static void *smp_lane_thread(void *arg)
 					}
 				}
 				atomic_store_explicit(&rl->state, SMP_LEG_REMOVED, memory_order_release);
+				smp_lane_rtcp_leg_remove(lane, rl);
 				smp_leg_release(rl); /* lane active reference */
 				smp_leg_release(rl); /* remove queue reference */
 			}
 		}
+		smp_lane_rtcp_tick_all(lane, smp_now_mono_ns());
 	}
 	free(evs);
 	atomic_store_explicit(&lane->thread_exited, 1, memory_order_release);
@@ -2126,6 +2961,7 @@ static void smp_uring_finalize_leg(smp_lane_t *lane, smp_leg_t *leg)
 	leg->uring_rtcp_pending = 0;
 	leg->uring_inflight = 0;
 	atomic_store_explicit(&leg->state, SMP_LEG_REMOVED, memory_order_release);
+	smp_lane_rtcp_leg_remove(lane, leg);
 	smp_leg_release(leg); /* lane active reference */
 	if (leg->uring_op_ref) {
 		leg->uring_op_ref = 0;
@@ -2244,6 +3080,16 @@ static void smp_uring_handle_cqe(smp_lane_t *lane, struct io_uring_cqe *cqe)
 		int n = res;
 		if (atomic_load_explicit(&leg->state, memory_order_acquire) != SMP_LEG_ACTIVE) {
 			smp_uring_clear_armed(leg, SMP_URING_BIT_RTCP_RECV);
+			/* A datagram already consumed by the kernel must still reach the
+			 * ring so the session's residual drain observes it after removal. */
+			if (n > 0 && ur && (size_t) n <= sizeof(ur->buf)) {
+				/* io_uring connects the RTCP fd, so the kernel enforces the
+				 * configured peer source; pass that peer as metadata. */
+				smp_leg_handle_rtcp(leg, ur->buf, (uint32_t) n,
+									(const struct sockaddr_storage *) &leg->rtcp_peer_addr,
+									leg->rtcp_peer_addr_len);
+				smp_leg_publish(leg);
+			}
 			smp_uring_complete_leg(lane, leg);
 			return;
 		}
@@ -2273,6 +3119,8 @@ static void smp_uring_handle_cqe(smp_lane_t *lane, struct io_uring_cqe *cqe)
 		if ((size_t) n > sizeof(ur->buf)) {
 			leg->hot.oversize_drops++;
 		} else if (n > 0) {
+			/* io_uring connects the RTCP fd, so the kernel has already filtered
+			 * the datagram to the configured peer; use that peer as metadata. */
 			smp_leg_handle_rtcp(leg, ur->buf, (uint32_t) n,
 								(const struct sockaddr_storage *) &leg->rtcp_peer_addr,
 								leg->rtcp_peer_addr_len);
@@ -2354,6 +3202,7 @@ static void smp_uring_handle_cqe(smp_lane_t *lane, struct io_uring_cqe *cqe)
 		{
 			uint64_t now_ns = u ? u->batch_now_ns : 0;
 			uint32_t in_seq = ((uint32_t) b[2] << 8) | (uint32_t) b[3];
+			uint32_t in_ssrc, in_ts;
 			uint32_t ts_be;
 			if (!now_ns) now_ns = smp_mono_ns_fast();
 			ul->rx_ns = now_ns;
@@ -2361,16 +3210,23 @@ static void smp_uring_handle_cqe(smp_lane_t *lane, struct io_uring_cqe *cqe)
 			{
 				uint32_t ssrc_be;
 				memcpy(&ssrc_be, b + 8, 4);
-				ssrc_changed = smp_leg_track_in_ssrc(leg, ntohl(ssrc_be));
+				in_ssrc = ntohl(ssrc_be);
+				ssrc_changed = smp_leg_track_in_ssrc(leg, in_ssrc);
 			}
 			leg->hot.last_in_seq = in_seq;
 			leg->hot.last_in_seq_valid = 1;
 			memcpy(&ts_be, b + 4, 4);
-			leg->hot.last_in_ts = ntohl(ts_be);
+			in_ts = ntohl(ts_be);
+			leg->hot.last_in_ts = in_ts;
 			leg->hot.inbound_packets++;
 			leg->hot.inbound_bytes += (uint64_t) n;
 			leg->hot.last_rx_ns = now_ns;
 			smp_leg_mark_activity(leg, now_ns);
+			{
+				uint64_t rtcp_now_ns = (leg->rtcp_tx && leg->rtcp_tx->enabled) ?
+					smp_mono_ns_fast() : now_ns;
+				smp_leg_rtcp_rx_rtp(leg, in_ssrc, in_seq, in_ts, rtcp_now_ns);
+			}
 			if (ssrc_changed) smp_leg_publish(leg);
 		}
 		out = leg->partner;
@@ -2415,6 +3271,10 @@ static void smp_uring_handle_cqe(smp_lane_t *lane, struct io_uring_cqe *cqe)
 				out->hot.outbound_packets++;
 				out->hot.outbound_bytes += (uint64_t) ul->send_len;
 				out->hot.last_tx_ns = ul->rx_ns;
+				if (out->rtcp_tx && out->rtcp_tx->enabled) {
+					out->rtcp_tx->stats.sent_pkt_count++;
+					out->rtcp_tx->dirty = 1;
+				}
 			} else if (res != -ECANCELED) {
 				lane->stat_tx_drop++;
 				out->hot.tx_drops++;
@@ -2669,6 +3529,7 @@ static void *smp_lane_thread_uring(void *arg)
 		atomic_store_explicit((_Atomic unsigned *) u->cq_head, head, memory_order_release);
 		if (u->queued >= 64) smp_uring_submit(u);
 		smp_lane_publish_totals(lane);
+		smp_lane_rtcp_tick_all(lane, smp_mono_ns_fast());
 	}
 	atomic_store_explicit(&lane->thread_exited, 1, memory_order_release);
 	return NULL;
@@ -2740,9 +3601,8 @@ SWITCH_DECLARE(switch_status_t) smp_lane_add_pair(smp_lane_t *lane, smp_leg_t *a
 {
 	struct sockaddr_storage oldpeer;
 	socklen_t oldlen;
-	uint64_t tok;
-	uint32_t s = 0, rs = 0;
-	uint32_t sa = 0, sa_rtcp = 0, sb = 0, sb_rtcp = 0;
+	uint64_t tok_a = 0, tok_b = 0, tok_ra = 0, tok_rb = 0;
+	uint32_t sa = 0, rsa = 0, sb = 0, rsb = 0;
 	int refs = 0, queued = 0;
 	if (!lane || !a || !b || !lane->slots || !lane->legs) return SWITCH_STATUS_FALSE;
 	if (lane->backend == 1) {
@@ -2790,66 +3650,68 @@ SWITCH_DECLARE(switch_status_t) smp_lane_add_pair(smp_lane_t *lane, smp_leg_t *a
 	smp_leg_ref(a);
 	smp_leg_ref(b);
 	refs = 1;
-	s = smp_lane_alloc_slot(lane, a->sock_fd, SMP_ROLE_RTP_INOUT, 0, &tok);
-	if (!s) goto fail;
-	sa = s;
-	atomic_store_explicit(&lane->slots[s].leg_slot, s, memory_order_relaxed);
-	lane->legs[s] = a;
-	atomic_store_explicit(&lane->slots[s].state, SMP_SLOT_ACTIVE, memory_order_release);
-	a->rtp_slot = s;
-	a->rtp_token = tok;
-	a->lane_idx = lane->lane_idx;
-	a->generation = (uint64_t) SMP_TOKEN_GEN(tok);
+	/* Reserve every slot before making any of them visible to the lane thread. */
+	sa = smp_lane_alloc_slot(lane, a->sock_fd, SMP_ROLE_RTP_INOUT, 0, &tok_a);
+	if (!sa) goto fail;
 	if (a->rtcp_fd >= 0) {
-		rs = smp_lane_alloc_slot(lane, a->rtcp_fd, SMP_ROLE_RTCP_INPUT, s, &a->rtcp_token);
-		if (!rs) goto fail;
-		sa_rtcp = rs;
-		a->rtcp_slot = rs;
-		atomic_store_explicit(&lane->slots[rs].leg_slot, s, memory_order_relaxed);
-		lane->legs[rs] = a;
-		atomic_store_explicit(&lane->slots[rs].state, SMP_SLOT_ACTIVE, memory_order_release);
+		rsa = smp_lane_alloc_slot(lane, a->rtcp_fd, SMP_ROLE_RTCP_INPUT, sa, &tok_ra);
+		if (!rsa) goto fail;
 	}
-	s = smp_lane_alloc_slot(lane, b->sock_fd, SMP_ROLE_RTP_INOUT, 0, &tok);
-	if (!s) goto fail;
-	sb = s;
-	atomic_store_explicit(&lane->slots[s].leg_slot, s, memory_order_relaxed);
-	lane->legs[s] = b;
-	atomic_store_explicit(&lane->slots[s].state, SMP_SLOT_ACTIVE, memory_order_release);
-	b->rtp_slot = s;
-	b->rtp_token = tok;
-	b->lane_idx = lane->lane_idx;
-	b->generation = (uint64_t) SMP_TOKEN_GEN(tok);
+	sb = smp_lane_alloc_slot(lane, b->sock_fd, SMP_ROLE_RTP_INOUT, 0, &tok_b);
+	if (!sb) goto fail;
 	if (b->rtcp_fd >= 0) {
-		rs = smp_lane_alloc_slot(lane, b->rtcp_fd, SMP_ROLE_RTCP_INPUT, s, &b->rtcp_token);
-		if (!rs) goto fail;
-		sb_rtcp = rs;
-		b->rtcp_slot = rs;
-		atomic_store_explicit(&lane->slots[rs].leg_slot, s, memory_order_relaxed);
-		lane->legs[rs] = b;
-		atomic_store_explicit(&lane->slots[rs].state, SMP_SLOT_ACTIVE, memory_order_release);
+		rsb = smp_lane_alloc_slot(lane, b->rtcp_fd, SMP_ROLE_RTCP_INPUT, sb, &tok_rb);
+		if (!rsb) goto fail;
 	}
+	a->rtp_slot = sa;
+	a->rtp_token = tok_a;
+	a->rtcp_slot = rsa;
+	a->rtcp_token = tok_ra;
+	a->lane_idx = lane->lane_idx;
+	a->generation = (uint64_t) SMP_TOKEN_GEN(tok_a);
+	b->rtp_slot = sb;
+	b->rtp_token = tok_b;
+	b->rtcp_slot = rsb;
+	b->rtcp_token = tok_rb;
+	b->lane_idx = lane->lane_idx;
+	b->generation = (uint64_t) SMP_TOKEN_GEN(tok_b);
 	if (lane->backend == 1) {
 		pthread_mutex_lock(&lane->add_mutex);
 		if (lane->add_q_n + 2 <= SMP_MAX_SLOTS) {
 			lane->add_q[lane->add_q_n++] = a;
 			lane->add_q[lane->add_q_n++] = b;
 			queued = 1;
+			lane->legs[sa] = a;
+			if (rsa) lane->legs[rsa] = a;
+			lane->legs[sb] = b;
+			if (rsb) lane->legs[rsb] = b;
+			atomic_store_explicit(&lane->slots[sa].state, SMP_SLOT_ACTIVE, memory_order_release);
+			if (rsa) atomic_store_explicit(&lane->slots[rsa].state, SMP_SLOT_ACTIVE, memory_order_release);
+			atomic_store_explicit(&lane->slots[sb].state, SMP_SLOT_ACTIVE, memory_order_release);
+			if (rsb) atomic_store_explicit(&lane->slots[rsb].state, SMP_SLOT_ACTIVE, memory_order_release);
 		}
 		pthread_mutex_unlock(&lane->add_mutex);
 		if (!queued) goto fail;
 		atomic_store_explicit(&lane->add_pending, 1, memory_order_release);
 		smp_lane_wake(lane);
+	} else {
+		lane->legs[sa] = a;
+		if (rsa) lane->legs[rsa] = a;
+		lane->legs[sb] = b;
+		if (rsb) lane->legs[rsb] = b;
+		atomic_store_explicit(&lane->slots[sa].state, SMP_SLOT_ACTIVE, memory_order_release);
+		if (rsa) atomic_store_explicit(&lane->slots[rsa].state, SMP_SLOT_ACTIVE, memory_order_release);
+		atomic_store_explicit(&lane->slots[sb].state, SMP_SLOT_ACTIVE, memory_order_release);
+		if (rsb) atomic_store_explicit(&lane->slots[rsb].state, SMP_SLOT_ACTIVE, memory_order_release);
 	}
+	smp_lane_rtcp_leg_add(lane, a);
+	smp_lane_rtcp_leg_add(lane, b);
 	return SWITCH_STATUS_SUCCESS;
 fail:
-	if (sb_rtcp) smp_lane_unregister_slot(lane, sb_rtcp);
+	if (rsb) smp_lane_unregister_slot(lane, rsb);
 	if (sb) smp_lane_unregister_slot(lane, sb);
-	if (sa_rtcp) smp_lane_unregister_slot(lane, sa_rtcp);
+	if (rsa) smp_lane_unregister_slot(lane, rsa);
 	if (sa) smp_lane_unregister_slot(lane, sa);
-	if (queued) {
-		/* Queued legs are cleared before they can be processed only on the
-		 * rare failure path below the enqueue; nothing to remove from add_q. */
-	}
 	smp_leg_disconnect(a);
 	smp_leg_disconnect(b);
 	if (refs) {

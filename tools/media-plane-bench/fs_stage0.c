@@ -101,6 +101,8 @@ typedef struct {
 	unsigned long long tx_errors;
 	unsigned long long rx_total;
 	unsigned long long rx_bad;
+	unsigned long long rtcp_tx_total;
+	unsigned long long rtcp_rx_total;
 	unsigned long long lat_buckets[64];
 	unsigned long long lat_samples;
 	unsigned long long lat_clipped;
@@ -113,7 +115,9 @@ typedef struct {
 
 typedef struct {
 	int fd;
+	int rtcp_fd;
 	struct sockaddr_in addr;
+	struct sockaddr_in rtcp_addr;
 	struct sockaddr_in fs_addr;
 	switch_port_t fs_port;
 	int call_idx;
@@ -292,26 +296,60 @@ static void setup_endpoint(void)
 static int bind_peer(peer_leg_t *leg)
 {
 	int fd;
+	int rfd = -1;
 	socklen_t alen;
 	int bufsz = 1 << 20;
+	int rtcp_on = g_cfg.rtcp_mode && !strcmp(g_cfg.rtcp_mode, "on");
+	int tries;
 
-	fd = socket(AF_INET, SOCK_DGRAM, 0);
-	if (fd < 0) {
-		return -1;
-	}
-	setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufsz, sizeof(bufsz));
-	setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufsz, sizeof(bufsz));
-	memset(&leg->addr, 0, sizeof(leg->addr));
-	leg->addr.sin_family = AF_INET;
-	leg->addr.sin_addr.s_addr = htonl(0x7f000001);
-	leg->addr.sin_port = 0;
-	alen = sizeof(leg->addr);
-	if (bind(fd, (struct sockaddr *) &leg->addr, sizeof(leg->addr)) != 0 ||
-		getsockname(fd, (struct sockaddr *) &leg->addr, &alen) != 0) {
+	leg->rtcp_fd = -1;
+	for (tries = 0; tries < 64; tries++) {
+		fd = socket(AF_INET, SOCK_DGRAM, 0);
+		if (fd < 0) {
+			return -1;
+		}
+		setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufsz, sizeof(bufsz));
+		setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufsz, sizeof(bufsz));
+		memset(&leg->addr, 0, sizeof(leg->addr));
+		leg->addr.sin_family = AF_INET;
+		leg->addr.sin_addr.s_addr = htonl(0x7f000001);
+		leg->addr.sin_port = 0;
+		alen = sizeof(leg->addr);
+		if (bind(fd, (struct sockaddr *) &leg->addr, sizeof(leg->addr)) != 0 ||
+			getsockname(fd, (struct sockaddr *) &leg->addr, &alen) != 0) {
+			close(fd);
+			return -1;
+		}
+		if (!rtcp_on) break;
+		{
+			uint16_t rport = (uint16_t) (ntohs(leg->addr.sin_port) + 1);
+			if (rport < 2) {
+				close(fd);
+				continue;
+			}
+			rfd = socket(AF_INET, SOCK_DGRAM, 0);
+			if (rfd < 0) {
+				close(fd);
+				return -1;
+			}
+			setsockopt(rfd, SOL_SOCKET, SO_RCVBUF, &bufsz, sizeof(bufsz));
+			setsockopt(rfd, SOL_SOCKET, SO_SNDBUF, &bufsz, sizeof(bufsz));
+			memset(&leg->rtcp_addr, 0, sizeof(leg->rtcp_addr));
+			leg->rtcp_addr.sin_family = AF_INET;
+			leg->rtcp_addr.sin_addr.s_addr = htonl(0x7f000001);
+			leg->rtcp_addr.sin_port = htons(rport);
+			if (bind(rfd, (struct sockaddr *) &leg->rtcp_addr, sizeof(leg->rtcp_addr)) == 0) {
+				break;
+			}
+			close(rfd);
+			rfd = -1;
+		}
 		close(fd);
-		return -1;
+		fd = -1;
 	}
+	if (fd < 0) return -1;
 	leg->fd = fd;
+	leg->rtcp_fd = rfd;
 	return 0;
 }
 
@@ -326,6 +364,7 @@ static switch_core_session_t *create_media_session(const char *name, uint16_t pe
 	switch_core_media_params_t *mparams;
 	switch_media_handle_t *smh = NULL;
 	char sdp[512];
+	char rtcp_line[64] = "";
 	uint8_t match, proceed = 0;
 	const char *port_var;
 
@@ -358,6 +397,9 @@ static switch_core_session_t *create_media_session(const char *name, uint16_t pe
 	if (switch_media_handle_create(&smh, session, mparams) != SWITCH_STATUS_SUCCESS) {
 		return NULL;
 	}
+	if (g_cfg.rtcp_mode && !strcmp(g_cfg.rtcp_mode, "on")) {
+		snprintf(rtcp_line, sizeof(rtcp_line), "a=rtcp:%u\n", (unsigned int) (peer_port + 1));
+	}
 	snprintf(sdp, sizeof(sdp),
 			 "v=0\n"
 			 "o=bench 1 1 IN IP4 127.0.0.1\n"
@@ -365,8 +407,9 @@ static switch_core_session_t *create_media_session(const char *name, uint16_t pe
 			 "c=IN IP4 127.0.0.1\n"
 			 "t=0 0\n"
 			 "m=audio %u RTP/AVP 0\n"
+			 "%s"
 			 "a=rtpmap:0 PCMU/8000\n"
-			 "a=ssrc:1234 cname:bench\n", peer_port);
+			 "a=ssrc:1234 cname:bench\n", peer_port, rtcp_line);
 	if (switch_core_media_prepare_codecs(session, SWITCH_FALSE) != SWITCH_STATUS_SUCCESS) {
 		return NULL;
 	}
@@ -443,7 +486,7 @@ static void lat_record(uint32_t tsend_us)
 	}
 }
 
-static struct pollfd g_child_pfds[MAX_LEGS];
+static struct pollfd g_child_pfds[MAX_LEGS * 2];
 static unsigned long long g_child_seq[MAX_LEGS];
 static double g_child_next_send[MAX_LEGS];
 static unsigned char g_child_pkt_buf[MAX_LEGS * 2048];
@@ -461,6 +504,7 @@ static int child_run(int start_idx, int count)
 	int pkt_len;
 	double t0, next_tick;
 	unsigned char rbuf[2048];
+	int rtcp_on = g_cfg.rtcp_mode && !strcmp(g_cfg.rtcp_mode, "on");
 
 	if (payload_len < 12) {
 		payload_len = 12;
@@ -469,12 +513,14 @@ static int child_run(int start_idx, int count)
 	if (pkt_len > 2048 || start_idx < 0 || count < 0 || start_idx + count > MAX_LEGS) {
 		return 1;
 	}
-	memset(pfds, 0, sizeof(*pfds) * (size_t) count);
+	memset(pfds, 0, sizeof(*pfds) * (size_t) (count * 2));
 	for (i = 0; i < count; i++) {
 		int gi = start_idx + i;
 		peer_leg_t *leg = &g_peer_legs[gi];
 		pfds[i].fd = leg->fd;
 		pfds[i].events = POLLIN;
+		pfds[count + i].fd = (rtcp_on && leg->rtcp_fd >= 0) ? leg->rtcp_fd : -1;
+		pfds[count + i].events = POLLIN;
 		seq[i] = 0;
 		/* per-leg packet: valid RTP v2 PCMU, payload pattern includes leg id */
 		memset(pkt_buf + (size_t) i * 2048, (unsigned char) (0x40 + (gi & 0x3f)), (size_t) pkt_len);
@@ -490,6 +536,25 @@ static int child_run(int start_idx, int count)
 		next_send[i] = t0 + (period * (double) i) / (double) (count ? count : 1);
 	}
 	next_tick = t0;
+	if (rtcp_on) {
+		for (i = 0; i < count; i++) {
+			int gi = start_idx + i;
+			peer_leg_t *leg = &g_peer_legs[gi];
+			struct sockaddr_in dst;
+			unsigned char rr[12];
+			ssize_t sn;
+			if (leg->rtcp_fd < 0) continue;
+			dst = g_shared->fs_addr[gi];
+			dst.sin_port = htons((uint16_t) (ntohs(dst.sin_port) + 1));
+			memset(rr, 0, sizeof(rr));
+			rr[0] = 0x80; rr[1] = 201; rr[2] = 0; rr[3] = 2;
+			rr[4] = 0x11; rr[5] = 0x22; rr[6] = 0x33; rr[7] = (unsigned char) (gi & 0xff);
+			sn = sendto(leg->rtcp_fd, rr, sizeof(rr), 0, (struct sockaddr *) &dst, sizeof(dst));
+			if (sn == (ssize_t) sizeof(rr)) {
+				__atomic_fetch_add(&g_shared->rtcp_tx_total, 1, __ATOMIC_RELAXED);
+			}
+		}
+	}
 
 	while (!__atomic_load_n(&g_shared->quit, __ATOMIC_ACQUIRE)) {
 		double now = mono_sec();
@@ -500,8 +565,22 @@ static int child_run(int start_idx, int count)
 			double d = (next_tick - now) * 1000.0;
 			timeout_ms = d < 1.0 ? 1 : (d > 5.0 ? 5 : (int) d);
 		}
-		r = poll(pfds, (nfds_t) count, timeout_ms);
+		r = poll(pfds, (nfds_t) (rtcp_on ? count * 2 : count), timeout_ms);
 		if (r > 0) {
+			if (rtcp_on) {
+				for (i = 0; i < count; i++) {
+					if (pfds[count + i].fd < 0 || !(pfds[count + i].revents & (POLLIN | POLLERR))) {
+						continue;
+					}
+					for (;;) {
+						ssize_t rn = recv(pfds[count + i].fd, rbuf, sizeof(rbuf), MSG_DONTWAIT);
+						if (rn <= 0) break;
+						if (rn >= 4 && (rbuf[0] >> 6) == 2) {
+							__atomic_fetch_add(&g_shared->rtcp_rx_total, 1, __ATOMIC_RELAXED);
+						}
+					}
+				}
+			}
 			for (i = 0; i < count; i++) {
 				int gi = start_idx + i;
 				if (!(pfds[i].revents & (POLLIN | POLLERR))) {
@@ -1230,6 +1309,7 @@ int main(int argc, char **argv)
 				"  \"timer\": \"%s\",\n"
 				"  \"rtcp_mode\": \"%s\",\n"
 				"  \"rtcp_packets_tx\": %llu,\n"
+				"  \"rtcp_packets_rx\": %llu,\n"
 				"  \"calls\": %d,\n"
 				"  \"legs\": %d,\n"
 				"  \"pps_per_leg\": %d,\n"
@@ -1322,7 +1402,8 @@ int main(int argc, char **argv)
 				g_cfg.proxy ? "proxy" : "normal",
 				g_cfg.ticking ? "ticking" : "notick",
 				g_cfg.rtcp_mode ? g_cfg.rtcp_mode : "off",
-				0ULL,
+				(unsigned long long) __atomic_load_n(&g_shared->rtcp_tx_total, __ATOMIC_RELAXED),
+				(unsigned long long) __atomic_load_n(&g_shared->rtcp_rx_total, __ATOMIC_RELAXED),
 				g_cfg.calls, nlegs, g_cfg.pps, peer_workers, g_cfg.measure_secs, g_cfg.warmup_secs, g_cfg.idle_secs,
 				nlegs * g_cfg.pps,
 				wall_meas, wall_idle, cpu_meas, cpu_idle,

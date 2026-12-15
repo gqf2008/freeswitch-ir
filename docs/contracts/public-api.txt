@@ -601,6 +601,8 @@ switch_core_media_end_engine_function	src/include/switch_core_media.h
 switch_core_media_ext_address_lookup	src/include/switch_core_media.h
 switch_core_media_extract_t38_options	src/include/switch_core_media.h
 switch_core_media_filter_sdp	src/include/switch_core_media.h
+switch_core_media_fire_rtcp_event	src/include/switch_core_media.h
+switch_core_media_flush_pending_rtcp_event	src/include/switch_core_media.h
 switch_core_media_gen_json_constraint	src/include/switch_core_media.h
 switch_core_media_gen_local_sdp	src/include/switch_core_media.h
 switch_core_media_get_codec	src/include/switch_core_media.h
@@ -1458,7 +1460,12 @@ switch_media_plane_get_pair_snapshot	src/include/switch_media_plane.h
 switch_media_plane_get_state	src/include/switch_media_plane.h
 switch_media_plane_get_totals	src/include/switch_media_plane.h
 switch_media_plane_lane_count	src/include/switch_media_plane.h
+switch_media_plane_leg_discard_rtcp	src/include/switch_media_plane.h
+switch_media_plane_leg_pop_rtcp	src/include/switch_media_plane.h
+switch_media_plane_leg_release	src/include/switch_media_plane.h
+switch_media_plane_leg_snapshot	src/include/switch_media_plane.h
 switch_media_plane_now_ns	src/include/switch_media_plane.h
+switch_media_plane_pair_acquire_leg	src/include/switch_media_plane.h
 switch_media_plane_remove_pair	src/include/switch_media_plane.h
 switch_media_plane_remove_pair_ex	src/include/switch_media_plane.h
 switch_media_plane_start	src/include/switch_media_plane.h
@@ -1631,7 +1638,9 @@ switch_rtp_media_plane_export	src/include/switch_rtp.h
 switch_rtp_media_plane_get_state	src/include/switch_rtp.h
 switch_rtp_media_plane_import	src/include/switch_rtp.h
 switch_rtp_media_plane_reset_ns	src/include/switch_rtp.h
+switch_rtp_media_plane_rtcp_input	src/include/switch_rtp.h
 switch_rtp_media_plane_set_state	src/include/switch_rtp.h
+switch_rtp_media_plane_sync_stats	src/include/switch_rtp.h
 switch_rtp_media_plane_timeout	src/include/switch_rtp.h
 switch_rtp_new	src/include/switch_rtp.h
 switch_rtp_pause_jitter_buffer	src/include/switch_rtp.h

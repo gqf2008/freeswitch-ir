@@ -132,19 +132,12 @@ typedef struct smp_completion {
 	smp_wake_t *wake;
 } smp_completion_t;
 
-typedef struct smp_rtcp_event {
-	unsigned char data[SMP_MAX_RTCP_EVENT_BYTES];
-	uint32_t len;
-	uint32_t addrlen;
-	struct sockaddr_storage src;
-	uint32_t fresh;
-} smp_rtcp_event_t;
+typedef switch_media_plane_rtcp_event_t smp_rtcp_event_t;
 
 typedef struct smp_rtcp_ring {
 	uint32_t cap;
-	uint32_t mask;
-	_Atomic uint32_t head;
-	_Atomic uint32_t tail;
+	_Atomic uint64_t head;
+	_Atomic uint64_t tail;
 	smp_rtcp_event_t *slots;
 } smp_rtcp_ring_t;
 
@@ -182,6 +175,54 @@ typedef struct smp_snapshot {
 	_Atomic uint64_t input_ssrc_changes;
 	_Atomic uint32_t downgrade_reason;
 } smp_snapshot_t;
+
+typedef struct smp_rtcp_pub {
+	_Atomic uint64_t version;
+	_Atomic uint32_t enabled;
+	_Atomic uint32_t interval_ms;
+	_Atomic uint32_t ssrc;
+	_Atomic uint32_t peer_ssrc;
+	_Atomic uint32_t packet_count;
+	_Atomic uint32_t octet_count;
+	_Atomic uint32_t last_rpt_ts;
+	_Atomic uint32_t last_rpt_ext_seq;
+	_Atomic uint32_t last_rpt_cycle;
+	_Atomic uint32_t period_pkt_count;
+	_Atomic uint32_t pkt_count;
+	_Atomic uint32_t sent_pkt_count;
+	_Atomic uint32_t rtcp_rtp_count;
+	_Atomic uint32_t high_ext_seq_recv;
+	_Atomic uint32_t cycle;
+	_Atomic uint32_t bad_seq;
+	_Atomic uint32_t base_seq;
+	_Atomic uint32_t cum_lost;
+	_Atomic uint32_t last_recv_lsr_local;
+	_Atomic uint32_t last_recv_lsr_peer;
+	_Atomic uint32_t init;
+	_Atomic uint32_t last_pkt_tsdiff;
+	_Atomic uint64_t inter_jitter_bits;
+	_Atomic uint32_t rtcp_sent_packets;
+	_Atomic uint64_t rtcp_last_sent_us;
+	_Atomic uint32_t rtp_since_last_report;
+	_Atomic uint64_t rtcp_tx_drops;
+} smp_rtcp_pub_t;
+
+typedef struct smp_rtcp_tx {
+	smp_rtcp_pub_t pub;
+	switch_rtcp_numbers_t stats;
+	uint32_t interval_ms;
+	uint32_t sent_packets;
+	uint64_t last_sent_us;
+	uint64_t tx_drops;
+	uint64_t outbound_packets_base;
+	uint64_t outbound_bytes_base;
+	uint32_t remote_ssrc;
+	uint8_t enabled;
+	uint8_t only_receiver;
+	uint8_t send_rr;
+	uint8_t jitter_primed;
+	uint8_t dirty;
+} smp_rtcp_tx_t;
 
 typedef struct smp_slot_entry {
 	_Atomic uint32_t state;
@@ -273,6 +314,7 @@ typedef struct __attribute__((aligned(64))) smp_leg {
 	struct sockaddr_storage rtcp_peer_addr;
 	socklen_t rtcp_peer_addr_len;
 	smp_rtcp_ring_t rtcp_ring;
+	smp_rtcp_tx_t *rtcp_tx;
 	smp_snapshot_t snap;
 	smp_wake_t *wake;
 } smp_leg_t;
@@ -293,6 +335,10 @@ typedef struct smp_lane {
 	smp_mpsc_ring_t normal_ring;
 	smp_slot_entry_t *slots;
 	smp_leg_t **legs;
+	smp_leg_t **rtcp_legs;
+	uint32_t rtcp_legs_n;
+	pthread_mutex_t rtcp_legs_mutex;
+	uint64_t last_rtcp_tick_ns;
 	uint32_t max_events;
 	uint64_t generation_counter;
 	pthread_mutex_t remove_mutex;
@@ -360,6 +406,10 @@ SWITCH_DECLARE(void) smp_leg_configure(smp_leg_t *leg, const struct sockaddr *pe
 									   uint8_t pt, uint16_t frame_len);
 SWITCH_DECLARE(void) smp_leg_set_rtcp_fd(smp_leg_t *leg, int rtcp_fd);
 SWITCH_DECLARE(void) smp_leg_seed_activity(smp_leg_t *leg, uint64_t last_media_us, uint32_t media_timeout);
+SWITCH_DECLARE(void) smp_leg_seed_rtcp(smp_leg_t *leg, const switch_rtp_media_plane_info_t *info);
+SWITCH_DECLARE(void) smp_leg_rtcp_publish(smp_leg_t *leg);
+SWITCH_DECLARE(int) smp_leg_export_rtcp(smp_leg_t *leg, switch_rtp_media_plane_snapshot_t *out);
+SWITCH_DECLARE(int) smp_rtcp_validate_datagram(const unsigned char *data, uint32_t len, uint32_t *fresh_out);
 SWITCH_DECLARE(void) smp_leg_set_partner(smp_leg_t *a, smp_leg_t *b);
 SWITCH_DECLARE(void) smp_leg_set_wake(smp_leg_t *leg, smp_wake_t *wake);
 SWITCH_DECLARE(void) smp_leg_publish(smp_leg_t *leg);

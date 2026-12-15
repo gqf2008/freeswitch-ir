@@ -52,6 +52,17 @@ SWITCH_DECLARE(switch_bool_t) switch_media_plane_enabled(void);
 
 typedef struct switch_media_plane_pair switch_media_plane_pair_t;
 
+#define SWITCH_MEDIA_PLANE_RTCP_EVENT_MAX 2048
+
+typedef struct switch_media_plane_rtcp_event {
+	unsigned char data[SWITCH_MEDIA_PLANE_RTCP_EVENT_MAX];
+	uint32_t len;
+	uint32_t fresh;
+	uint32_t rtp_ts;
+	uint32_t addrlen;
+	unsigned char src[128];
+} switch_media_plane_rtcp_event_t;
+
 SWITCH_DECLARE(switch_status_t) switch_media_plane_add_pair(const switch_rtp_media_plane_info_t *a,
 															const switch_rtp_media_plane_info_t *b,
 															uint32_t pair_token,
@@ -64,6 +75,18 @@ SWITCH_DECLARE(void) switch_media_plane_get_pair_snapshot(switch_media_plane_pai
 													   switch_rtp_media_plane_snapshot_t *a,
 													   switch_rtp_media_plane_snapshot_t *b);
 SWITCH_DECLARE(uint64_t) switch_media_plane_now_ns(void);
+/* Refcounted leg handle: acquire before pair removal; the handle stays valid
+ * after remove_pair until switch_media_plane_leg_release(). */
+SWITCH_DECLARE(void *) switch_media_plane_pair_acquire_leg(switch_media_plane_pair_t *pair, int leg);
+SWITCH_DECLARE(void) switch_media_plane_leg_release(void *leg_handle);
+/* FIFO pop of one RTCP event; returns SWITCH_STATUS_SUCCESS or
+ * SWITCH_STATUS_TIMEOUT when the ring is empty. `fresh` is 1 for every
+ * queued SR/RR datagram event (SDES/BYE/APP/FB-only are not queued). */
+SWITCH_DECLARE(switch_status_t) switch_media_plane_leg_pop_rtcp(void *leg_handle,
+														switch_media_plane_rtcp_event_t *out);
+SWITCH_DECLARE(uint32_t) switch_media_plane_leg_discard_rtcp(void *leg_handle);
+SWITCH_DECLARE(switch_status_t) switch_media_plane_leg_snapshot(void *leg_handle,
+														switch_rtp_media_plane_snapshot_t *out);
 SWITCH_DECLARE(uint32_t) switch_media_plane_active_pairs(void);
 
 typedef struct switch_media_plane_totals {

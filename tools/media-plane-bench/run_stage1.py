@@ -195,6 +195,7 @@ def main():
         "rss_per_leg_kb": raw.get("rss_per_leg_kb", 0.0),
         "rtcp_mode": raw.get("rtcp_mode", args.rtcp),
         "rtcp_packets_tx": raw.get("rtcp_packets_tx", 0),
+        "rtcp_packets_rx": raw.get("rtcp_packets_rx", 0),
         "latency_us": raw.get("latency_us", {"p50": 0.0, "p99": 0.0, "p999": 0.0}),
         "syscalls": raw.get("syscalls", {}),
         "lat_clipped_over_1s": raw.get("lat_clipped_over_1s", 0),

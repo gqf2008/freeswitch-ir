@@ -2800,6 +2800,99 @@ static void check_media_timeout_params(switch_core_session_t *session, switch_rt
 	}
 }
 
+SWITCH_DECLARE(void) switch_core_media_fire_rtcp_event(switch_core_session_t *session,
+													 const switch_rtcp_frame_t *rtcp_frame,
+													 uint32_t last_rtp_timestamp, uint32_t rtp_rate)
+{
+	switch_event_t *event;
+	if (!session || !rtcp_frame) return;
+	if (switch_event_create(&event, SWITCH_EVENT_RECV_RTCP_MESSAGE) == SWITCH_STATUS_SUCCESS) {
+		char value[30];
+		char header[50];
+		int i;
+
+		char *uuid = switch_core_session_get_uuid(session);
+		if (uuid) {
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Unique-ID", switch_core_session_get_uuid(session));
+		}
+
+		snprintf(value, sizeof(value), "%.8x", rtcp_frame->ssrc);
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "SSRC", value);
+
+		snprintf(value, sizeof(value), "%u", rtcp_frame->ntp_msw);
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "NTP-Most-Significant-Word", value);
+
+		snprintf(value, sizeof(value), "%u", rtcp_frame->ntp_lsw);
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "NTP-Least-Significant-Word", value);
+
+		snprintf(value, sizeof(value), "%u", rtcp_frame->timestamp);
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "RTP-Timestamp", value);
+
+		snprintf(value, sizeof(value), "%u", rtcp_frame->packet_count);
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Sender-Packet-Count", value);
+
+		snprintf(value, sizeof(value), "%u", rtcp_frame->octect_count);
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Octect-Packet-Count", value);
+
+		snprintf(value, sizeof(value), "%u", last_rtp_timestamp);
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Last-RTP-Timestamp", value);
+
+		snprintf(value, sizeof(value), "%u", rtp_rate);
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "RTP-Rate", value);
+
+		snprintf(value, sizeof(value), "%" SWITCH_TIME_T_FMT, switch_time_now());
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Capture-Time", value);
+
+		for (i = 0; i < rtcp_frame->report_count && i < MAX_REPORT_BLOCKS; i++) {
+			snprintf(header, sizeof(header), "Source%u-SSRC", i);
+			snprintf(value, sizeof(value), "%.8x", rtcp_frame->reports[i].ssrc);
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, header, value);
+			snprintf(header, sizeof(header), "Source%u-Fraction", i);
+			snprintf(value, sizeof(value), "%u", rtcp_frame->reports[i].fraction);
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, header, value);
+			snprintf(header, sizeof(header), "Source%u-Lost", i);
+			snprintf(value, sizeof(value), "%u", rtcp_frame->reports[i].lost);
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, header, value);
+			snprintf(header, sizeof(header), "Source%u-Loss-Avg", i);
+			snprintf(value, sizeof(value), "%u", rtcp_frame->reports[i].loss_avg);
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, header, value);
+			snprintf(header, sizeof(header), "Source%u-Highest-Sequence-Number-Received", i);
+			snprintf(value, sizeof(value), "%u", rtcp_frame->reports[i].highest_sequence_number_received);
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, header, value);
+			snprintf(header, sizeof(header), "Source%u-Jitter", i);
+			snprintf(value, sizeof(value), "%u", rtcp_frame->reports[i].jitter);
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, header, value);
+			snprintf(header, sizeof(header), "Source%u-LSR", i);
+			snprintf(value, sizeof(value), "%u", rtcp_frame->reports[i].lsr);
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, header, value);
+			snprintf(header, sizeof(header), "Source%u-DLSR", i);
+			snprintf(value, sizeof(value), "%u", rtcp_frame->reports[i].dlsr);
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, header, value);
+			snprintf(header, sizeof(header), "Rtt%u-Avg", i);
+			snprintf(value, sizeof(value), "%f", rtcp_frame->reports[i].rtt_avg);
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, header, value);
+		}
+
+		switch_event_fire(&event);
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG10, "Dispatched RTCP event\n");
+	}
+}
+
+SWITCH_DECLARE(void) switch_core_media_flush_pending_rtcp_event(switch_core_session_t *session)
+{
+	switch_media_handle_t *smh;
+	switch_rtp_engine_t *engine;
+	switch_rtcp_frame_t frame;
+	if (!session) return;
+	smh = session->media_handle;
+	if (!smh) return;
+	engine = &smh->engines[SWITCH_MEDIA_TYPE_AUDIO];
+	if (!engine->rtp_session) return;
+	if (switch_rtcp_zerocopy_read_frame(engine->rtp_session, &frame) == SWITCH_STATUS_SUCCESS) {
+		switch_core_media_fire_rtcp_event(session, &frame, engine->read_frame.timestamp, engine->read_frame.rate);
+	}
+}
+
 SWITCH_DECLARE(switch_status_t) switch_core_media_read_frame(switch_core_session_t *session, switch_frame_t **frame,
 															 switch_io_flag_t flags, int stream_id, switch_media_type_t type)
 {
@@ -2980,79 +3073,7 @@ SWITCH_DECLARE(switch_status_t) switch_core_media_read_frame(switch_core_session
 
 		/* Try to read an RTCP frame, if successful raise an event */
 		if (switch_rtcp_zerocopy_read_frame(engine->rtp_session, &rtcp_frame) == SWITCH_STATUS_SUCCESS) {
-			switch_event_t *event;
-
-			if (switch_event_create(&event, SWITCH_EVENT_RECV_RTCP_MESSAGE) == SWITCH_STATUS_SUCCESS) {
-				char value[30];
-				char header[50];
-				int i;
-
-				char *uuid = switch_core_session_get_uuid(session);
-				if (uuid) {
-					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Unique-ID", switch_core_session_get_uuid(session));
-				}
-
-				snprintf(value, sizeof(value), "%.8x", rtcp_frame.ssrc);
-				switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "SSRC", value);
-
-				snprintf(value, sizeof(value), "%u", rtcp_frame.ntp_msw);
-				switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "NTP-Most-Significant-Word", value);
-
-				snprintf(value, sizeof(value), "%u", rtcp_frame.ntp_lsw);
-				switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "NTP-Least-Significant-Word", value);
-
-				snprintf(value, sizeof(value), "%u", rtcp_frame.timestamp);
-				switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "RTP-Timestamp", value);
-
-				snprintf(value, sizeof(value), "%u", rtcp_frame.packet_count);
-				switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Sender-Packet-Count", value);
-
-				snprintf(value, sizeof(value), "%u", rtcp_frame.octect_count);
-				switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Octect-Packet-Count", value);
-
-				snprintf(value, sizeof(value), "%u", engine->read_frame.timestamp);
-				switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Last-RTP-Timestamp", value);
-
-				snprintf(value, sizeof(value), "%u", engine->read_frame.rate);
-				switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "RTP-Rate", value);
-
-				snprintf(value, sizeof(value), "%" SWITCH_TIME_T_FMT, switch_time_now());
-				switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Capture-Time", value);
-
-				// Add sources info
-				for (i = 0; i < rtcp_frame.report_count; i++) {
-					snprintf(header, sizeof(header), "Source%u-SSRC", i);
-					snprintf(value, sizeof(value), "%.8x", rtcp_frame.reports[i].ssrc);
-					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, header, value);
-					snprintf(header, sizeof(header), "Source%u-Fraction", i);
-					snprintf(value, sizeof(value), "%u", rtcp_frame.reports[i].fraction);
-					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, header, value);
-					snprintf(header, sizeof(header), "Source%u-Lost", i);
-					snprintf(value, sizeof(value), "%u", rtcp_frame.reports[i].lost);
-					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, header, value);
-					snprintf(header, sizeof(header), "Source%u-Loss-Avg", i);
-					snprintf(value, sizeof(value), "%u", rtcp_frame.reports[i].loss_avg);
-					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, header, value);
-					snprintf(header, sizeof(header), "Source%u-Highest-Sequence-Number-Received", i);
-					snprintf(value, sizeof(value), "%u", rtcp_frame.reports[i].highest_sequence_number_received);
-					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, header, value);
-					snprintf(header, sizeof(header), "Source%u-Jitter", i);
-					snprintf(value, sizeof(value), "%u", rtcp_frame.reports[i].jitter);
-					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, header, value);
-					snprintf(header, sizeof(header), "Source%u-LSR", i);
-					snprintf(value, sizeof(value), "%u", rtcp_frame.reports[i].lsr);
-					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, header, value);
-					snprintf(header, sizeof(header), "Source%u-DLSR", i);
-					snprintf(value, sizeof(value), "%u", rtcp_frame.reports[i].dlsr);
-					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, header, value);
-					snprintf(header, sizeof(header), "Rtt%u-Avg", i);
-					snprintf(value, sizeof(value), "%f", rtcp_frame.reports[i].rtt_avg);
-					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, header, value);
-				}
-
-				switch_event_fire(&event);
-				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG10, "Dispatched RTCP event\n");
-			}
+			switch_core_media_fire_rtcp_event(session, &rtcp_frame, engine->read_frame.timestamp, engine->read_frame.rate);
 		}
 
 		/* Fast PASS! */

@@ -44,6 +44,8 @@
 #include <private/switch_rtp_pvt.h>
 #include "switch_media_plane.h"
 
+SWITCH_DECLARE(int) smp_rtcp_validate_datagram(const unsigned char *data, uint32_t len, uint32_t *fresh_out);
+
 //#define DEBUG_TS_ROLLOVER
 #ifdef DEBUG_TS_ROLLOVER
 #define TS_ROLLOVER_START 4294951295
@@ -605,6 +607,12 @@ struct switch_rtp {
 	uint32_t media_plane_pending;
 	uint32_t media_plane_timeout;
 	uint64_t media_plane_reset_ns;
+	uint64_t media_plane_sync_in_packets;
+	uint64_t media_plane_sync_in_bytes;
+	uint64_t media_plane_sync_out_packets;
+	uint64_t media_plane_sync_out_bytes;
+	int rtcp_jitter_reprime;
+	uint64_t rtcp_tx_drops;
 };
 
 struct switch_rtcp_report_block {
@@ -2157,7 +2165,11 @@ static int rtcp_stats(switch_rtp_t *rtp_session)
 #endif
 	/* Interarrival jitter calculation */
 	pkt_tsdiff = abs((int32_t)(rtp_session->timer.samplecount - ntohl(hdr->ts)));  /* relative transit times for this packet */
-	if (stats->pkt_count < 2) { /* Can not compute Jitter with only one packet */
+	if (rtp_session->rtcp_jitter_reprime) {
+		/* Fast-path jitter used a lane clock domain; prime once after import. */
+		stats->last_pkt_tsdiff = pkt_tsdiff;
+		rtp_session->rtcp_jitter_reprime = 0;
+	} else if (stats->pkt_count < 2) { /* Can not compute Jitter with only one packet */
 		stats->last_pkt_tsdiff = pkt_tsdiff;
 	} else {
 		/* Jitter : difference of relative transit times for the two packets */
@@ -3646,6 +3658,7 @@ SWITCH_DECLARE(void) switch_rtp_reset(switch_rtp_t *rtp_session)
 	rtp_session->last_stun = rtp_session->first_stun = 0;
 	rtp_session->rtcp_sent_packets = 0;
 	rtp_session->rtcp_last_sent = 0;
+	rtp_session->rtcp_tx_drops = 0;
 	rtp_session->last_adj = 0;
 
 	//switch_rtp_del_dtls(rtp_session, DTLS_TYPE_RTP|DTLS_TYPE_RTCP);
@@ -5207,6 +5220,12 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_create(switch_rtp_t **new_rtp_session
 	__atomic_store_n(&rtp_session->media_plane_pending, 0, __ATOMIC_RELAXED);
 	__atomic_store_n(&rtp_session->media_plane_timeout, 0, __ATOMIC_RELAXED);
 	__atomic_store_n(&rtp_session->media_plane_reset_ns, 0, __ATOMIC_RELAXED);
+	rtp_session->rtcp_jitter_reprime = 0;
+	rtp_session->rtcp_tx_drops = 0;
+	rtp_session->media_plane_sync_in_packets = 0;
+	rtp_session->media_plane_sync_in_bytes = 0;
+	rtp_session->media_plane_sync_out_packets = 0;
+	rtp_session->media_plane_sync_out_bytes = 0;
 	switch_mutex_init(&rtp_session->read_mutex, SWITCH_MUTEX_NESTED, pool);
 	switch_mutex_init(&rtp_session->write_mutex, SWITCH_MUTEX_NESTED, pool);
 	switch_mutex_init(&rtp_session->ice_mutex, SWITCH_MUTEX_NESTED, pool);
@@ -10513,6 +10532,8 @@ SWITCH_DECLARE(switch_bool_t) switch_rtp_media_plane_eligible(switch_rtp_t *rtp_
 		SWITCH_RTP_FLAG_PLI,
 		SWITCH_RTP_FLAG_TMMBR,
 		SWITCH_RTP_FLAG_ESTIMATORS,
+		SWITCH_RTP_FLAG_AUDIO_FIRE_SEND_RTCP_EVENT,
+		SWITCH_RTP_FLAG_VIDEO_FIRE_SEND_RTCP_EVENT,
 		SWITCH_RTP_FLAG_SHUTDOWN,
 		SWITCH_RTP_FLAG_BREAK,
 		SWITCH_RTP_FLAG_PUMP,
@@ -10531,18 +10552,24 @@ SWITCH_DECLARE(switch_bool_t) switch_rtp_media_plane_eligible(switch_rtp_t *rtp_
 	MP_CHK(rtp_session->samples_per_interval == 160 && rtp_session->ms_per_packet == 20000, "frame_allowlist");
 	MP_CHK(mp_pmap_allowlisted(rtp_session), "pmap_allowlist");
 	MP_CHK(rtp_session->crypto_keys[0] == NULL && rtp_session->dtls == NULL, "crypto");
-	/* RTCP session drain/events/TX are not wired into the bridge yet; keep
-	 * RTCP-enabled calls on the legacy path until that contract is closed. */
-	MP_CHK(!rtp_session->flags[SWITCH_RTP_FLAG_ENABLE_RTCP], "rtcp_not_wired");
+	MP_CHK(!using_ice(rtp_session), "ice");
 	for (i = 0; i < (int) (sizeof(denied) / sizeof(denied[0])); i++) {
 		if (rtp_session->flags[denied[i]]) return SWITCH_FALSE;
 	}
 	MP_CHK(!rtp_session->flags[SWITCH_RTP_FLAG_AUTOADJ], "autoadj_flag");
 	if (rtp_session->flags[SWITCH_RTP_FLAG_ENABLE_RTCP]) {
 		MP_CHK(rtp_session->rtcp_sock_input && rtp_session->rtcp_sock_input != rtp_session->sock_input &&
-			rtp_session->rtcp_sock_output && rtp_session->rtcp_sock_output != rtp_session->sock_output &&
+			rtp_session->rtcp_sock_output && rtp_session->rtcp_sock_output == rtp_session->rtcp_sock_input &&
+			rtp_session->rtcp_sock_output != rtp_session->sock_output &&
 			rtp_session->rtcp_sock_output != rtp_session->sock_input, "rtcp_sock");
+		MP_CHK(rtp_session->rtcp_remote_addr && rtp_session->rtcp_local_addr, "rtcp_addr");
+		MP_CHK(switch_sockaddr_get_family(rtp_session->rtcp_remote_addr) ==
+			switch_sockaddr_get_family(rtp_session->remote_addr) &&
+			switch_sockaddr_get_family(rtp_session->rtcp_local_addr) ==
+			switch_sockaddr_get_family(rtp_session->local_addr), "rtcp_family");
 		if (!rtp_session->rtcp_remote_addr || rtp_session->rtcp_interval <= 0) return SWITCH_FALSE;
+		/* v4.2: SDP/seed-locked RTCP is eligible while RTCP_AUTOADJ is pending;
+		 * the lane enforces the exact locked source (documented safe difference). */
 		if (rtp_session->flags[SWITCH_RTP_FLAG_RTCP_AUTOADJ] &&
 			(rtp_session->rtcp_remote_addr == NULL || rtp_session->rtcp_auto_adj_used)) return SWITCH_FALSE;
 	}
@@ -10613,6 +10640,20 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_media_plane_export(switch_rtp_t *rtp_
 	info->max_missed_explicit = rtp_session->max_missed_explicit ? 1 : 0;
 	info->rtcp_enabled = rtp_session->flags[SWITCH_RTP_FLAG_ENABLE_RTCP] ? 1 : 0;
 	info->auto_adj_confirmed = rtp_session->auto_adj_confirmed ? 1 : 0;
+	info->remote_ssrc = rtp_session->remote_ssrc;
+	info->rtcp_interval = rtp_session->rtcp_interval > 0 ? (uint32_t) rtp_session->rtcp_interval : 0;
+	info->rtcp_sent_packets = (uint32_t) rtp_session->rtcp_sent_packets;
+	info->rtcp_last_sent_us = (uint64_t) rtp_session->rtcp_last_sent;
+	info->rtcp = rtp_session->stats.rtcp;
+	info->outbound_packets_base = (uint64_t) rtp_session->stats.outbound.packet_count;
+	info->outbound_bytes_base = (uint64_t) rtp_session->stats.outbound.raw_bytes;
+	info->last_in_ts = rtp_session->last_read_ts;
+	info->rtcp_tx_drops = rtp_session->rtcp_tx_drops;
+	if (rtp_session->session) {
+		switch_media_flow_t af = switch_core_session_media_flow(rtp_session->session, SWITCH_MEDIA_TYPE_AUDIO);
+		switch_media_flow_t vf = switch_core_session_media_flow(rtp_session->session, SWITCH_MEDIA_TYPE_VIDEO);
+		info->rtcp_only_receiver = (af == SWITCH_MEDIA_FLOW_RECVONLY || vf == SWITCH_MEDIA_FLOW_RECVONLY) ? 1 : 0;
+	}
 	if (locked) switch_mutex_unlock(rtp_session->flag_mutex);
 	return SWITCH_STATUS_SUCCESS;
 }
@@ -10626,6 +10667,74 @@ static void mp_rtp_add_stats(switch_rtp_numbers_t *stats, uint64_t packets, uint
 	stats->media_bytes += (switch_size_t) bytes;
 }
 
+static void mp_rtp_sync_stats_locked(switch_rtp_t *rtp_session, const switch_rtp_media_plane_snapshot_t *snapshot)
+{
+	uint64_t in_dp = 0, in_db = 0, out_dp = 0, out_db = 0;
+	uint64_t new_in_pk, new_out_pk;
+	if (!rtp_session || !snapshot || !snapshot->valid) return;
+	new_in_pk = snapshot->inbound_packets;
+	new_out_pk = snapshot->outbound_packets;
+	if (new_in_pk > rtp_session->media_plane_sync_in_packets) {
+		in_dp = new_in_pk - rtp_session->media_plane_sync_in_packets;
+		in_db = snapshot->inbound_bytes > rtp_session->media_plane_sync_in_bytes ?
+			snapshot->inbound_bytes - rtp_session->media_plane_sync_in_bytes : 0;
+		mp_rtp_add_stats(&rtp_session->stats.inbound, in_dp, in_db);
+	}
+	if (new_out_pk > rtp_session->media_plane_sync_out_packets) {
+		out_dp = new_out_pk - rtp_session->media_plane_sync_out_packets;
+		out_db = snapshot->outbound_bytes > rtp_session->media_plane_sync_out_bytes ?
+			snapshot->outbound_bytes - rtp_session->media_plane_sync_out_bytes : 0;
+		mp_rtp_add_stats(&rtp_session->stats.outbound, out_dp, out_db);
+	}
+	if (snapshot->last_sent_ts) rtp_session->last_write_ts = snapshot->last_sent_ts;
+	if (snapshot->rtcp_enabled) {
+		rtp_session->stats.rtcp = snapshot->rtcp;
+		rtp_session->rtcp_sent_packets = (int) snapshot->rtcp_sent_packets;
+		rtp_session->rtcp_last_sent = (switch_time_t) snapshot->rtcp_last_sent_us;
+		rtp_session->rtcp_jitter_reprime = 1;
+		rtp_session->rtcp_tx_drops = snapshot->rtcp_tx_drops;
+	}
+	rtp_session->media_plane_sync_in_packets = new_in_pk;
+	rtp_session->media_plane_sync_in_bytes = snapshot->inbound_bytes;
+	rtp_session->media_plane_sync_out_packets = new_out_pk;
+	rtp_session->media_plane_sync_out_bytes = snapshot->outbound_bytes;
+}
+
+SWITCH_DECLARE(void) switch_rtp_media_plane_sync_stats(switch_rtp_t *rtp_session, const switch_rtp_media_plane_snapshot_t *snapshot)
+{
+	int locked = 0;
+	if (!rtp_session || !snapshot || !snapshot->valid) return;
+	if (rtp_session->flag_mutex) {
+		switch_mutex_lock(rtp_session->flag_mutex);
+		locked = 1;
+	}
+	mp_rtp_sync_stats_locked(rtp_session, snapshot);
+	if (locked) switch_mutex_unlock(rtp_session->flag_mutex);
+}
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_media_plane_rtcp_input(switch_rtp_t *rtp_session, const void *data, uint32_t len)
+{
+	switch_size_t bytes;
+	switch_status_t status;
+	if (!rtp_session) return SWITCH_STATUS_FALSE;
+	rtp_session->rtcp_fresh_frame = 0;
+	if (!data || !len || !rtp_session->rtcp_recv_msg_p ||
+		!rtp_session->flags[SWITCH_RTP_FLAG_ENABLE_RTCP]) return SWITCH_STATUS_FALSE;
+	{
+		size_t maxlen = rtp_session->rtcp_recv_msg_p == (rtcp_msg_t *) &rtp_session->recv_msg ?
+			sizeof(rtp_session->recv_msg) : sizeof(rtp_session->rtcp_recv_msg);
+		uint32_t fresh = 0;
+		if ((size_t) len > maxlen || (size_t) len > sizeof(rtcp_msg_t)) return SWITCH_STATUS_FALSE;
+		if (!smp_rtcp_validate_datagram(data, len, &fresh)) return SWITCH_STATUS_FALSE;
+	}
+	memcpy(rtp_session->rtcp_recv_msg_p, data, len);
+	bytes = len;
+	status = process_rtcp_packet(rtp_session, &bytes);
+	if (status == SWITCH_STATUS_SUCCESS) switch_rtp_reset_media_timer(rtp_session);
+	return status;
+}
+
+
 SWITCH_DECLARE(void) switch_rtp_media_plane_import(switch_rtp_t *rtp_session, const switch_rtp_media_plane_snapshot_t *snapshot)
 {
 	int locked = 0;
@@ -10638,6 +10747,7 @@ SWITCH_DECLARE(void) switch_rtp_media_plane_import(switch_rtp_t *rtp_session, co
 		switch_mutex_lock(rtp_session->flag_mutex);
 		locked = 1;
 	}
+	mp_rtp_sync_stats_locked(rtp_session, snapshot);
 	rtp_session->ssrc = snapshot->ssrc;
 	rtp_session->seq = (uint16_t) snapshot->next_seq;
 	rtp_session->last_write_ts = snapshot->last_sent_ts;
@@ -10691,8 +10801,6 @@ SWITCH_DECLARE(void) switch_rtp_media_plane_import(switch_rtp_t *rtp_session, co
 	} else {
 		rtp_session->last_media = 0;
 	}
-	mp_rtp_add_stats(&rtp_session->stats.inbound, snapshot->inbound_packets, snapshot->inbound_bytes);
-	mp_rtp_add_stats(&rtp_session->stats.outbound, snapshot->outbound_packets, snapshot->outbound_bytes);
 	if (locked) switch_mutex_unlock(rtp_session->flag_mutex);
 }
 
@@ -10709,6 +10817,11 @@ SWITCH_DECLARE(void) switch_rtp_media_plane_set_state(switch_rtp_t *rtp_session,
 	}
 	if (new_state == SWITCH_RTP_MEDIA_PLANE_LANE_OWNED) {
 		__atomic_add_fetch(&rtp_session->media_plane_generation, 1, __ATOMIC_RELAXED);
+		rtp_session->rtcp_fresh_frame = 0;
+		rtp_session->media_plane_sync_in_packets = 0;
+		rtp_session->media_plane_sync_in_bytes = 0;
+		rtp_session->media_plane_sync_out_packets = 0;
+		rtp_session->media_plane_sync_out_bytes = 0;
 	}
 	__atomic_store_n(&rtp_session->media_plane_state, new_state, __ATOMIC_RELEASE);
 	if (new_state == SWITCH_RTP_MEDIA_PLANE_SESSION_OWNED) {

@@ -13,7 +13,7 @@
     "peer_tx_errors", "drops", "cpu_measure_s", "cores_used",
     "cpu_us_per_peer_forwarded_pkt", "cpu_us_per_fs_rx_valid_pkt",
     "path_proof", "oracle", "valid", "invalid_reasons",
-    "rss_peak_kb", "rss_per_leg_kb", "rtcp_mode", "rtcp_packets_tx",
+    "rss_peak_kb", "rss_per_leg_kb", "rtcp_mode", "rtcp_packets_tx", "rtcp_packets_rx",
     "latency_us", "syscalls", "lat_clipped_over_1s"
   ],
   "properties": {
