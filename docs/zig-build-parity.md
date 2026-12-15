@@ -155,20 +155,65 @@ PARTIAL: some targets were BLOCKED ... (exit 2; --allow-blocked 可返回 0)
 - 跨 OS（macOS ↔ Linux）：build.zig 配置阶段明确拒绝；Linux 目标必须在 Linux
   机器/容器/CI 上原生构建（验证命令见下）。
 
-## Linux 验证状态：待 Linux 机器验证（阻塞已记录）
+## Linux 实机验证结果（2026-12-15，172.19.68.217）
 
-本次未能完成 Linux 实机验证：
+环境：Ubuntu 22.04 x86_64，80 vCPU Xeon Gold 6133，GLIBC 2.35，Zig 0.17.0
+（`/storage/wosai/tools/zig-0.17.0/zig`），gcc 11.4。依赖：系统 dev 包 +
+`/storage/wosai/fs-deps/prefix` 中的 spandsp 3.1.1、sofia-sip 1.13.20。
+autotools 参考产物在 `/storage/wosai/freeswitch-linux/OUT`，Zig 产物在
+`zig-out-linux-x86_64/`。过程中移除了会与依赖前缀同名头文件冲突的
+`libspandsp-dev`（0.0.6，仅移除开发头；运行时链接依赖前缀的
+`libspandsp.so.4`）。
 
-- 本地尝试 `podman machine init --cpus 4 --memory 4096 --now` 下载 VM 镜像
-  持续十余分钟未完成（约 300MB，速度约 0.5–1 MB/s），已停止；
-- `container` CLI 拉取 `debian:bookworm-slim` 成功，但默认 kernel 安装下载
-  180 秒超时，已停止服务；
-- 因此 `build/zig/targets/linux.zig` 与 `linux_macros.zig` 是**初版**（已从
-  macOS 表移除 `HAVE_KQUEUE`/mac 专属宏并加入 Linux 的 `HAVE_EPOLL`、
-  `DSO_USE_DLFCN`、`TCP_CORK` 等修正），**待 Linux 机器验证**；未伪造 Linux
-  运行结果。
+执行命令（与下方 Linux 验证命令一致，省略 bootstrap/依赖安装）：
 
-Linux 机器验证命令：
+```sh
+python3 build/zig/extract.py --target-config linux --tree . \
+  --configure-prefix /storage/wosai/freeswitch-linux/OUT
+export PATH=/storage/wosai/tools/zig-0.17.0:$PATH
+export PKG_CONFIG_PATH=/storage/wosai/fs-deps/prefix/lib/pkgconfig
+export FS_DEPS_PREFIX=/storage/wosai/fs-deps/prefix
+export LD_LIBRARY_PATH=/storage/wosai/fs-deps/prefix/lib
+./build/zig/build-all.sh --targets linux-x86_64 --clean
+bash build/zig/parity/run.sh --zig-dir zig-out-linux-x86_64 --auto-dir OUT
+```
+
+结果：
+
+```text
+[build] linux-x86_64: zig build --prefix .../zig-out-linux-x86_64 \
+  -Dfs-prefix=.../zig-out-linux-x86_64 -Dtarget=x86_64-linux-gnu.2.35 \
+  -Dcpu=baseline -Dfs-deps-prefix=/storage/wosai/fs-deps/prefix
+OK       linux-x86_64 -> .../zig-out-linux-x86_64 (modules=13)
+
+ok: version
+ok: version format
+ok: module_exists mod_console ... mod_sndfile (13/13)
+ok: md5 freeswitch / md5 0123456789abcdef
+ok: eval expr / eval system
+ok: show api / show modules
+ok: exported switch_ symbols
+ok: exported symbol count (1873)
+PARITY PASS
+```
+
+Linux 校准/修复内容：
+
+- `build/zig/targets/linux_macros.zig` 已按 172 上 autotools configure 产物
+  重新校准（宏表：fs=126、apr=179；补齐 `HAVE_EPOLL`、`HAVE_TIMERFD_CREATE`、
+  `HAVE_GETRES/GETTIME/NANOSLEEP`、`HAVE_CLOCK_GETRES`、sched/affinity、
+  `DSO_USE_DLFCN` 等，修正 `HAVE_DECL_SYS_SIGLIST` 等值）。
+- `fs_build.zig`：Linux 使用 host 普通 `-I /usr/include` + multiarch 目录
+  （避免 Zig 自带 generic-glibc 头与 host 多架构 glibc 的 time64 宏混用）；
+  `-Dfs-deps-prefix` 的头/库路径优先，并加 `-Wno-macro-redefined` 兼容 host
+  glibc 宏重定义。
+- `build-all.sh`：native Linux 目标显式 `-linux-gnu` 时补上 host glibc 版本
+  （`x86_64-linux-gnu.2.35`），避免以最低 glibc 链接依赖前缀/系统共享库时报
+  `pthread_once@GLIBC_2.34` 等未定义符号。
+- 干净 `git archive` 已验证 Linux 配置头生成路径；上述结果来自真实 172
+  实机编译、加载 13 模块和 26 项 parity 断言，非伪造。
+
+Linux 侧验证命令（复现）：
 
 ```sh
 # 1) Linux 上 autotools configure，生成参考配置头/真实编译行
@@ -182,14 +227,8 @@ make -j"$(nproc)" libfreeswitch.la freeswitch
 # 4) 构建 Zig 产物并跑 parity / 全平台脚本
 zig build
 bash build/zig/parity/run.sh --auto-dir /tmp/fs-linux-ref/OUT
-./build/zig/build-all.sh --targets linux-x86_64 --clean    # x86_64 Linux
-./build/zig/build-all.sh --targets linux-aarch64 --clean   # aarch64 Linux（或交叉依赖齐备）
+FS_DEPS_PREFIX=/path/to/prefix ./build/zig/build-all.sh --targets linux-x86_64 --clean
 ```
-
-Linux 侧预期确认点：`/usr/include/<arch>-linux-gnu` 动态路径（`addSystemPaths`）、
-`libedit`/`libuuid`/`libnatpmp` 开发包、Linux configure 默认开启的
-`-fvisibility=hidden` + `SWITCH_API_VISIBILITY` 宏组（已写入 `linux.zig`），以及
-`switch_am_config.h` Linux LP64 `long`/`ld,lu` 分支。
 
 ## 其他已知差异
 

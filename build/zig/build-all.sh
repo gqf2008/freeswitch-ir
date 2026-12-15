@@ -169,6 +169,18 @@ run_target() {
   triple=${spec#*:}
   os=${name%%-*}
   arch=${name#*-}
+  # On native Linux, an explicit "-linux-gnu" triple selects Zig's minimum
+  # glibc (older than host-built shared libraries such as sofia-sip, whose
+  # pthread symbols require host glibc 2.34+).  Pin the host glibc version.
+  if [ "$os" = "linux" ] && [ "$arch" = "$HOST_ARCH" ]; then
+    case "$triple" in
+      *-linux-gnu)
+        local libc_ver
+        libc_ver=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}' || true)
+        [ -n "$libc_ver" ] && triple="$triple.$libc_ver"
+        ;;
+    esac
+  fi
   out="$ROOT/zig-out-$name"
   log="$out/build.log"
   deps=$(deps_prefix_for "$name")

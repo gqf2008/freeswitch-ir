@@ -195,14 +195,23 @@ fn addSystemPaths(b: *std.Build, mod: *std.Build.Module, opts: BuildOptions) voi
     const target = opts.target.result;
 
     if (target.os.tag == .linux) {
+        // Use the host glibc headers consistently (ordinary -I, not -isystem):
+        // Zig's bundled generic-glibc headers and host multiarch headers have
+        // different time64 feature macros and cannot be mixed on Linux.  Add
+        // the optional dependency prefix first so e.g. spandsp 3.x wins over
+        // an older distro multiarch header with the same name.
+        if (opts.deps_prefix) |dp| {
+            const inc = std.fmt.allocPrint(b.allocator, "{s}/include", .{dp}) catch @panic("oom");
+            if (pathExists(b, inc)) mod.addIncludePath(.{ .cwd_relative = inc });
+            const lib = std.fmt.allocPrint(b.allocator, "{s}/lib", .{dp}) catch @panic("oom");
+            if (pathExists(b, lib)) mod.addLibraryPath(.{ .cwd_relative = lib });
+        }
         if (pathExists(b, "/usr/include")) {
-            mod.addSystemIncludePath(.{ .cwd_relative = "/usr/include" });
+            mod.addIncludePath(.{ .cwd_relative = "/usr/include" });
         }
         const arch = @tagName(target.cpu.arch);
         const arch_inc = std.fmt.allocPrint(b.allocator, "/usr/include/{s}-linux-gnu", .{arch}) catch return;
         if (pathExists(b, arch_inc)) {
-            // ordinary -I (not -isystem): pkg-config also injects -I for this
-            // directory and Zig rejects the same path as both -isystem and -I.
             mod.addIncludePath(.{ .cwd_relative = arch_inc });
         }
         const arch_lib = std.fmt.allocPrint(b.allocator, "/usr/lib/{s}-linux-gnu", .{arch}) catch return;
@@ -282,6 +291,21 @@ fn addSystemLibs(b: *std.Build, mod: *std.Build.Module, opts: BuildOptions, incl
     }
 }
 
+fn appendLinuxCompatFlags(b: *std.Build, flags: *std.ArrayList([]const u8), opts: BuildOptions) void {
+    if (opts.target.result.os.tag == .linux) {
+        // Host glibc headers redefine a few predefined target macros (e.g.
+        // __GLIBC_MINOR__/__INT64_C); values are identical on the native host.
+        flags.append(b.allocator, "-Wno-macro-redefined") catch @panic("oom");
+        // Zig emits pkg-config -I flags before module include paths, so an
+        // older distro multiarch header (e.g. spandsp 0.x) can shadow the
+        // dependency prefix.  Put the prefix include first via -cflags.
+        if (opts.deps_prefix) |dp| {
+            const inc = std.fmt.allocPrint(b.allocator, "-I{s}/include", .{dp}) catch @panic("oom");
+            flags.append(b.allocator, inc) catch @panic("oom");
+        }
+    }
+}
+
 fn coreFlags(b: *std.Build, opts: BuildOptions) []const []const u8 {
     var flags: std.ArrayList([]const u8) = .empty;
     const a = b.allocator;
@@ -293,6 +317,7 @@ fn coreFlags(b: *std.Build, opts: BuildOptions) []const []const u8 {
     flags.append(a, "-std=c99") catch @panic("oom");
     // Zig .fast defines NDEBUG; the autotools compile line does not.
     flags.append(a, "-UNDEBUG") catch @panic("oom");
+    appendLinuxCompatFlags(b, &flags, opts);
     return flags.items;
 }
 
@@ -303,6 +328,7 @@ fn cxxFlags(b: *std.Build, opts: BuildOptions, extra: []const []const u8) []cons
     flags.appendSlice(a, opts.table.cxx_defines) catch @panic("oom");
     flags.appendSlice(a, extra) catch @panic("oom");
     flags.append(a, "-UNDEBUG") catch @panic("oom");
+    appendLinuxCompatFlags(b, &flags, opts);
     return flags.items;
 }
 
@@ -314,6 +340,7 @@ fn moduleFlags(b: *std.Build, opts: BuildOptions, extra: []const []const u8) []c
     flags.append(a, "-std=c99") catch @panic("oom");
     flags.appendSlice(a, extra) catch @panic("oom");
     flags.append(a, "-UNDEBUG") catch @panic("oom");
+    appendLinuxCompatFlags(b, &flags, opts);
     return flags.items;
 }
 
@@ -328,6 +355,7 @@ pub fn addFsprLib(b: *std.Build, opts: BuildOptions) *std.Build.Step.Compile {
         f.append(b.allocator, "-DHAVE_CONFIG_H") catch @panic("oom");
         f.appendSlice(b.allocator, opts.table.apr_defines) catch @panic("oom");
         f.append(b.allocator, "-UNDEBUG") catch @panic("oom");
+        appendLinuxCompatFlags(b, &f, opts);
         break :blk f.items;
     };
     mod.addIncludePath(opts.gen_dir);
@@ -439,6 +467,7 @@ pub fn addFsCli(b: *std.Build, opts: BuildOptions) *std.Build.Step.Compile {
     var flags_list: std.ArrayList([]const u8) = .empty;
     flags_list.appendSlice(b.allocator, opts.table.public_defines) catch @panic("oom");
     flags_list.appendSlice(b.allocator, &.{ "-D_GNU_SOURCE", "-DCJSON_NESTING_LIMIT=64", "-ffast-math", "-std=c99", "-UNDEBUG" }) catch @panic("oom");
+    appendLinuxCompatFlags(b, &flags_list, opts);
     const flags = flags_list.items;
     var cli_files: std.ArrayList([]const u8) = .empty;
     cli_files.append(b.allocator, "libs/esl/fs_cli.c") catch @panic("oom");
