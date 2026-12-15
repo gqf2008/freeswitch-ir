@@ -6646,6 +6646,7 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_sofia_load)
 	struct in_addr in;
 	switch_status_t status;
 
+	switch_sofia_io_uring_port_install();
 	memset(&mod_sofia_globals, 0, sizeof(mod_sofia_globals));
 	mod_sofia_globals.destroy_private.destroy_nh = 1;
 	mod_sofia_globals.destroy_private.is_static = 1;

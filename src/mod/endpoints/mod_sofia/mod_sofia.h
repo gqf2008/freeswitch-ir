@@ -55,6 +55,9 @@
 #define HAVE_FUNCTION 1
 #else
 #define HAVE_FUNC 1
+
+SWITCH_DECLARE(void) switch_sofia_io_uring_port_install(void);
+
 #endif
 
 #define ROUTE_MAX_HEADERS 20
