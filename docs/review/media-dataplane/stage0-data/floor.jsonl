@@ -1,0 +1,6 @@
+{"mode":"recv","sent_target":100000,"recv":100000,"wall_s":0.5882,"cpu_s":0.2542,"cpu_us_pkt":2.5421}
+{"mode":"recv","sent_target":100000,"recv":100000,"wall_s":0.6073,"cpu_s":0.2628,"cpu_us_pkt":2.6282}
+{"mode":"recv","sent_target":100000,"recv":100000,"wall_s":0.6086,"cpu_s":0.2646,"cpu_us_pkt":2.6456}
+{"mode":"relay","sent_target":100000,"recv":80343,"wall_s":0.7175,"cpu_s":0.5147,"cpu_us_pkt":6.4057}
+{"mode":"relay","sent_target":100000,"recv":80050,"wall_s":0.6965,"cpu_s":0.4939,"cpu_us_pkt":6.1698}
+{"mode":"relay","sent_target":100000,"recv":80104,"wall_s":0.7069,"cpu_s":0.5040,"cpu_us_pkt":6.2919}

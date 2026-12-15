@@ -1,0 +1,38 @@
+2026-12-15 09:06:27.821969 0.00% [WARNING] switch_msrp.c:204 Open of msrp.conf failed
+2026-12-15 09:06:27.822010 0.00% [CONSOLE] switch_core.c:2528 Bringing up environment.
+2026-12-15 09:06:27.822027 0.00% [CONSOLE] switch_core.c:2529 Loading Modules.
+2026-12-15 09:06:27.822072 0.00% [CONSOLE] switch_time.c:1580 Clock calibration disabled.
+2026-12-15 09:06:27.822082 0.00% [CONSOLE] switch_loadable_module.c:1833 Successfully Loaded [CORE_SOFTTIMER_MODULE]
+2026-12-15 09:06:27.822203 0.00% [CONSOLE] switch_loadable_module.c:1833 Successfully Loaded [CORE_PCM_MODULE]
+2026-12-15 09:06:27.822403 0.00% [CONSOLE] switch_loadable_module.c:1833 Successfully Loaded [CORE_SPEEX_MODULE]
+2026-12-15 09:06:27.822440 0.00% [CONSOLE] switch_loadable_module.c:2381 open of pre_load_modules.conf failed
+2026-12-15 09:06:27.822465 0.00% [CONSOLE] switch_loadable_module.c:2470 open of post_load_modules.conf failed
+2026-12-15 09:06:27.822475 0.00% [CONSOLE] switch_loadable_module.c:2474 No modules loaded, assuming 'load all'
+2026-12-15 09:06:27.822523 0.00% [CONSOLE] switch_loadable_module.c:151 Starting runtime thread for CORE_SOFTTIMER_MODULE
+2026-12-15 09:06:27.823537 100.00% [CONSOLE] switch_core.c:2554 [m[33m[44m
+.=============================================================.
+|   _____              ______        _____ _____ ____ _   _   |
+|  |  ___| __ ___  ___/ ___\ \      / /_ _|_   _/ ___| | | |  |
+|  | |_ | '__/ _ \/ _ \___ \\ \ /\ / / | |  | || |   | |_| |  |
+|  |  _|| | |  __/  __/___) |\ V  V /  | |  | || |___|  _  |  |
+|  |_|  |_|  \___|\___|____/  \_/\_/  |___| |_| \____|_| |_|  |
+|                                                             |
+.=============================================================.
+|   Anthony Minessale II, Michael Jerris, Brian West, Others  |
+|   FreeSWITCH (http://www.freeswitch.org)                    |
+|   Paypal Donations Appreciated: paypal@freeswitch.org       |
+|   Brought to you by ClueCon http://www.cluecon.com/         |
+.=============================================================.
+
+.===============================================================.
+|       _                                                       |
+|   ___| |_   _  ___  ___ ___  _ __         ___ ___  _ __ ___   |
+|  / __| | | | |/ _ \/ __/ _ \| '_ \       / __/ _ \| '_ ` _ \  |
+| | (__| | |_| |  __/ (_| (_) | | | |  _  | (_| (_) | | | | | | |
+|  \___|_|\__,_|\___|\___\___/|_| |_| (_)  \___\___/|_| |_| |_| |
+|                                                               |
+.===============================================================.
+[m
+
+2026-12-15 09:06:27.823561 100.00% [CONSOLE] switch_core.c:2571 
+[This app Best viewed at 160x60 or more..]

@@ -1,0 +1,27 @@
+ok: version
+ok: version format
+ok: module_exists mod_console
+ok: module_exists mod_commands
+ok: module_exists mod_event_socket
+ok: module_exists mod_dptools
+ok: module_exists mod_dialplan_xml
+ok: module_exists mod_loopback
+ok: module_exists mod_hash
+ok: module_exists mod_expr
+ok: module_exists mod_conference
+ok: module_exists mod_fifo
+ok: module_exists mod_local_stream
+ok: module_exists mod_tone_stream
+ok: module_exists mod_sndfile
+ok: md5 freeswitch
+ok: md5 freeswitch value
+ok: md5 0123456789abcdef
+ok: eval expr
+ok: eval expr value
+ok: eval system
+ok: eval system value
+ok: show api
+ok: show modules
+ok: exported switch_ symbols
+ok: exported symbol count (1885)
+PARITY PASS
