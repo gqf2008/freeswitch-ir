@@ -3,9 +3,11 @@
 Status: established 2026-12-15 after `affcb4be10`.
 Increment 1 UDP packet io_uring implemented, independently reviewed and pushed
 as `00ffdbf5b8` (see `STAGE2-BOUNDARY-DESIGN.md` / `STAGE2-TEST-EVIDENCE.md`).
-Increment 2 TCP stream packet io_uring is an implementation candidate (see
-`STAGE2-TCP-BOUNDARY-DESIGN.md` / `STAGE2-TCP-TEST-EVIDENCE.md`); TLS remains
-legacy for the next increment.
+Increment 2 TCP stream packet io_uring independently reviewed and pushed as
+`0446a08ae3` (see `STAGE2-TCP-BOUNDARY-DESIGN.md` /
+`STAGE2-TCP-TEST-EVIDENCE.md`).  Increment 3 TLS stream packet io_uring is an
+implementation candidate (see `STAGE2-TLS-BOUNDARY-DESIGN.md` /
+`STAGE2-TLS-TEST-EVIDENCE.md`) pending the remaining documented gates.
 
 ## Current baseline
 
@@ -14,10 +16,10 @@ FreeSWITCH `mod_sofia` now installs an optional io_uring based sofia-sip
 It replaces the su_root reactor's readiness notifications with
 `IORING_OP_POLL_ADD` and its timeout wait with
 `io_uring_enter(...IORING_ENTER_EXT_ARG)`.  With
-`FS_SIP_IO_URING_PACKET=on` the registered UDP/TCP tport vtables also move
-packet/socket `RECVMSG`/`SENDMSG` onto the same ring (`su_soerror`, STUN,
-SigComp and TLS remain on the original tport paths; TLS packet I/O is the
-next increment).
+`FS_SIP_IO_URING_PACKET=on` the registered UDP/TCP/TLS tport vtables also
+move packet/socket `RECVMSG`/`SENDMSG` onto the same ring (for TLS, OpenSSL
+record crypto remains in userspace with raw ciphertext record I/O on the
+ring; `su_soerror`, STUN and SigComp remain on the original tport paths).
 
 ## Goal
 

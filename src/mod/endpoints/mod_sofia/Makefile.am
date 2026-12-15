@@ -50,12 +50,25 @@ EXTRA_DIST = test/io_uring_stub/switch.h test/test_io_uring_tport_modes.sh COPYI
 
 if ISLINUX
 mod_sofia_la_LIBADD += -ldl
+if HAVE_TLS
+libsofiamod_la_SOURCES += sofia_io_uring_tls_anchor.c
+libsofiamod_la_CFLAGS += $(openssl_CFLAGS) -DSIPU_TLS_STATIC_ANCHORS
+mod_sofia_la_LIBADD += $(openssl_LIBS)
+endif
 noinst_PROGRAMS += test/test_io_uring_tport
 TESTS += test/test_io_uring_tport_modes.sh
 test_test_io_uring_tport_SOURCES = test/test_io_uring_tport.c sofia_io_uring_port.c sofia_io_uring_tport.c
 test_test_io_uring_tport_CFLAGS = $(AM_CFLAGS) $(SOFIA_SIP_CFLAGS) -I$(srcdir)/test/io_uring_stub -DSIPU_TEST_STANDALONE -include $(srcdir)/test/io_uring_stub/switch.h
 test_test_io_uring_tport_LDFLAGS = $(AM_LDFLAGS) -avoid-version -no-undefined
 test_test_io_uring_tport_LDADD = $(SOFIA_SIP_LIBS) -lpthread -ldl
+if HAVE_TLS
+noinst_PROGRAMS += test/test_io_uring_tls
+TESTS += test/test_io_uring_tls
+test_test_io_uring_tls_SOURCES = test/test_io_uring_tls.c sofia_io_uring_port.c sofia_io_uring_tport.c
+test_test_io_uring_tls_CFLAGS = $(AM_CFLAGS) $(SOFIA_SIP_CFLAGS) $(openssl_CFLAGS) -I$(srcdir)/test/io_uring_stub -DSIPU_TEST_STANDALONE -include $(srcdir)/test/io_uring_stub/switch.h
+test_test_io_uring_tls_LDFLAGS = $(AM_LDFLAGS) -avoid-version -no-undefined
+test_test_io_uring_tls_LDADD = $(SOFIA_SIP_LIBS) $(openssl_LIBS) -lpthread -ldl
+endif
 endif
 
 if ISMAC

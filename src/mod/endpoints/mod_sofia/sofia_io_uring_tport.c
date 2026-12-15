@@ -29,6 +29,7 @@
 
 #if defined(__linux__)
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -173,6 +174,8 @@ extern const sipu_tport_vtable_t tport_udp_vtable;
 extern const sipu_tport_vtable_t tport_udp_client_vtable;
 extern const sipu_tport_vtable_t tport_tcp_vtable;
 extern const sipu_tport_vtable_t tport_tcp_client_vtable;
+extern const sipu_tport_vtable_t tport_tls_vtable __attribute__((weak));
+extern const sipu_tport_vtable_t tport_tls_client_vtable __attribute__((weak));
 extern int tport_register_type(sipu_tport_vtable_t const *vtp);
 extern int tport_tcp_pong(tport_t *self);
 extern int tport_has_queued(tport_t const *self);
@@ -191,6 +194,28 @@ extern void tport_recv_event(tport_t *self);
 #define SIPU_MAX_SEND_QUEUE_COUNT 128
 #define SIPU_MAX_SEND_QUEUE_BYTES (1024 * 1024)
 #define SIPU_MAX_STREAM_SEND_BYTES (4 * 1024 * 1024)
+#define SIPU_TLS_LIMIT (4 * 1024 * 1024)
+#define SIPU_TLS_OOB_RESERVE 65536u
+#define SIPU_TLS_CLOSE_RESERVE 512u
+#define SIPU_TLS_APP_LIMIT (SIPU_TLS_LIMIT - SIPU_TLS_OOB_RESERVE)
+#define SIPU_TLS_RECORD_OVERHEAD 512u
+#define SIPU_TLS_CHUNK 16384u
+#define SIPU_TLS_BIO_CTRL_PENDING 10
+#define SIPU_TLS_BIO_SET_EOF_RETURN 130
+#define SIPU_TLS_ERR_SSL 1
+#define SIPU_TLS_ERR_WANT_READ 2
+#define SIPU_TLS_ERR_WANT_WRITE 3
+#define SIPU_TLS_ERR_SYSCALL 5
+#define SIPU_TLS_ERR_ZERO_RETURN 6
+#define SIPU_TLS_SENT_SHUTDOWN 1
+#define SIPU_TLS_RECEIVED_SHUTDOWN 2
+#define SIPU_TLS_PUMP_RAW_READ 0x1u
+#define SIPU_TLS_PUMP_RAW_SEND 0x2u
+#define SIPU_TLS_PUMP_SEND_ENQ 0x4u
+#define SIPU_TLS_PUMP_SHUTDOWN 0x8u
+#define SIPU_TLS_PUMP_EOF 0x10u
+#define SIPU_TLS_PUMP_ACTIVATE 0x20u
+#define SIPU_TLS_MAX_CIPHER_COUNT 512u
 
 struct sipu_state;
 struct sipu_send;
@@ -199,6 +224,71 @@ struct sipu_op {
 	struct sipu_state *st;
 	int kind;
 	uint64_t token;
+};
+
+struct sipu_tls_out {
+	struct sipu_tls_out *next;
+	unsigned char *buf;
+	size_t len;
+	size_t sent;
+	size_t reserve;
+	int close_after;
+	int sdwn_after;
+};
+
+struct sipu_tls_cipher {
+	struct sipu_tls_cipher *next;
+	struct sipu_op op;
+	unsigned char *buf;
+	size_t len;
+	size_t sent;
+	int retries;
+	struct iovec iov;
+	struct msghdr msg;
+};
+
+/* Stable sofia-sip tls_t prefix through subjects (1.13.17-1.13.20). */
+struct sipu_tls_ctx {
+	su_home_t home[1];
+	void *ctx;
+	void *con;
+	void *bio_con;
+	unsigned int type:1,
+		accept:1,
+		verify_incoming:1,
+		verify_outgoing:1,
+		verify_subj_in:1,
+		verify_subj_out:1,
+		verify_date:1,
+		x509_verified:1;
+	int read_events;
+	void *read_buffer;
+	size_t read_buffer_len;
+	int write_events;
+	void *write_buffer;
+	size_t write_buffer_len;
+	su_strlst_t *subjects;
+};
+
+struct sipu_tls_api {
+	void *(*BIO_s_mem)(void);
+	void *(*BIO_new)(const void *method);
+	int (*BIO_free)(void *bio);
+	int (*BIO_read)(void *bio, void *buf, int len);
+	int (*BIO_write)(void *bio, const void *buf, int len);
+	long (*BIO_ctrl)(void *bio, int cmd, long larg, void *parg);
+	void (*SSL_set_bio)(void *ssl, void *rbio, void *wbio);
+	int (*SSL_read)(void *ssl, void *buf, int num);
+	int (*SSL_write)(void *ssl, const void *buf, int num);
+	int (*SSL_get_error)(const void *ssl, int ret);
+	int (*SSL_pending)(const void *ssl);
+	int (*SSL_shutdown)(void *ssl);
+	int (*SSL_get_shutdown)(const void *ssl);
+	int (*SSL_is_init_finished)(const void *ssl);
+	void (*SSL_free)(void *ssl);
+	void (*SSL_CTX_free)(void *ctx);
+	int (*SSL_CTX_up_ref)(void *ctx);
+	void (*ERR_clear_error)(void);
 };
 
 struct sipu_state {
@@ -243,6 +333,54 @@ struct sipu_state {
 	unsigned send_count;
 	size_t send_bytes;
 	int close_queued;
+	/* TLS packet-level io_uring state */
+	int tls;
+	int tls_active;
+	int tls_fallback;
+	int tls_local_read_shut;
+	int tls_local_shut_pending;
+	int tls_shut_how;
+	int tls_close_notify_emitted;
+	int tls_close_reserve;
+	int tls_local_abort;
+	int tls_raw_eof;
+	int tls_peer_close_clean;
+	int tls_eof_pending;
+	int tls_eof_committed;
+	int tls_reported_error;
+	int tls_shut_applied;
+	int tls_shut_retries;
+	int tls_in_pump;
+	int tls_pump_pending;
+	unsigned tls_pump_reasons;
+	void *tls_ctx;
+	void *tls_ssl;
+	void *tls_rbio;
+	void *tls_wbio;
+	int tls_owns_tls;
+	int tls_owns_ctx_ref;
+	int tls_freed;
+	int tls_recv_stalled;
+	int tls_port_lost;
+	unsigned char *tls_rx_plain;
+	size_t tls_rx_plain_len;
+	size_t tls_rx_plain_off;
+	size_t tls_rx_plain_cap;
+	struct sipu_tls_out *tls_out_head;
+	struct sipu_tls_out *tls_out_tail;
+	size_t tls_out_bytes;
+	unsigned tls_out_count;
+	size_t tls_reserve;
+	struct sipu_tls_cipher *tls_cipher_head;
+	struct sipu_tls_cipher *tls_cipher_tail;
+	struct sipu_tls_cipher *tls_cipher_inflight;
+	size_t tls_cipher_bytes;
+	size_t tls_cipher_inflight_bytes;
+	unsigned tls_cipher_count;
+	pthread_t tls_owner;
+	int tls_owner_valid;
+	int tls_pump_listed;
+	struct sipu_state *tls_pump_next;
 	struct sipu_state *hash_next;
 };
 
@@ -264,7 +402,8 @@ struct sipu_send {
 
 enum sipu_op_kind {
 	SIPU_OP_RECV = 1,
-	SIPU_OP_SEND = 2
+	SIPU_OP_SEND = 2,
+	SIPU_OP_TLS_SEND = 3
 };
 
 struct sipu_stats {
@@ -287,6 +426,22 @@ struct sipu_stats {
 	uint64_t poll_filtered;
 	uint64_t state_created;
 	uint64_t state_destroyed;
+	uint64_t tls_handshakes;
+	uint64_t tls_active_states;
+	uint64_t tls_ssl_read_calls;
+	uint64_t tls_ssl_write_calls;
+	uint64_t tls_rx_plain_bytes;
+	uint64_t tls_tx_plain_bytes;
+	uint64_t tls_raw_rx_bytes;
+	uint64_t tls_raw_tx_bytes;
+	uint64_t tls_want_read;
+	uint64_t tls_want_write;
+	uint64_t tls_close_notify_tx;
+	uint64_t tls_close_notify_rx;
+	uint64_t tls_fallback_activate;
+	uint64_t tls_fallback_missing_symbols;
+	uint64_t tls_errors;
+	uint64_t tls_off_thread_calls;
 };
 
 static int g_install_attempted;
@@ -298,6 +453,89 @@ static sipu_tport_vtable_t g_udp_vtable;
 static sipu_tport_vtable_t g_udp_client_vtable;
 static sipu_tport_vtable_t g_tcp_vtable;
 static sipu_tport_vtable_t g_tcp_client_vtable;
+static sipu_tport_vtable_t g_tls_vtable;
+static sipu_tport_vtable_t g_tls_client_vtable;
+static struct sipu_tls_api g_tls_api;
+static int g_tls_api_ready;
+
+#ifdef SIPU_TEST_STANDALONE
+static int g_test_fail_arms;
+static int g_test_tls_fail_activate;
+static int g_test_tls_abort_off_thread;
+static int g_test_tls_inject_count[3];
+static int g_test_tls_inject_kind[3];
+static int g_test_tls_forced_error;
+void sipu_tport_test_tls_inject(int op, int kind, int count)
+{
+	if (op < 0 || op >= 3) return;
+	__atomic_store_n(&g_test_tls_inject_kind[op], kind, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_test_tls_inject_count[op], count, __ATOMIC_RELAXED);
+}
+static int sipu_tls_test_take(int op, int want_len)
+{
+	int count = __atomic_load_n(&g_test_tls_inject_count[op], __ATOMIC_RELAXED);
+	int kind;
+	while (count > 0) {
+		if (__atomic_compare_exchange_n(&g_test_tls_inject_count[op],
+			&count, count - 1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+			kind = __atomic_load_n(&g_test_tls_inject_kind[op], __ATOMIC_RELAXED);
+			if (kind == 4) return want_len > 1 ? want_len - 1 : 0;
+			__atomic_store_n(&g_test_tls_forced_error, kind, __ATOMIC_RELAXED);
+			return -1;
+		}
+	}
+	return -2;
+}
+int sipu_tport_test_fail_arm(int count)
+{
+	return __atomic_exchange_n(&g_test_fail_arms, count, __ATOMIC_RELAXED);
+}
+int sipu_tport_test_tls_fail_activate(int count)
+{
+	return __atomic_exchange_n(&g_test_tls_fail_activate, count, __ATOMIC_RELAXED);
+}
+void sipu_tport_test_tls_set_off_thread_abort(int enabled)
+{
+	__atomic_store_n(&g_test_tls_abort_off_thread, enabled, __ATOMIC_RELAXED);
+}
+#endif
+
+static int sipu_tls_ssl_read(void *ssl, void *buf, int len)
+{
+#ifdef SIPU_TEST_STANDALONE
+	int inj = sipu_tls_test_take(0, len);
+	if (inj != -2) return inj;
+#endif
+	return g_tls_api.SSL_read(ssl, buf, len);
+}
+
+static int sipu_tls_ssl_write(void *ssl, const void *buf, int len)
+{
+#ifdef SIPU_TEST_STANDALONE
+	int inj = sipu_tls_test_take(1, len);
+	if (inj != -2) return inj;
+#endif
+	return g_tls_api.SSL_write(ssl, buf, len);
+}
+
+static int sipu_tls_ssl_shutdown(void *ssl)
+{
+#ifdef SIPU_TEST_STANDALONE
+	int inj = sipu_tls_test_take(2, 0);
+	if (inj != -2) return inj;
+#endif
+	return g_tls_api.SSL_shutdown(ssl);
+}
+
+static int sipu_tls_ssl_get_error(void *ssl, int ret)
+{
+#ifdef SIPU_TEST_STANDALONE
+	int forced = __atomic_exchange_n(&g_test_tls_forced_error, 0, __ATOMIC_RELAXED);
+	if (forced) return forced;
+#endif
+	return g_tls_api.SSL_get_error(ssl, ret);
+}
+static int g_tls_installed;
 static int (*g_orig_udp_init_primary)(tport_primary_t *, tp_name_t *, su_addrinfo_t *, tagi_t const *, char const **);
 static int (*g_orig_udp_client_init_primary)(tport_primary_t *, tp_name_t *, su_addrinfo_t *, tagi_t const *, char const **);
 static int (*g_orig_udp_init_secondary)(tport_t *, int, int, char const **);
@@ -310,6 +548,33 @@ static void (*g_orig_tcp_deinit_secondary)(tport_t *);
 static int (*g_orig_tcp_recv)(tport_t *);
 static ssize_t (*g_orig_tcp_send)(tport_t const *, msg_t *, msg_iovec_t [], size_t);
 static void (*g_orig_tcp_secondary_timer)(tport_t *, su_time_t);
+static int (*g_orig_tls_init_secondary)(tport_t *, int, int, char const **);
+static void (*g_orig_tls_deinit_secondary)(tport_t *);
+static void (*g_orig_tls_shutdown)(tport_t *, int);
+static int (*g_orig_tls_set_events)(tport_t const *);
+static int (*g_orig_tls_wakeup)(tport_t *, int);
+static int (*g_orig_tls_recv)(tport_t *);
+static ssize_t (*g_orig_tls_send)(tport_t const *, msg_t *, msg_iovec_t [], size_t);
+
+/* Weak OpenSSL entry points; resolved into g_tls_api before TLS install. */
+extern void *BIO_s_mem(void) __attribute__((weak));
+extern void *BIO_new(const void *method) __attribute__((weak));
+extern int BIO_free(void *bio) __attribute__((weak));
+extern int BIO_read(void *bio, void *buf, int len) __attribute__((weak));
+extern int BIO_write(void *bio, const void *buf, int len) __attribute__((weak));
+extern long BIO_ctrl(void *bio, int cmd, long larg, void *parg) __attribute__((weak));
+extern void SSL_set_bio(void *ssl, void *rbio, void *wbio) __attribute__((weak));
+extern int SSL_read(void *ssl, void *buf, int num) __attribute__((weak));
+extern int SSL_write(void *ssl, const void *buf, int num) __attribute__((weak));
+extern int SSL_get_error(const void *ssl, int ret) __attribute__((weak));
+extern int SSL_pending(const void *ssl) __attribute__((weak));
+extern int SSL_shutdown(void *ssl) __attribute__((weak));
+extern int SSL_get_shutdown(const void *ssl) __attribute__((weak));
+extern int SSL_is_init_finished(const void *ssl) __attribute__((weak));
+extern void SSL_free(void *ssl) __attribute__((weak));
+extern void SSL_CTX_free(void *ctx) __attribute__((weak));
+extern int SSL_CTX_up_ref(void *ctx) __attribute__((weak));
+extern void ERR_clear_error(void) __attribute__((weak));
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct sipu_state *g_buckets[SIPU_BUCKETS];
@@ -317,10 +582,18 @@ static struct sipu_state *g_draining;
 static struct sipu_stats g_stats;
 
 #ifdef SIPU_TEST_STANDALONE
-static int g_test_fail_arms;
-int sipu_tport_test_fail_arm(int count)
+void sipu_tport_test_tls_mark_read_shut(tport_t *tp)
 {
-	return __atomic_exchange_n(&g_test_fail_arms, count, __ATOMIC_RELAXED);
+	unsigned b;
+	pthread_mutex_lock(&g_lock);
+	for (b = 0; b < SIPU_BUCKETS; b++) {
+		struct sipu_state *st;
+		for (st = g_buckets[b]; st; st = st->hash_next) {
+			if (st->tls && st->tls_active && st->tp == tp)
+				st->tls_local_read_shut = 1;
+		}
+	}
+	pthread_mutex_unlock(&g_lock);
 }
 #endif
 
@@ -441,10 +714,13 @@ static struct sipu_state *sipu_state_get(tport_t *tp)
 	return st;
 }
 
+static void sipu_tls_state_cleanup(struct sipu_state *st);
+
 static void sipu_state_free(struct sipu_state *st)
 {
 	struct sipu_send *s, *next;
 	if (!st) return;
+	if (st->tls) sipu_tls_state_cleanup(st);
 	for (s = st->send_head; s; s = next) {
 		next = s->next;
 		free(s->buf);
@@ -556,6 +832,18 @@ static int sipu_stream_send_empty(const struct sipu_state *st);
 static int sipu_queue_raw_send(struct sipu_state *st, const unsigned char *data, size_t len);
 static void sipu_maybe_enqueue_pong(struct sipu_state *st, tport_t *tp);
 static void sipu_apply_deferred_shutdown(struct sipu_state *st);
+static void sipu_tls_state_cleanup(struct sipu_state *st);
+static void sipu_tls_request_pump(struct sipu_state *st, unsigned reasons);
+static int sipu_tls_state_full(const struct sipu_state *st);
+static int sipu_tls_out_empty(const struct sipu_state *st);
+static int sipu_tls_activate(struct sipu_state *st);
+static int sipu_tls_hook_register(struct sipu_state *st, short *events);
+static int sipu_tls_hook_eventmask(struct sipu_state *st, short *events);
+static void sipu_tls_hook_deregister(struct sipu_state *st);
+static void sipu_tls_port_mismatch(struct sipu_state *st);
+static void sipu_tls_port_teardown(struct sipu_state *st);
+static void sipu_tls_recv_done_impl(struct sipu_state *st, int res);
+static void sipu_tls_pump(struct sipu_state *st);
 
 static int sipu_submit_recv(struct sipu_state *st)
 {
@@ -667,6 +955,10 @@ static void sipu_recv_done(void *arg, int res)
 	int was_zombie;
 	int no_rearm = 0;
 	if (!st) return;
+	if (st->tls) {
+		sipu_tls_recv_done_impl(st, res);
+		return;
+	}
 	st->recv_inflight = 0;
 	op->token = 0;
 	was_zombie = st->zombie;
@@ -1383,7 +1675,7 @@ static ssize_t sipu_tport_send(tport_t const *self, msg_t *msg, msg_iovec_t iov[
 static int sipu_udp_init_primary(tport_primary_t *pri, tp_name_t tpn[1], su_addrinfo_t *ai,
 								  tagi_t const *tags, char const **return_culprit);
 
-static struct sipu_state *sipu_state_create_internal(tport_t *tp, int fd, int stream)
+static struct sipu_state *sipu_state_create_internal(tport_t *tp, int fd, int stream, int tls)
 {
 	struct sipu_state *st;
 	struct sipu_tport_prefix *p = (struct sipu_tport_prefix *) tp;
@@ -1391,13 +1683,13 @@ static struct sipu_state *sipu_state_create_internal(tport_t *tp, int fd, int st
 	su_port_t *port;
 	tport_t *primary;
 	if (!g_enabled || !g_installed || fd < 0) return NULL;
-	if (tport_can_recv_sigcomp(tp) || tport_can_send_sigcomp(tp)) {
+	if (!tls && (tport_can_recv_sigcomp(tp) || tport_can_send_sigcomp(tp))) {
 		sipu_stat_inc(&g_stats.fallback_sigcomp);
 		return NULL;
 	}
 	if (tport_is_secondary(tp) && p->tp_pri) {
 		primary = (tport_t *) p->tp_pri;
-		if (tport_can_recv_sigcomp(primary) || tport_can_send_sigcomp(primary)) {
+		if (!tls && (tport_can_recv_sigcomp(primary) || tport_can_send_sigcomp(primary))) {
 			sipu_stat_inc(&g_stats.fallback_sigcomp);
 			return NULL;
 		}
@@ -1412,15 +1704,24 @@ static struct sipu_state *sipu_state_create_internal(tport_t *tp, int fd, int st
 	if (!st) return NULL;
 	st->tp = tp;
 	st->fd = fd;
-	st->io_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-	if (st->io_fd < 0) {
-		free(st);
-		sipu_stat_inc(&g_stats.fallback_dup);
-		return NULL;
+	if (tls) {
+		st->io_fd = -1;
+		st->managed = 0;
+		st->stream = 1;
+		st->tls = 1;
+		st->tls_owner = pthread_self();
+		st->tls_owner_valid = 1;
+	} else {
+		st->io_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+		if (st->io_fd < 0) {
+			free(st);
+			sipu_stat_inc(&g_stats.fallback_dup);
+			return NULL;
+		}
+		st->managed = 1;
+		st->stream = stream;
 	}
 	st->port = port;
-	st->managed = 1;
-	st->stream = stream;
 	st->refs = 1;
 	st->recv_op.st = st;
 	st->recv_op.kind = SIPU_OP_RECV;
@@ -1434,7 +1735,7 @@ static struct sipu_state *sipu_state_create_internal(tport_t *tp, int fd, int st
 
 static void sipu_state_create(tport_t *tp, int fd, int stream)
 {
-	(void) sipu_state_create_internal(tp, fd, stream);
+	(void) sipu_state_create_internal(tp, fd, stream, 0);
 }
 
 static void sipu_state_destroy(tport_t *tp)
@@ -1525,23 +1826,22 @@ static void sipu_udp_deinit_secondary(tport_t *self)
 	if (g_orig_udp_deinit_secondary) g_orig_udp_deinit_secondary(self);
 }
 
-static int sipu_stream_parse_buf(tport_t *self, struct sipu_state *st, size_t n)
+static int sipu_stream_parse_buf(tport_t *self, struct sipu_state *st,
+								 const unsigned char *data, size_t n, int is_tls)
 {
 	struct sipu_tport_prefix *p = (struct sipu_tport_prefix *) self;
 	msg_t *msg;
 	msg_iovec_t iovec[msg_n_fragments];
 	ssize_t veclen;
 	size_t copied, i, len, ws;
-	const unsigned char *data;
 	unsigned short *ping;
 
 	/* Upstream tport_recv_stream() clears the pending-PONG timestamp on
 	 * every successful receive. */
 	memset(&p->tp_ptime, 0, sizeof(p->tp_ptime));
 	ping = sipu_tp_ping_ptr(self);
-	data = st->recv_buf;
 	len = n;
-	if (p->tp_msg == NULL && ping) {
+	if (!is_tls && p->tp_msg == NULL && ping) {
 		unsigned int pv;
 		ws = sipu_ws_span(data, len);
 		if (ws == len) {
@@ -1553,8 +1853,10 @@ static int sipu_stream_parse_buf(tport_t *self, struct sipu_state *st, size_t n)
 			} else {
 				*ping = (unsigned short) pv;
 			}
-			sipu_stat_inc(&g_stats.rx_packets);
-			sipu_stat_add(&g_stats.rx_bytes, (uint64_t) n);
+			if (!is_tls) {
+				sipu_stat_inc(&g_stats.rx_packets);
+				sipu_stat_add(&g_stats.rx_bytes, (uint64_t) n);
+			}
 			tport_recv_bytes(self, (ssize_t) n, (ssize_t) n);
 			return 1;
 		}
@@ -1590,8 +1892,10 @@ static int sipu_stream_parse_buf(tport_t *self, struct sipu_state *st, size_t n)
 		su_seterrno(EIO);
 		return -1;
 	}
-	sipu_stat_inc(&g_stats.rx_packets);
-	sipu_stat_add(&g_stats.rx_bytes, (uint64_t) n);
+	if (!is_tls) {
+		sipu_stat_inc(&g_stats.rx_packets);
+		sipu_stat_add(&g_stats.rx_bytes, (uint64_t) n);
+	}
 	tport_recv_bytes(self, (ssize_t) n, (ssize_t) n);
 	{
 		struct sipu_master_tail *mt = sipu_master_tail(self);
@@ -1653,7 +1957,7 @@ static int sipu_stream_recv(tport_t *self)
 			sipu_state_unref(st);
 			return 0;
 		}
-		retval = sipu_stream_parse_buf(self, st, (size_t) r);
+		retval = sipu_stream_parse_buf(self, st, st->recv_buf, (size_t) r, 0);
 		sipu_state_unref(st);
 		return retval;
 	}
@@ -1684,7 +1988,7 @@ static int sipu_stream_recv(tport_t *self)
 		sipu_state_unref(st);
 		return 0;
 	}
-	retval = sipu_stream_parse_buf(self, st, (size_t) n);
+	retval = sipu_stream_parse_buf(self, st, st->recv_buf, (size_t) n, 0);
 	sipu_state_unref(st);
 	return retval;
 }
@@ -1895,6 +2199,21 @@ int sipu_tport_on_port_register(su_port_t *port, void *arg, int fd, short *event
 	if (!g_enabled || !g_installed || !arg || !events) return 0;
 	st = sipu_state_get((tport_t *) arg);
 	if (!st) return 0;
+	if (st->tls) {
+		int tls_ret = 0;
+		if (!st->tls_active) {
+			sipu_state_unref(st);
+			return 0;
+		}
+		if (st->zombie || st->fd != fd || st->port != port) {
+			sipu_tls_port_mismatch(st);
+			sipu_state_unref(st);
+			return 0;
+		}
+		tls_ret = sipu_tls_hook_register(st, events);
+		sipu_state_unref(st);
+		return tls_ret;
+	}
 	if (st->zombie || st->fd != fd || st->port != port) {
 		if (!st->zombie && (st->port != port || st->fd != fd)) sipu_fallback_state(st);
 		sipu_state_unref(st);
@@ -1944,6 +2263,21 @@ int sipu_tport_on_port_eventmask(su_port_t *port, void *arg, int fd, short *even
 	if (!g_enabled || !g_installed || !arg || !events) return 0;
 	st = sipu_state_get((tport_t *) arg);
 	if (!st) return 0;
+	if (st->tls) {
+		int tls_ret = 0;
+		if (!st->tls_active) {
+			sipu_state_unref(st);
+			return 0;
+		}
+		if (st->zombie || st->fd != fd || st->port != port) {
+			sipu_tls_port_mismatch(st);
+			sipu_state_unref(st);
+			return 0;
+		}
+		tls_ret = sipu_tls_hook_eventmask(st, events);
+		sipu_state_unref(st);
+		return tls_ret;
+	}
 	if (st->zombie || st->fd != fd || st->port != port) {
 		if (!st->zombie && (st->port != port || st->fd != fd)) sipu_fallback_state(st);
 		sipu_state_unref(st);
@@ -1988,6 +2322,11 @@ void sipu_tport_on_port_deregister(void *arg, int fd)
 	if (!g_enabled || !g_installed || !arg) return;
 	st = sipu_state_get((tport_t *) arg);
 	if (!st) return;
+	if (st->tls) {
+		if (st->tls_active) sipu_tls_hook_deregister(st);
+		sipu_state_unref(st);
+		return;
+	}
 	if (!st->zombie && st->fd == fd) {
 		st->registered = 0;
 		if (st->recv_inflight && st->recv_op.token) {
@@ -2000,6 +2339,7 @@ void sipu_tport_on_port_deregister(void *arg, int fd)
 void sipu_tport_on_port_deinit(su_port_t *port)
 {
 	struct sipu_state *free_list = NULL, *next_free = NULL;
+	struct sipu_state *pump_list = NULL;
 	unsigned b;
 	if (!port) return;
 	pthread_mutex_lock(&g_lock);
@@ -2008,6 +2348,17 @@ void sipu_tport_on_port_deinit(su_port_t *port)
 		while (*pp) {
 			struct sipu_state *st = *pp;
 			if (st->port != port) {
+				pp = &st->hash_next;
+				continue;
+			}
+			if (st->tls && st->tls_active) {
+				sipu_tls_port_teardown(st);
+				if (!st->tls_pump_listed) {
+					st->tls_pump_listed = 1;
+					st->tls_pump_next = pump_list;
+					pump_list = st;
+					st->refs++;
+				}
 				pp = &st->hash_next;
 				continue;
 			}
@@ -2028,16 +2379,1288 @@ void sipu_tport_on_port_deinit(su_port_t *port)
 	{
 		struct sipu_state *ds;
 		for (ds = g_draining; ds; ds = ds->drain_next) {
-			if (ds->port == port) ds->port = NULL;
+			if (ds->port != port) continue;
+			if (ds->tls && ds->tls_active) {
+				sipu_tls_port_teardown(ds);
+				if (!ds->tls_pump_listed) {
+					ds->tls_pump_listed = 1;
+					ds->tls_pump_next = pump_list;
+					pump_list = ds;
+					ds->refs++;
+				}
+			} else {
+				ds->port = NULL;
+			}
 		}
 	}
 	pthread_mutex_unlock(&g_lock);
+	while (pump_list) {
+		struct sipu_state *pn = pump_list->tls_pump_next;
+		pthread_mutex_lock(&g_lock);
+		pump_list->tls_pump_listed = 0;
+		pump_list->tls_pump_next = NULL;
+		pthread_mutex_unlock(&g_lock);
+		sipu_tls_request_pump(pump_list,
+			SIPU_TLS_PUMP_SHUTDOWN | SIPU_TLS_PUMP_RAW_SEND);
+		sipu_state_unref(pump_list);
+		pump_list = pn;
+	}
 	while (free_list) {
 		next_free = free_list->hash_next;
 		sipu_state_free(free_list);
 		sipu_stat_inc(&g_stats.state_destroyed);
 		free_list = next_free;
 	}
+}
+
+/* ---- TLS stream packet-level io_uring support ---- */
+
+extern int tport_error_event(tport_t *self);
+extern void tport_send_event(tport_t *self);
+
+#ifdef SIPU_TLS_STATIC_ANCHORS
+extern void sipu_tls_static_anchor(void);
+#endif
+
+static int sipu_tls_resolve_api(void)
+{
+	if (g_tls_api_ready) return 1;
+#ifdef SIPU_TLS_STATIC_ANCHORS
+	sipu_tls_static_anchor();
+#endif
+	memset(&g_tls_api, 0, sizeof(g_tls_api));
+#define SIPU_TLS_RESOLVE(field) \
+	do { \
+		__typeof__(g_tls_api.field) _fp = field; \
+		if (!_fp) _fp = (__typeof__(g_tls_api.field)) dlsym(RTLD_DEFAULT, #field); \
+		g_tls_api.field = _fp; \
+	} while (0)
+	SIPU_TLS_RESOLVE(BIO_s_mem);
+	SIPU_TLS_RESOLVE(BIO_new);
+	SIPU_TLS_RESOLVE(BIO_free);
+	SIPU_TLS_RESOLVE(BIO_read);
+	SIPU_TLS_RESOLVE(BIO_write);
+	SIPU_TLS_RESOLVE(BIO_ctrl);
+	SIPU_TLS_RESOLVE(SSL_set_bio);
+	SIPU_TLS_RESOLVE(SSL_read);
+	SIPU_TLS_RESOLVE(SSL_write);
+	SIPU_TLS_RESOLVE(SSL_get_error);
+	SIPU_TLS_RESOLVE(SSL_pending);
+	SIPU_TLS_RESOLVE(SSL_shutdown);
+	SIPU_TLS_RESOLVE(SSL_get_shutdown);
+	SIPU_TLS_RESOLVE(SSL_is_init_finished);
+	SIPU_TLS_RESOLVE(SSL_free);
+	SIPU_TLS_RESOLVE(SSL_CTX_free);
+	SIPU_TLS_RESOLVE(SSL_CTX_up_ref);
+	SIPU_TLS_RESOLVE(ERR_clear_error);
+#undef SIPU_TLS_RESOLVE
+	if (!g_tls_api.BIO_s_mem || !g_tls_api.BIO_new || !g_tls_api.BIO_free ||
+		!g_tls_api.BIO_read || !g_tls_api.BIO_write || !g_tls_api.BIO_ctrl ||
+		!g_tls_api.SSL_set_bio || !g_tls_api.SSL_read || !g_tls_api.SSL_write ||
+		!g_tls_api.SSL_get_error || !g_tls_api.SSL_pending ||
+		!g_tls_api.SSL_shutdown || !g_tls_api.SSL_get_shutdown ||
+		!g_tls_api.SSL_is_init_finished || !g_tls_api.SSL_free ||
+		!g_tls_api.SSL_CTX_free || !g_tls_api.SSL_CTX_up_ref ||
+		!g_tls_api.ERR_clear_error) {
+		return 0;
+	}
+	g_tls_api_ready = 1;
+	return 1;
+}
+
+static struct sipu_tls_ctx **sipu_tls_ctxp(tport_t *tp)
+{
+	return (struct sipu_tls_ctx **) (void *) ((char *) tp + g_tport_size);
+}
+
+static int sipu_tls_wbio_pending(const struct sipu_state *st)
+{
+	long pending;
+	if (!st || !st->tls_wbio || !g_tls_api.BIO_ctrl) return 0;
+	pending = g_tls_api.BIO_ctrl(st->tls_wbio, SIPU_TLS_BIO_CTRL_PENDING, 0, NULL);
+	return pending > 0 ? (int) pending : 0;
+}
+
+static int sipu_tls_rbio_pending(const struct sipu_state *st)
+{
+	long pending;
+	if (!st || !st->tls_rbio || !g_tls_api.BIO_ctrl) return 0;
+	pending = g_tls_api.BIO_ctrl(st->tls_rbio, SIPU_TLS_BIO_CTRL_PENDING, 0, NULL);
+	return pending > 0 ? (int) pending : 0;
+}
+
+static size_t sipu_tls_accounted(const struct sipu_state *st)
+{
+	size_t a;
+	if (!st) return 0;
+	a = st->tls_out_bytes + st->tls_reserve + st->tls_cipher_bytes;
+	if (st->tls_close_reserve) a += (size_t) st->tls_close_reserve;
+	a += (size_t) sipu_tls_wbio_pending(st);
+	return a;
+}
+
+static int sipu_tls_out_empty(const struct sipu_state *st)
+{
+	if (!st) return 1;
+	if (st->tls_out_head || st->tls_cipher_head || st->tls_cipher_inflight)
+		return 0;
+	if (!st->tls_port_lost && g_tls_api_ready && sipu_tls_wbio_pending(st) > 0) return 0;
+	return 1;
+}
+
+static int sipu_tls_state_full(const struct sipu_state *st)
+{
+	if (!st) return 0;
+	return st->tls_out_count >= SIPU_MAX_SEND_QUEUE_COUNT ||
+		sipu_tls_accounted(st) >= SIPU_TLS_APP_LIMIT;
+}
+
+static void sipu_tls_drop_plain(struct sipu_state *st, int account)
+{
+	struct sipu_tls_out *o, *next;
+	if (!st) return;
+	o = st->tls_out_head;
+	st->tls_out_head = st->tls_out_tail = NULL;
+	st->tls_out_bytes = 0;
+	st->tls_reserve = 0;
+	st->tls_out_count = 0;
+	while (o) {
+		next = o->next;
+		if (account) sipu_stat_inc(&g_stats.tx_errors);
+		free(o->buf);
+		free(o);
+		o = next;
+	}
+}
+
+static void sipu_tls_drop_cipher_queued(struct sipu_state *st)
+{
+	struct sipu_tls_cipher *c, *next;
+	if (!st) return;
+	c = st->tls_cipher_head;
+	if (st->tls_cipher_inflight == c && c) {
+		struct sipu_tls_cipher *keep = c;
+		c = c->next;
+		keep->next = NULL;
+		st->tls_cipher_tail = keep;
+	} else if (st->tls_cipher_inflight) {
+		struct sipu_tls_cipher **pp = &st->tls_cipher_head;
+		while (*pp && *pp != st->tls_cipher_inflight) pp = &(*pp)->next;
+		if (*pp) {
+			struct sipu_tls_cipher *keep = *pp;
+			c = keep->next;
+			keep->next = NULL;
+			st->tls_cipher_tail = keep;
+		}
+	} else {
+		st->tls_cipher_head = st->tls_cipher_tail = NULL;
+	}
+	while (c) {
+		next = c->next;
+		if (st->tls_cipher_bytes >= c->len) st->tls_cipher_bytes -= c->len;
+		else st->tls_cipher_bytes = 0;
+		if (st->tls_cipher_count) st->tls_cipher_count--;
+		sipu_stat_inc(&g_stats.tx_errors);
+		free(c->buf);
+		free(c);
+		c = next;
+	}
+	if (!st->tls_cipher_head) {
+		st->tls_cipher_tail = NULL;
+		st->tls_cipher_count = 0;
+		st->tls_cipher_bytes = 0;
+	}
+}
+
+static void sipu_tls_enforce_accounting(struct sipu_state *st);
+
+static void sipu_tls_fail(struct sipu_state *st, int err)
+{
+	if (!st) return;
+	st->tls_local_abort = 1;
+	st->tls_close_reserve = 0;
+	if (st->tls_out_head) sipu_tls_drop_plain(st, 1);
+	if (st->tls_cipher_head) sipu_tls_drop_cipher_queued(st);
+	if (!st->tls_reported_error) {
+		st->tls_reported_error = 1;
+		sipu_stat_inc(&g_stats.tls_errors);
+		if (st->tp && !st->zombie && !tport_is_closed(st->tp))
+			tport_error_report(st->tp, err ? err : EIO, NULL);
+	}
+}
+
+static void sipu_tls_enforce_accounting(struct sipu_state *st)
+{
+	if (!st || st->tls_local_abort) return;
+	if (sipu_tls_accounted(st) > SIPU_TLS_LIMIT)
+		sipu_tls_fail(st, ENOMEM);
+}
+
+/* Bounded how0/post-EOF failure: drop blocked plaintext with accounting and
+ * stop further SSL work, but keep flushing already-produced ciphertext. */
+static void sipu_tls_fail_keep_cipher(struct sipu_state *st, int err)
+{
+	if (!st) return;
+	st->tls_local_abort = 1;
+	st->tls_close_reserve = 0;
+	if (st->tls_out_head) sipu_tls_drop_plain(st, 1);
+	if ((st->tls_port_lost || !st->port) && st->tls_cipher_head)
+		sipu_tls_drop_cipher_queued(st);
+	if (!st->tls_reported_error) {
+		st->tls_reported_error = 1;
+		sipu_stat_inc(&g_stats.tls_errors);
+		if (st->tp && !st->zombie && !tport_is_closed(st->tp))
+			tport_error_report(st->tp, err ? err : EIO, NULL);
+	}
+}
+
+static int sipu_tls_raw_input_available(const struct sipu_state *st)
+{
+	return st && !st->tls_raw_eof && !st->tls_eof_pending &&
+		!st->tls_eof_committed && !st->tls_local_read_shut &&
+		!st->tls_local_abort && !st->zombie && !st->tls_port_lost &&
+		!st->tls_recv_stalled && st->registered && st->managed &&
+		st->tp && !tport_is_closed(st->tp);
+}
+
+static int sipu_tls_submit_cipher(struct sipu_state *st, struct sipu_tls_cipher *c, int add_op);
+
+static void sipu_tls_request_pump(struct sipu_state *st, unsigned reasons)
+{
+	if (!st || !st->tls_active || st->tls_freed) return;
+	st->tls_pump_reasons |= reasons;
+	if (st->tls_in_pump) {
+		st->tls_pump_pending = 1;
+		return;
+	}
+	sipu_tls_pump(st);
+}
+
+static void sipu_tls_cipher_done(void *arg, int res)
+{
+	struct sipu_op *op = (struct sipu_op *) arg;
+	struct sipu_tls_cipher *c = (struct sipu_tls_cipher *) ((char *) op - offsetof(struct sipu_tls_cipher, op));
+	struct sipu_state *st = op->st;
+	int err;
+	if (!st) return;
+	sipu_state_addref(st);
+	st->tls_cipher_inflight = NULL;
+	st->tls_cipher_inflight_bytes = 0;
+	op->token = 0;
+	if (res > 0 && c->sent + (size_t) res < c->len) {
+		c->sent += (size_t) res;
+		sipu_stat_add(&g_stats.tls_raw_tx_bytes, (uint64_t) res);
+		sipu_stat_add(&g_stats.tx_bytes, (uint64_t) res);
+		if ((!st->zombie || st->draining) && !st->tls_port_lost &&
+			st->port && st->io_fd >= 0 &&
+			sipu_tls_submit_cipher(st, c, 0) == 0) {
+			sipu_state_unref(st);
+			return;
+		}
+		err = errno ? errno : EPIPE;
+		if (!st->zombie || st->draining) sipu_stat_inc(&g_stats.tx_errors);
+	} else if (res > 0) {
+		sipu_stat_add(&g_stats.tls_raw_tx_bytes, (uint64_t) res);
+		sipu_stat_add(&g_stats.tx_bytes, (uint64_t) res);
+		sipu_stat_inc(&g_stats.tx_completed);
+		err = 0;
+	} else {
+		err = res < 0 ? -res : EPIPE;
+		if ((err == EAGAIN || err == EINTR) && c->retries < 100 &&
+			(!st->zombie || st->draining) && !st->tls_port_lost &&
+			st->port && st->io_fd >= 0) {
+			c->retries++;
+			if (sipu_tls_submit_cipher(st, c, 0) == 0) {
+				sipu_state_unref(st);
+				return;
+			}
+			err = errno ? errno : EIO;
+		}
+		if (!st->zombie && !st->tls_port_lost) { }
+	}
+	if (st->tls_cipher_head == c) {
+		st->tls_cipher_head = c->next;
+		if (!st->tls_cipher_head) st->tls_cipher_tail = NULL;
+	} else {
+		struct sipu_tls_cipher **pp = &st->tls_cipher_head;
+		while (*pp && *pp != c) pp = &(*pp)->next;
+		if (*pp == c) *pp = c->next;
+		if (st->tls_cipher_tail == c) st->tls_cipher_tail = NULL;
+	}
+	if (st->tls_cipher_bytes >= c->len) st->tls_cipher_bytes -= c->len;
+	else st->tls_cipher_bytes = 0;
+	if (st->tls_cipher_count) st->tls_cipher_count--;
+	free(c->buf);
+	free(c);
+	if (err && !st->zombie && !st->tls_port_lost)
+		sipu_tls_fail(st, err);
+	sipu_op_done(st);
+	if (st->tls_active && !st->tls_freed)
+		sipu_tls_request_pump(st, SIPU_TLS_PUMP_RAW_SEND);
+	sipu_state_unref(st);
+}
+
+static int sipu_tls_submit_cipher(struct sipu_state *st, struct sipu_tls_cipher *c, int add_op)
+{
+	struct io_uring_sqe sqe;
+	int rc;
+	if (!st || !c || !st->port || st->tls_port_lost || st->io_fd < 0) return -1;
+	c->iov.iov_base = c->buf + c->sent;
+	c->iov.iov_len = c->len - c->sent;
+	memset(&c->msg, 0, sizeof(c->msg));
+	c->msg.msg_iov = &c->iov;
+	c->msg.msg_iovlen = 1;
+	memset(&sqe, 0, sizeof(sqe));
+	sqe.opcode = IORING_OP_SENDMSG;
+	sqe.fd = st->io_fd;
+	sqe.addr = (uint64_t) (uintptr_t) &c->msg;
+	sqe.len = 1;
+	sqe.msg_flags = MSG_NOSIGNAL;
+	c->op.st = st;
+	c->op.kind = SIPU_OP_TLS_SEND;
+	c->op.token = 0;
+	pthread_mutex_lock(&g_lock);
+	if (add_op) st->ops++;
+	st->tls_cipher_inflight = c;
+	st->tls_cipher_inflight_bytes = c->len;
+	pthread_mutex_unlock(&g_lock);
+	rc = sipu_submit_sqe(st, &sqe, sipu_tls_cipher_done, &c->op, &c->op.token);
+	if (rc != 0) {
+		pthread_mutex_lock(&g_lock);
+		if (add_op) st->ops--;
+		if (st->tls_cipher_inflight == c) st->tls_cipher_inflight = NULL;
+		st->tls_cipher_inflight_bytes = 0;
+		pthread_mutex_unlock(&g_lock);
+		c->op.token = 0;
+		return -1;
+	}
+	sipu_stat_inc(&g_stats.tx_submitted);
+	return 0;
+}
+
+static int sipu_tls_start_cipher(struct sipu_state *st)
+{
+	if (!st || !st->tls_active || st->tls_port_lost || st->tls_cipher_inflight)
+		return 0;
+	if (!st->tls_cipher_head || !st->port || st->io_fd < 0) return 0;
+	if (sipu_tls_submit_cipher(st, st->tls_cipher_head, 1) != 0) {
+		sipu_tls_fail(st, errno ? errno : EIO);
+		return 0;
+	}
+	return 1;
+}
+
+static int sipu_tls_drain_wbio(struct sipu_state *st)
+{
+	int did = 0;
+	if (!st || !st->tls_active || !g_tls_api_ready || !st->tls_wbio) return 0;
+	for (;;) {
+		int pending = sipu_tls_wbio_pending(st);
+		int want, n;
+		struct sipu_tls_cipher *c;
+		if (pending <= 0) break;
+		if (st->tls_cipher_count >= SIPU_TLS_MAX_CIPHER_COUNT) break;
+		want = pending > 65536 ? 65536 : pending;
+		c = calloc(1, sizeof(*c));
+		if (!c) { sipu_tls_fail(st, ENOMEM); break; }
+		c->buf = malloc((size_t) want);
+		if (!c->buf) { free(c); sipu_tls_fail(st, ENOMEM); break; }
+		n = g_tls_api.BIO_read(st->tls_wbio, c->buf, want);
+		if (n <= 0) { free(c->buf); free(c); break; }
+		c->len = (size_t) n;
+		c->op.st = st;
+		c->op.kind = SIPU_OP_TLS_SEND;
+		if (st->tls_cipher_tail) st->tls_cipher_tail->next = c;
+		else st->tls_cipher_head = c;
+		st->tls_cipher_tail = c;
+		st->tls_cipher_bytes += c->len;
+		st->tls_cipher_count++;
+		did = 1;
+		if (!st->tls_port_lost && st->port)
+			(void) sipu_tls_start_cipher(st);
+	}
+	return did;
+}
+
+static void sipu_tls_maybe_arm_recv(struct sipu_state *st)
+{
+	if (!st || !st->tls_active || st->zombie || st->tls_port_lost ||
+		st->tls_local_abort || st->tls_raw_eof || st->tls_eof_pending ||
+		st->tls_eof_committed || st->tls_local_read_shut || st->tls_recv_stalled ||
+		st->recv_inflight || !st->registered || !st->port || !st->managed)
+		return;
+	if (sipu_tls_rbio_pending(st) >= 65536) return;
+	if (st->tls_rx_plain_len > 0) return;
+	if (sipu_arm_recv(st) != 0) {
+		st->tls_recv_stalled = 1;
+		sipu_tls_fail(st, EIO);
+	}
+}
+
+static void sipu_tls_check_thread(struct sipu_state *st)
+{
+	if (!st || !st->tls_owner_valid) return;
+	if (pthread_equal(st->tls_owner, pthread_self())) return;
+	sipu_stat_inc(&g_stats.tls_off_thread_calls);
+#ifdef SIPU_TEST_STANDALONE
+	if (__atomic_load_n(&g_test_tls_abort_off_thread, __ATOMIC_RELAXED))
+		abort();
+#endif
+}
+
+static int sipu_tls_activate(struct sipu_state *st)
+{
+	struct sipu_tport_prefix *p;
+	struct sipu_tls_ctx **ctxp;
+	struct sipu_tls_ctx *ctx;
+	void *rbio = NULL, *wbio = NULL;
+	int io_fd = -1;
+	unsigned char *rb = NULL;
+	int ctx_ref = 0;
+	if (!st || !st->tls) return 0;
+	if (st->tls_active) return 1;
+	if (st->tls_fallback || st->zombie || !st->tp || !st->port) return 0;
+	if (!g_tls_api_ready) return 0;
+	p = (struct sipu_tport_prefix *) st->tp;
+	if (p->tp_closed || !p->tp_is_connected) return 0;
+	ctxp = sipu_tls_ctxp(st->tp);
+	ctx = ctxp ? *ctxp : NULL;
+	if (!ctx || !ctx->con || !ctx->ctx) return 0;
+	if (!g_tls_api.SSL_is_init_finished(ctx->con)) return 0;
+#ifdef SIPU_TEST_STANDALONE
+	if (__atomic_load_n(&g_test_tls_fail_activate, __ATOMIC_RELAXED) > 0) {
+		__atomic_sub_fetch(&g_test_tls_fail_activate, 1, __ATOMIC_RELAXED);
+		goto fail;
+	}
+#endif
+	io_fd = fcntl(st->fd, F_DUPFD_CLOEXEC, 0);
+	if (io_fd < 0) goto fail;
+	rb = malloc(SIPU_RECV_BUFSIZE);
+	if (!rb) goto fail;
+	rbio = g_tls_api.BIO_new(g_tls_api.BIO_s_mem());
+	if (!rbio) goto fail;
+	wbio = g_tls_api.BIO_new(g_tls_api.BIO_s_mem());
+	if (!wbio) goto fail;
+	if (!g_tls_api.SSL_CTX_up_ref(ctx->ctx)) goto fail;
+	ctx_ref = 1;
+	g_tls_api.BIO_ctrl(rbio, SIPU_TLS_BIO_SET_EOF_RETURN, -1, NULL);
+	g_tls_api.SSL_set_bio(ctx->con, rbio, wbio);
+	ctx->bio_con = NULL;
+	ctx->read_events = 0;
+	ctx->write_events = 0;
+	ctx->read_buffer_len = 0;
+	ctx->write_buffer = NULL;
+	ctx->write_buffer_len = 0;
+	st->tls_ctx = ctx;
+	st->tls_ssl = ctx->con;
+	st->tls_rbio = rbio;
+	st->tls_wbio = wbio;
+	st->tls_owns_ctx_ref = 1;
+	st->io_fd = io_fd;
+	st->recv_buf = rb;
+	st->recv_cap = SIPU_RECV_BUFSIZE;
+	st->managed = 1;
+	st->tls_active = 1;
+	st->tls_close_reserve = SIPU_TLS_CLOSE_RESERVE;
+	st->tls_owner = pthread_self();
+	st->tls_owner_valid = 1;
+	sipu_stat_inc(&g_stats.tls_handshakes);
+	__atomic_add_fetch(&g_stats.tls_active_states, 1, __ATOMIC_RELAXED);
+	sipu_restore_poll(st->tp);
+	return 1;
+fail:
+	if (io_fd >= 0) close(io_fd);
+	free(rb);
+	if (rbio) g_tls_api.BIO_free(rbio);
+	if (wbio) g_tls_api.BIO_free(wbio);
+	if (ctx_ref) g_tls_api.SSL_CTX_free(ctx->ctx);
+	st->tls_fallback = 1;
+	sipu_stat_inc(&g_stats.tls_fallback_activate);
+	return 0;
+}
+
+static int sipu_tls_decrypt_fill(struct sipu_state *st)
+{
+	int did = 0, loops = 0, wread = 0;
+	if (!st || !st->tls_active || !st->tls_ssl || st->tls_local_abort ||
+		st->tls_local_read_shut || st->have_packet || st->tls_eof_pending)
+		return 0;
+	if (st->tls_rx_plain_len > 0) return 0;
+	if (!st->tls_rx_plain) {
+		st->tls_rx_plain_cap = SIPU_RECV_BUFSIZE;
+		st->tls_rx_plain = malloc(st->tls_rx_plain_cap);
+		if (!st->tls_rx_plain) { sipu_tls_fail(st, ENOMEM); return 0; }
+	}
+	while (loops++ < 8) {
+		int rp = sipu_tls_rbio_pending(st);
+		int sp = 0;
+		int ret, err;
+		if (rp == 0 && !st->tls_raw_eof) {
+			sp = g_tls_api.SSL_pending(st->tls_ssl);
+			if (sp <= 0) break;
+		}
+		ret = sipu_tls_ssl_read(st->tls_ssl, st->tls_rx_plain,
+								 (int) st->tls_rx_plain_cap);
+		sipu_stat_inc(&g_stats.tls_ssl_read_calls);
+		if (ret > 0) {
+			st->tls_rx_plain_len = (size_t) ret;
+			sipu_stat_add(&g_stats.tls_rx_plain_bytes, (uint64_t) ret);
+			did = 1;
+			sipu_tls_drain_wbio(st);
+			sipu_tls_enforce_accounting(st);
+			break;
+		}
+		err = sipu_tls_ssl_get_error(st->tls_ssl, ret);
+		if (err == SIPU_TLS_ERR_ZERO_RETURN) {
+			sipu_stat_inc(&g_stats.tls_close_notify_rx);
+			st->tls_peer_close_clean = 1;
+			st->tls_eof_pending = 1;
+			did = 1;
+			break;
+		} else if (err == SIPU_TLS_ERR_WANT_READ) {
+			int sp_now;
+			sipu_stat_inc(&g_stats.tls_want_read);
+			g_tls_api.ERR_clear_error();
+			sp_now = g_tls_api.SSL_pending(st->tls_ssl);
+			/* A WANT_READ with raw FIN means no complete record remains
+			 * in the memory BIO (a complete record would have returned
+			 * data); any partial trailing record is transport EOF. */
+			if (st->tls_raw_eof && sp_now == 0) {
+				st->tls_eof_pending = 1;
+				st->tls_peer_close_clean = 0;
+				did = 1;
+			} else if (!st->tls_raw_eof &&
+				(sipu_tls_rbio_pending(st) > 0 || sp_now > 0) &&
+				wread++ < 2) {
+				sipu_tls_enforce_accounting(st);
+				continue;
+			}
+			sipu_tls_enforce_accounting(st);
+			break;
+		} else if (err == SIPU_TLS_ERR_WANT_WRITE) {
+			sipu_stat_inc(&g_stats.tls_want_write);
+			g_tls_api.ERR_clear_error();
+			sipu_tls_drain_wbio(st);
+			sipu_tls_enforce_accounting(st);
+			if (loops > 2) break;
+			continue;
+		} else {
+			g_tls_api.ERR_clear_error();
+			sipu_tls_fail(st, EIO);
+			break;
+		}
+	}
+	return did;
+}
+
+static int sipu_tls_encrypt_pending(struct sipu_state *st)
+{
+	int did = 0, loops = 0, wwant = 0, wread = 0;
+	if (!st || !st->tls_active || !st->tls_ssl || st->tls_local_abort) return 0;
+	while (st->tls_out_head && loops++ < 32) {
+		struct sipu_tls_out *o = st->tls_out_head;
+		size_t rem = o->len - o->sent;
+		int chunk, ret, err;
+		if (rem == 0) {
+			st->tls_out_head = o->next;
+			if (!st->tls_out_head) st->tls_out_tail = NULL;
+			st->tls_out_count--;
+			free(o->buf);
+			free(o);
+			did = 1;
+			continue;
+		}
+		if (o->reserve < SIPU_TLS_RECORD_OVERHEAD) {
+			sipu_tls_fail(st, EIO);
+			break;
+		}
+		chunk = rem > SIPU_TLS_CHUNK ? (int) SIPU_TLS_CHUNK : (int) rem;
+		ret = sipu_tls_ssl_write(st->tls_ssl, o->buf + o->sent, chunk);
+		sipu_stat_inc(&g_stats.tls_ssl_write_calls);
+		if (ret > 0) {
+			int close_after, sdwn_after;
+			wwant = 0;
+			if (ret < chunk) { sipu_tls_fail(st, EIO); break; }
+			o->sent += (size_t) chunk;
+			o->reserve -= SIPU_TLS_RECORD_OVERHEAD;
+			if (st->tls_out_bytes >= (size_t) chunk) st->tls_out_bytes -= (size_t) chunk;
+			else st->tls_out_bytes = 0;
+			if (st->tls_reserve >= SIPU_TLS_RECORD_OVERHEAD)
+				st->tls_reserve -= SIPU_TLS_RECORD_OVERHEAD;
+			else st->tls_reserve = 0;
+			sipu_stat_add(&g_stats.tls_tx_plain_bytes, (uint64_t) chunk);
+			close_after = o->close_after;
+			sdwn_after = o->sdwn_after;
+			if (o->sent == o->len) {
+				st->tls_out_head = o->next;
+				if (!st->tls_out_head) st->tls_out_tail = NULL;
+				st->tls_out_count--;
+				free(o->buf);
+				free(o);
+				if (close_after || sdwn_after) {
+					st->tls_local_shut_pending = 1;
+					st->tls_shut_how = close_after ? 2 : 1;
+					st->tls_shut_applied = 0;
+					st->close_queued = 1;
+				}
+			}
+			did = 1;
+			sipu_tls_drain_wbio(st);
+			sipu_tls_enforce_accounting(st);
+			if (st->tls_local_abort) break;
+			continue;
+		}
+		err = sipu_tls_ssl_get_error(st->tls_ssl, ret);
+		if (err == SIPU_TLS_ERR_WANT_WRITE) {
+			sipu_stat_inc(&g_stats.tls_want_write);
+			g_tls_api.ERR_clear_error();
+			if (sipu_tls_drain_wbio(st)) did = 1;
+			sipu_tls_enforce_accounting(st);
+			if (st->tls_local_abort) break;
+			if (++wwant > 2) {
+				sipu_tls_fail(st, EIO);
+				break;
+			}
+			continue;
+		} else if (err == SIPU_TLS_ERR_WANT_READ) {
+			sipu_stat_inc(&g_stats.tls_want_read);
+			g_tls_api.ERR_clear_error();
+			if (sipu_tls_drain_wbio(st)) did = 1;
+			sipu_tls_enforce_accounting(st);
+			if (!sipu_tls_raw_input_available(st)) {
+				sipu_tls_fail_keep_cipher(st, EPIPE);
+				break;
+			}
+			if (++wread <= 1) {
+				sipu_tls_maybe_arm_recv(st);
+				continue;
+			}
+			sipu_tls_maybe_arm_recv(st);
+			break;
+		}
+		g_tls_api.ERR_clear_error();
+		sipu_tls_fail(st, EIO);
+		break;
+	}
+	return did;
+}
+
+static int sipu_tls_shutdown_step(struct sipu_state *st)
+{
+	int did = 0;
+	if (!st || !st->tls_local_shut_pending || st->tls_shut_applied) return 0;
+	if (st->tls_local_abort) {
+		st->tls_close_reserve = 0;
+		if (st->tls_out_head) sipu_tls_drop_plain(st, 1);
+		sipu_tls_drain_wbio(st);
+		if (st->tls_cipher_head && !st->tls_cipher_inflight) {
+			(void) sipu_tls_start_cipher(st);
+			if (!st->tls_cipher_inflight && st->tls_cipher_head)
+				sipu_tls_drop_cipher_queued(st);
+		}
+		if (!st->tls_out_head && !st->tls_cipher_head &&
+			!st->tls_cipher_inflight) {
+			if (st->io_fd >= 0) (void) shutdown(st->io_fd, st->tls_shut_how);
+			st->tls_shut_applied = 1;
+			st->tls_local_shut_pending = 0;
+			did = 1;
+		}
+		return did;
+	}
+	if (st->tls_shut_how > 0 && !st->tls_close_notify_emitted) {
+		int ret, err;
+		if (st->tls_out_head || st->tls_reserve > 0) return 0;
+		sipu_tls_drain_wbio(st);
+		if (sipu_tls_wbio_pending(st) > 0) return 0;
+		ret = sipu_tls_ssl_shutdown(st->tls_ssl);
+		err = ret <= 0 ? sipu_tls_ssl_get_error(st->tls_ssl, ret) : 0;
+		if (ret == 1 || ret == 0) {
+			st->tls_close_notify_emitted = 1;
+			sipu_stat_inc(&g_stats.tls_close_notify_tx);
+			st->tls_close_reserve = 0;
+			did = 1;
+		} else if (err == SIPU_TLS_ERR_WANT_READ || err == SIPU_TLS_ERR_WANT_WRITE) {
+			if (err == SIPU_TLS_ERR_WANT_READ) sipu_stat_inc(&g_stats.tls_want_read);
+			else sipu_stat_inc(&g_stats.tls_want_write);
+			g_tls_api.ERR_clear_error();
+			sipu_tls_drain_wbio(st);
+			sipu_tls_enforce_accounting(st);
+			if (st->tls_shut_retries++ < 1) {
+				/* One bounded retry on the next pump iteration. */
+				did = 1;
+			} else {
+				sipu_tls_fail(st, EIO);
+				did = 1;
+			}
+		} else {
+			g_tls_api.ERR_clear_error();
+			sipu_tls_fail(st, EIO);
+			did = 1;
+		}
+		if (!st->tls_close_notify_emitted) return did;
+		sipu_tls_drain_wbio(st);
+		sipu_tls_enforce_accounting(st);
+	}
+	if (sipu_tls_out_empty(st)) {
+		if (st->io_fd >= 0) (void) shutdown(st->io_fd, st->tls_shut_how);
+		st->tls_shut_applied = 1;
+		st->tls_local_shut_pending = 0;
+		st->tls_close_reserve = 0;
+		did = 1;
+	}
+	return did;
+}
+
+static int sipu_tls_tp_deliverable(const struct sipu_state *st)
+{
+	return st && !st->zombie && st->registered && st->tp &&
+		!tport_is_closed(st->tp);
+}
+
+static int sipu_tls_deliver_plain(struct sipu_state *st)
+{
+	tport_t *tp;
+	int delivered = 0;
+	if (!st || !st->tls_active || !sipu_tls_tp_deliverable(st)) return 0;
+	while (st->tls_rx_plain_len > 0 && !st->have_packet &&
+		sipu_tls_tp_deliverable(st)) {
+		st->have_packet = 1;
+		st->pkt_eof = 0;
+		st->pkt_err = 0;
+		st->pkt_len = (int) st->tls_rx_plain_len;
+		tp = st->tp;
+		st->in_callback++;
+		tport_recv_event(tp);
+		st->in_callback--;
+		delivered = 1;
+		break;
+	}
+	if (st->tls_eof_pending && !st->tls_eof_committed &&
+		st->tls_rx_plain_len == 0 && !st->have_packet &&
+		sipu_tls_tp_deliverable(st) && !st->tls_local_abort) {
+		if (sipu_tls_out_empty(st) && !tport_has_queued(st->tp)) {
+			st->have_packet = 1;
+			st->pkt_eof = 1;
+			st->pkt_len = 0;
+			st->pkt_err = 0;
+			tp = st->tp;
+			st->in_callback++;
+			tport_recv_event(tp);
+			st->in_callback--;
+			delivered = 1;
+		}
+	}
+	return delivered;
+}
+
+static void sipu_tls_pump(struct sipu_state *st)
+{
+	int iterations = 0, progress;
+	if (!st || !st->tls_active || st->tls_freed) return;
+	if (st->tls_in_pump) {
+		st->tls_pump_pending = 1;
+		return;
+	}
+	st->tls_in_pump = 1;
+	sipu_state_addref(st);
+	for (;;) {
+		progress = 0;
+		st->tls_pump_pending = 0;
+		if (st->tls_freed) break;
+		if (!st->tls_port_lost) {
+			if (!st->zombie && !st->tls_local_abort && !st->tls_local_read_shut) {
+				if (sipu_tls_decrypt_fill(st)) progress = 1;
+			}
+			if (!st->zombie && !st->tls_local_abort) {
+				if (sipu_tls_deliver_plain(st)) progress = 1;
+			}
+			if (!st->tls_local_abort) {
+				if (sipu_tls_encrypt_pending(st)) progress = 1;
+				if (sipu_tls_drain_wbio(st)) progress = 1;
+			} else {
+				if (sipu_tls_drain_wbio(st)) progress = 1;
+			}
+			if (sipu_tls_start_cipher(st)) progress = 1;
+		}
+		if (st->tls_local_shut_pending && !st->tls_shut_applied) {
+			if (sipu_tls_shutdown_step(st)) progress = 1;
+		}
+		if (st->tls_port_lost && st->draining && sipu_tls_out_empty(st)) {
+			sipu_draining_release(st);
+			progress = 1;
+			break;
+		}
+		if (!st->tls_local_abort) sipu_tls_enforce_accounting(st);
+		if (!st->zombie && !st->tls_port_lost) sipu_tls_maybe_arm_recv(st);
+		if (st->defer_pollout && sipu_tls_out_empty(st) && st->tp &&
+			!st->zombie && !tport_is_closed(st->tp)) {
+			st->defer_pollout = 0;
+			sipu_restore_poll(st->tp);
+			progress = 1;
+		}
+		if (st->zombie && st->draining && sipu_tls_out_empty(st)) {
+			if (st->tls_local_shut_pending && !st->tls_shut_applied)
+				(void) sipu_tls_shutdown_step(st);
+			if (sipu_tls_out_empty(st)) {
+				sipu_draining_release(st);
+				progress = 1;
+				break;
+			}
+		}
+		if (!progress && !st->tls_pump_pending) break;
+		if (++iterations > 512) break;
+	}
+	st->tls_in_pump = 0;
+	if (st->tls_pump_pending && st->tls_active && !st->tls_freed) {
+		st->tls_pump_pending = 0;
+		sipu_tls_pump(st);
+	}
+	sipu_state_unref(st);
+}
+
+static void sipu_tls_recv_done_impl(struct sipu_state *st, int res)
+{
+	if (!st) return;
+	sipu_state_addref(st);
+	st->recv_inflight = 0;
+	st->recv_op.token = 0;
+	if (st->zombie || st->tls_port_lost || st->tls_local_read_shut ||
+		st->tls_local_abort) {
+		sipu_op_done(st);
+		sipu_state_unref(st);
+		return;
+	}
+	if (res > 0) {
+		sipu_stat_inc(&g_stats.rx_packets);
+		sipu_stat_add(&g_stats.rx_bytes, (uint64_t) res);
+		sipu_stat_add(&g_stats.tls_raw_rx_bytes, (uint64_t) res);
+		if (g_tls_api.BIO_write(st->tls_rbio, st->recv_buf, res) != res)
+			sipu_tls_fail(st, EIO);
+		sipu_tls_request_pump(st, SIPU_TLS_PUMP_RAW_READ);
+	} else if (res == 0) {
+		st->tls_raw_eof = 1;
+		sipu_tls_request_pump(st, SIPU_TLS_PUMP_EOF);
+	} else {
+		int err = -res;
+		if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR ||
+			err == ECANCELED || err == ESHUTDOWN) {
+			sipu_tls_request_pump(st, SIPU_TLS_PUMP_RAW_READ);
+		} else {
+			sipu_tls_fail(st, err);
+			sipu_tls_request_pump(st, SIPU_TLS_PUMP_RAW_READ);
+		}
+	}
+	sipu_op_done(st);
+	sipu_state_unref(st);
+}
+
+static int sipu_tls_events_update(struct sipu_state *st, short *events)
+{
+	if (!st || !events) return 0;
+	if (*events & POLLIN) {
+		st->tls_recv_stalled = 0;
+		if (!st->registered) st->registered = 1;
+		sipu_tls_maybe_arm_recv(st);
+		if (st->recv_inflight || st->tls_raw_eof || st->tls_local_read_shut ||
+			st->tls_recv_stalled || st->tls_rx_plain_len > 0)
+			*events &= (short) ~POLLIN;
+	} else {
+		st->registered = 0;
+		st->tls_recv_stalled = 1;
+		if (st->recv_inflight && st->recv_op.token && st->port)
+			(void) swu_port_async_cancel(st->port, st->recv_op.token);
+	}
+	*events &= (short) ~POLLHUP;
+	if ((*events & POLLOUT) && (st->defer_pollout || sipu_tls_state_full(st))) {
+		*events &= (short) ~POLLOUT;
+		st->defer_pollout = 1;
+	}
+	return 1;
+}
+
+static int sipu_tls_hook_register(struct sipu_state *st, short *events)
+{
+	int r = sipu_tls_events_update(st, events);
+	if (st->recv_inflight) sipu_stat_inc(&g_stats.poll_filtered);
+	return r;
+}
+
+static int sipu_tls_hook_eventmask(struct sipu_state *st, short *events)
+{
+	return sipu_tls_events_update(st, events);
+}
+
+static void sipu_tls_hook_deregister(struct sipu_state *st)
+{
+	if (!st) return;
+	st->registered = 0;
+	if (!st->zombie && !st->tls_port_lost && st->fd >= 0) {
+		if (st->recv_inflight && st->recv_op.token && st->port)
+			(void) swu_port_async_cancel(st->port, st->recv_op.token);
+	}
+}
+
+static void sipu_tls_port_mismatch(struct sipu_state *st)
+{
+	if (!st) return;
+	sipu_tls_fail(st, ECONNRESET);
+	st->tls_port_lost = 1;
+	st->port = NULL;
+	if (st->io_fd >= 0) (void) shutdown(st->io_fd, SHUT_RDWR);
+}
+
+static void sipu_tls_port_teardown(struct sipu_state *st)
+{
+	if (!st) return;
+	/* Called with g_lock held from sipu_tport_on_port_deinit. */
+	st->tls_port_lost = 1;
+	st->port = NULL;
+	st->tls_local_abort = 1;
+	st->tls_close_reserve = 0;
+	if (st->tls_out_head) sipu_tls_drop_plain(st, 1);
+	if (st->tls_cipher_head) sipu_tls_drop_cipher_queued(st);
+}
+
+static void sipu_tls_state_cleanup(struct sipu_state *st)
+{
+	if (!st || !st->tls) return;
+	if (st->tls_out_head) sipu_tls_drop_plain(st, 0);
+	if (st->tls_cipher_head) {
+		struct sipu_tls_cipher *c = st->tls_cipher_head, *next;
+		st->tls_cipher_head = st->tls_cipher_tail = st->tls_cipher_inflight = NULL;
+		st->tls_cipher_bytes = 0;
+		st->tls_cipher_count = 0;
+		while (c) {
+			next = c->next;
+			free(c->buf);
+			free(c);
+			c = next;
+		}
+	}
+	free(st->tls_rx_plain);
+	st->tls_rx_plain = NULL;
+	st->tls_rx_plain_len = st->tls_rx_plain_cap = 0;
+	if (st->tls_owns_tls && st->tls_ctx && !st->tls_freed) {
+		struct sipu_tls_ctx *ctx = (struct sipu_tls_ctx *) st->tls_ctx;
+		st->tls_freed = 1;
+		if (g_tls_api_ready && ctx->con && g_tls_api.SSL_free) {
+			g_tls_api.SSL_free(ctx->con);
+			ctx->con = NULL;
+		}
+		if (g_tls_api_ready && ctx->ctx && g_tls_api.SSL_CTX_free) {
+			if (ctx->type == 0) g_tls_api.SSL_CTX_free(ctx->ctx);
+			if (st->tls_owns_ctx_ref) g_tls_api.SSL_CTX_free(ctx->ctx);
+			ctx->ctx = NULL;
+		}
+		su_home_unref(ctx->home);
+		st->tls_ctx = NULL;
+		st->tls_owns_tls = 0;
+	}
+	if (st->tls_active) {
+		st->tls_active = 0;
+		if (__atomic_load_n(&g_stats.tls_active_states, __ATOMIC_RELAXED) > 0)
+			__atomic_sub_fetch(&g_stats.tls_active_states, 1, __ATOMIC_RELAXED);
+	}
+}
+
+static int sipu_tls_init_secondary(tport_t *self, int socket, int accepted, char const **reason)
+{
+	int rc = g_orig_tls_init_secondary ? g_orig_tls_init_secondary(self, socket, accepted, reason) : -1;
+	if (rc == 0) (void) sipu_state_create_internal(self, socket, 1, 1);
+	return rc;
+}
+
+static void sipu_tls_destroy_state(tport_t *self, struct sipu_state *st)
+{
+	unsigned b;
+	struct sipu_state **pp;
+	su_port_t *port;
+	uint64_t recv_token = 0;
+	int need_drain = 0;
+	if (!self || !st) return;
+	port = st->port;
+	b = sipu_hash_ptr(self);
+	pthread_mutex_lock(&g_lock);
+	for (pp = &g_buckets[b]; *pp; pp = &(*pp)->hash_next) {
+		if (*pp == st) {
+			*pp = st->hash_next;
+			st->hash_next = NULL;
+			break;
+		}
+	}
+	if (st->recv_inflight && st->recv_op.token) recv_token = st->recv_op.token;
+	st->tp = NULL;
+	st->zombie = 1;
+	st->registered = 0;
+	if (st->tls_active) {
+		struct sipu_tls_ctx **ctxp = sipu_tls_ctxp(self);
+		if (ctxp && *ctxp == st->tls_ctx) {
+			*ctxp = NULL;
+			st->tls_owns_tls = 1;
+		}
+		need_drain = st->tls_out_head || st->tls_cipher_head ||
+			st->tls_cipher_inflight || st->tls_in_pump ||
+			(st->tls_local_shut_pending && !st->tls_shut_applied) ||
+			(!st->tls_port_lost && g_tls_api_ready &&
+				sipu_tls_wbio_pending(st) > 0);
+		if (need_drain) {
+			st->port = port;
+			if (!st->drain_listed) {
+				st->draining = 1;
+				st->drain_listed = 1;
+				st->drain_next = g_draining;
+				g_draining = st;
+				st->refs++;
+			}
+		} else {
+			st->port = NULL;
+		}
+	} else {
+		st->port = NULL;
+	}
+	pthread_mutex_unlock(&g_lock);
+	if (recv_token && port) (void) swu_port_async_cancel(port, recv_token);
+	sipu_state_unref(st);
+	if (need_drain) sipu_tls_request_pump(st, SIPU_TLS_PUMP_RAW_SEND);
+}
+
+static void sipu_tls_deinit_secondary(tport_t *self)
+{
+	struct sipu_state *st = sipu_state_get(self);
+	if (st) {
+		if (st->tls_active) sipu_tls_destroy_state(self, st);
+		else sipu_state_destroy(self);
+		sipu_state_unref(st);
+	}
+	if (g_orig_tls_deinit_secondary) g_orig_tls_deinit_secondary(self);
+}
+
+static void sipu_tls_shutdown(tport_t *self, int how)
+{
+	struct sipu_state *st = sipu_state_get(self);
+	if (st) sipu_tls_check_thread(st);
+	if (!st) {
+		if (g_orig_tls_shutdown) g_orig_tls_shutdown(self, how);
+		else shutdown((int)((struct sipu_tport_prefix *)self)->tp_socket, how);
+		return;
+	}
+	if (!st->tls_active) {
+		sipu_state_unref(st);
+		if (g_orig_tls_shutdown) g_orig_tls_shutdown(self, how);
+		else shutdown((int)((struct sipu_tport_prefix *)self)->tp_socket, how);
+		return;
+	}
+	if (st->zombie || st->tls_port_lost) {
+		sipu_state_unref(st);
+		return;
+	}
+	if (how == 0) {
+		st->tls_local_read_shut = 1;
+		st->tls_recv_stalled = 1;
+		if (st->recv_inflight && st->recv_op.token && st->port)
+			(void) swu_port_async_cancel(st->port, st->recv_op.token);
+		if (st->io_fd >= 0) (void) shutdown(st->io_fd, SHUT_RD);
+		sipu_tls_request_pump(st, SIPU_TLS_PUMP_SHUTDOWN | SIPU_TLS_PUMP_SEND_ENQ);
+	} else {
+		st->tls_local_shut_pending = 1;
+		st->tls_shut_how = how;
+		st->tls_shut_applied = 0;
+		st->tls_shut_retries = 0;
+		sipu_tls_request_pump(st, SIPU_TLS_PUMP_SHUTDOWN);
+	}
+	sipu_state_unref(st);
+}
+
+static int sipu_tls_set_events(tport_t const *self)
+{
+	struct sipu_state *st = sipu_state_get((tport_t *) self);
+	struct sipu_tport_prefix *p = (struct sipu_tport_prefix *) (void *) self;
+	su_root_t *root;
+	int rc;
+	if (st) sipu_tls_check_thread(st);
+	if (!st) return g_orig_tls_set_events ? g_orig_tls_set_events(self) : 0;
+	if (!st->tls_active) {
+		sipu_state_unref(st);
+		return g_orig_tls_set_events ? g_orig_tls_set_events(self) : 0;
+	}
+	root = sipu_tp_root((tport_t *) self);
+	if (!root) { sipu_state_unref(st); return 0; }
+	rc = su_root_eventmask(root, p->tp_index, p->tp_socket, p->tp_events);
+	if (p->tp_events & SU_WAIT_IN) {
+		st->tls_recv_stalled = 0;
+		sipu_tls_request_pump(st, SIPU_TLS_PUMP_RAW_READ);
+	} else {
+		st->tls_recv_stalled = 1;
+	}
+	if (p->tp_events & SU_WAIT_OUT)
+		sipu_tls_request_pump(st, SIPU_TLS_PUMP_SEND_ENQ);
+	sipu_state_unref(st);
+	return rc;
+}
+
+static int sipu_tls_wakeup(tport_t *self, int events)
+{
+	struct sipu_state *st = sipu_state_get(self);
+	if (st) sipu_tls_check_thread(st);
+	if (!st) return g_orig_tls_wakeup ? g_orig_tls_wakeup(self, events) : 0;
+	if (!st->tls_active) {
+		if (st->tls_fallback || !sipu_tls_activate(st)) {
+			sipu_state_unref(st);
+			return g_orig_tls_wakeup ? g_orig_tls_wakeup(self, events) : 0;
+		}
+		/* Activation must drain SSL_pending and arm raw receive. */
+		sipu_tls_request_pump(st, SIPU_TLS_PUMP_RAW_READ);
+	}
+	if (st->zombie || st->tls_port_lost) {
+		sipu_state_unref(st);
+		return 0;
+	}
+	if (events & SU_WAIT_ERR) {
+		tport_error_event(self);
+		if (st->zombie || st->tls_port_lost) {
+			sipu_state_unref(st);
+			return 0;
+		}
+		sipu_tls_request_pump(st, SIPU_TLS_PUMP_RAW_READ);
+	}
+	if (events & SU_WAIT_IN) {
+		st->tls_recv_stalled = 0;
+		sipu_tls_request_pump(st, SIPU_TLS_PUMP_RAW_READ);
+	}
+	if (events & SU_WAIT_OUT) {
+		if (tport_has_queued(self)) tport_send_event(self);
+		sipu_tls_request_pump(st, SIPU_TLS_PUMP_SEND_ENQ);
+	}
+	sipu_state_unref(st);
+	return 0;
+}
+
+static int sipu_tls_recv_entry(tport_t *self)
+{
+	struct sipu_state *st = sipu_state_get(self);
+	struct sipu_tport_prefix *p = (struct sipu_tport_prefix *) self;
+	int retval;
+	if (st) sipu_tls_check_thread(st);
+	if (!st) return g_orig_tls_recv ? g_orig_tls_recv(self) : 0;
+	if (!st->tls_active) {
+		if (st->tls_fallback || !sipu_tls_activate(st)) {
+			sipu_state_unref(st);
+			return g_orig_tls_recv ? g_orig_tls_recv(self) : 0;
+		}
+		sipu_tls_request_pump(st, SIPU_TLS_PUMP_RAW_READ);
+	}
+	if (st->pkt_err) {
+		int err = st->pkt_err;
+		st->pkt_err = 0;
+		st->have_packet = 0;
+		sipu_state_unref(st);
+		su_seterrno(err);
+		return -1;
+	}
+	if (st->pkt_eof) {
+		st->pkt_eof = 0;
+		st->have_packet = 0;
+		st->tls_eof_committed = 1;
+		if (p->tp_msg) msg_recv_commit(p->tp_msg, 0, 1);
+		sipu_state_unref(st);
+		return 0;
+	}
+	if (!st->have_packet) {
+		sipu_state_unref(st);
+		return 1;
+	}
+	st->have_packet = 0;
+	if (st->tls_rx_plain_len > 0) {
+		size_t len = st->tls_rx_plain_len;
+		st->tls_rx_plain_len = 0;
+		retval = sipu_stream_parse_buf(self, st, st->tls_rx_plain, len, 1);
+		sipu_state_unref(st);
+		return retval;
+	}
+	sipu_state_unref(st);
+	return 1;
+}
+
+static ssize_t sipu_tls_send_entry(tport_t const *self, msg_t *msg, msg_iovec_t iov[], size_t iovused)
+{
+	struct sipu_state *st = sipu_state_get((tport_t *) self);
+	size_t total = 0, i, off = 0, reserve, accounted;
+	struct sipu_tls_out *o;
+	su_addrinfo_t *ai;
+	unsigned ai_flags = 0;
+	if (st) sipu_tls_check_thread(st);
+	if (!st) return g_orig_tls_send ? g_orig_tls_send(self, msg, iov, iovused) : -1;
+	if (!st->tls_active) {
+		if (st->tls_fallback || !sipu_tls_activate(st)) {
+			sipu_state_unref(st);
+			return g_orig_tls_send ? g_orig_tls_send(self, msg, iov, iovused) : -1;
+		}
+		sipu_tls_request_pump(st, SIPU_TLS_PUMP_RAW_READ);
+	}
+	if (st->zombie || st->tls_port_lost || st->tls_local_abort ||
+		st->tls_local_shut_pending || st->close_queued) {
+		sipu_state_unref(st);
+		su_seterrno(EPIPE);
+		return -1;
+	}
+	for (i = 0; i < iovused; i++) {
+		if (iov[i].mv_len > SIZE_MAX - total) {
+			sipu_state_unref(st);
+			su_seterrno(EMSGSIZE);
+			return -1;
+		}
+		total += iov[i].mv_len;
+	}
+	if (total == 0) {
+		sipu_state_unref(st);
+		return 0;
+	}
+	reserve = ((total + SIPU_TLS_CHUNK - 1) / SIPU_TLS_CHUNK) * SIPU_TLS_RECORD_OVERHEAD;
+	if (total + reserve + SIPU_TLS_CLOSE_RESERVE + SIPU_TLS_OOB_RESERVE > SIPU_TLS_LIMIT) {
+		sipu_state_unref(st);
+		su_seterrno(EMSGSIZE);
+		return -1;
+	}
+	accounted = sipu_tls_accounted(st);
+	if (st->tls_out_count >= SIPU_MAX_SEND_QUEUE_COUNT ||
+		accounted > SIPU_TLS_APP_LIMIT ||
+		total + reserve > SIPU_TLS_APP_LIMIT - accounted) {
+		sipu_stat_inc(&g_stats.send_queue_full);
+		st->defer_pollout = 1;
+		sipu_state_unref(st);
+		su_seterrno(EAGAIN);
+		return -1;
+	}
+	o = calloc(1, sizeof(*o));
+	if (!o) { sipu_state_unref(st); su_seterrno(ENOMEM); return -1; }
+	o->buf = malloc(total);
+	if (!o->buf) { free(o); sipu_state_unref(st); su_seterrno(ENOMEM); return -1; }
+	for (i = 0; i < iovused; i++) {
+		if (iov[i].mv_len) memcpy(o->buf + off, iov[i].mv_base, iov[i].mv_len);
+		off += iov[i].mv_len;
+	}
+	o->len = total;
+	o->reserve = reserve;
+	ai = msg_addrinfo(msg);
+	if (ai) ai_flags = ai->ai_flags;
+	o->close_after = tport_is_secondary(self) && (ai_flags & TP_AI_CLOSE) != 0;
+	o->sdwn_after = tport_is_secondary(self) && (ai_flags & TP_AI_SHUTDOWN) != 0;
+	if (o->close_after || o->sdwn_after) {
+		st->tls_local_shut_pending = 1;
+		st->tls_shut_how = o->close_after ? 2 : 1;
+		st->tls_shut_applied = 0;
+		st->close_queued = 1;
+	}
+	if (st->tls_out_tail) st->tls_out_tail->next = o;
+	else st->tls_out_head = o;
+	st->tls_out_tail = o;
+	st->tls_out_count++;
+	st->tls_out_bytes += total;
+	st->tls_reserve += reserve;
+	if (ai) ai->ai_flags &= ~(TP_AI_CLOSE | TP_AI_SHUTDOWN);
+	sipu_tls_request_pump(st, SIPU_TLS_PUMP_SEND_ENQ);
+	sipu_state_unref(st);
+	return (ssize_t) total;
 }
 
 void sipu_tport_install(int enabled)
@@ -2162,9 +3785,75 @@ void sipu_tport_install(int enabled)
 						  "sofia: packet io_uring TCP vtable registration failed; falling back\n");
 		return;
 	}
+	if (sofia_sip_has_tls && &tport_tls_vtable && &tport_tls_client_vtable) {
+		if (sipu_tls_resolve_api()) {
+			memcpy(&g_tls_vtable, &tport_tls_vtable, sizeof(g_tls_vtable));
+			memcpy(&g_tls_client_vtable, &tport_tls_client_vtable, sizeof(g_tls_client_vtable));
+			if (g_tls_vtable.vtp_name && strcmp(g_tls_vtable.vtp_name, "tls") == 0 &&
+				g_tls_client_vtable.vtp_name && strcmp(g_tls_client_vtable.vtp_name, "tls") == 0 &&
+				g_tls_vtable.vtp_init_primary && g_tls_vtable.vtp_deinit_primary &&
+				g_tls_vtable.vtp_wakeup_pri && g_tls_vtable.vtp_connect &&
+				g_tls_vtable.vtp_init_secondary && g_tls_vtable.vtp_deinit_secondary &&
+				g_tls_vtable.vtp_shutdown && g_tls_vtable.vtp_set_events &&
+				g_tls_vtable.vtp_wakeup && g_tls_vtable.vtp_recv && g_tls_vtable.vtp_send &&
+				g_tls_client_vtable.vtp_init_primary && g_tls_client_vtable.vtp_deinit_primary &&
+				g_tls_client_vtable.vtp_init_secondary && g_tls_client_vtable.vtp_deinit_secondary &&
+				g_tls_vtable.vtp_deliver == NULL && g_tls_client_vtable.vtp_deliver == NULL &&
+				g_tls_vtable.vtp_prepare == NULL && g_tls_client_vtable.vtp_prepare == NULL &&
+				g_tls_vtable.vtp_keepalive == NULL && g_tls_client_vtable.vtp_keepalive == NULL &&
+				g_tls_vtable.vtp_stun_response == NULL && g_tls_client_vtable.vtp_stun_response == NULL &&
+				g_tls_vtable.vtp_next_secondary_timer == NULL &&
+				g_tls_client_vtable.vtp_next_secondary_timer == NULL &&
+				g_tls_vtable.vtp_secondary_timer == NULL &&
+				g_tls_client_vtable.vtp_secondary_timer == NULL &&
+				g_tls_vtable.vtp_secondary_size == g_tport_size + 2 * sizeof(void *) &&
+				g_tls_client_vtable.vtp_secondary_size == g_tport_size + 2 * sizeof(void *)) {
+				g_orig_tls_init_secondary = g_tls_vtable.vtp_init_secondary;
+				g_orig_tls_deinit_secondary = g_tls_vtable.vtp_deinit_secondary;
+				g_orig_tls_shutdown = g_tls_vtable.vtp_shutdown;
+				g_orig_tls_set_events = g_tls_vtable.vtp_set_events;
+				g_orig_tls_wakeup = g_tls_vtable.vtp_wakeup;
+				g_orig_tls_recv = g_tls_vtable.vtp_recv;
+				g_orig_tls_send = g_tls_vtable.vtp_send;
+				g_tls_vtable.vtp_init_secondary = sipu_tls_init_secondary;
+				g_tls_client_vtable.vtp_init_secondary = sipu_tls_init_secondary;
+				g_tls_vtable.vtp_deinit_secondary = sipu_tls_deinit_secondary;
+				g_tls_client_vtable.vtp_deinit_secondary = sipu_tls_deinit_secondary;
+				g_tls_vtable.vtp_shutdown = sipu_tls_shutdown;
+				g_tls_client_vtable.vtp_shutdown = sipu_tls_shutdown;
+				g_tls_vtable.vtp_set_events = sipu_tls_set_events;
+				g_tls_client_vtable.vtp_set_events = sipu_tls_set_events;
+				g_tls_vtable.vtp_wakeup = sipu_tls_wakeup;
+				g_tls_client_vtable.vtp_wakeup = sipu_tls_wakeup;
+				g_tls_vtable.vtp_recv = sipu_tls_recv_entry;
+				g_tls_client_vtable.vtp_recv = sipu_tls_recv_entry;
+				g_tls_vtable.vtp_send = sipu_tls_send_entry;
+				g_tls_client_vtable.vtp_send = sipu_tls_send_entry;
+				if (tport_register_type(&g_tls_vtable) == 0 &&
+					tport_register_type(&g_tls_client_vtable) == 0) {
+					g_tls_installed = 1;
+				} else {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+									  "sofia: packet io_uring TLS vtable registration failed; TLS stays legacy\n");
+				}
+			} else {
+				sipu_stat_inc(&g_stats.tls_fallback_missing_symbols);
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+								  "sofia: packet io_uring TLS vtable shape mismatch; TLS stays legacy\n");
+			}
+		} else {
+			sipu_stat_inc(&g_stats.tls_fallback_missing_symbols);
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "sofia: packet io_uring TLS disabled: OpenSSL symbols missing\n");
+		}
+	}
 	g_enabled = 1;
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
 					  "sofia: packet io_uring UDP/TCP transport installed (sofia-sip %s)\n", SOFIA_SIP_VERSION);
+	if (g_tls_installed) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
+						  "sofia: packet io_uring TLS stream transport installed (sofia-sip %s)\n", SOFIA_SIP_VERSION);
+	}
 }
 
 int sipu_tport_is_installed(void)
@@ -2183,7 +3872,11 @@ int sipu_tport_format_stats(char *buf, size_t buflen)
 					"tx_submitted=%llu tx_completed=%llu tx_bytes=%llu tx_errors=%llu\n"
 					"arm_errors=%llu submit_errors=%llu send_queue_full=%llu\n"
 					"fallback: disabled=%llu version=%llu sigcomp=%llu no_port=%llu dup=%llu arm=%llu\n"
-					"poll_filtered=%llu states_created=%llu states_destroyed=%llu\n",
+					"poll_filtered=%llu states_created=%llu states_destroyed=%llu\n"
+					"tls: handshakes=%llu active=%llu ssl_read_calls=%llu ssl_write_calls=%llu\n"
+					"tls: rx_plain_bytes=%llu tx_plain_bytes=%llu raw_rx_bytes=%llu raw_tx_bytes=%llu\n"
+					"tls: want_read=%llu want_write=%llu close_notify_tx=%llu close_notify_rx=%llu\n"
+					"tls: fallback_activate=%llu fallback_missing=%llu errors=%llu off_thread=%llu\n",
 					g_enabled, g_installed,
 					SIPU_STAT_LOAD(rx_packets),
 					SIPU_STAT_LOAD(rx_bytes),
@@ -2203,7 +3896,23 @@ int sipu_tport_format_stats(char *buf, size_t buflen)
 					SIPU_STAT_LOAD(fallback_arm),
 					SIPU_STAT_LOAD(poll_filtered),
 					SIPU_STAT_LOAD(state_created),
-					SIPU_STAT_LOAD(state_destroyed));
+					SIPU_STAT_LOAD(state_destroyed),
+					SIPU_STAT_LOAD(tls_handshakes),
+					SIPU_STAT_LOAD(tls_active_states),
+					SIPU_STAT_LOAD(tls_ssl_read_calls),
+					SIPU_STAT_LOAD(tls_ssl_write_calls),
+					SIPU_STAT_LOAD(tls_rx_plain_bytes),
+					SIPU_STAT_LOAD(tls_tx_plain_bytes),
+					SIPU_STAT_LOAD(tls_raw_rx_bytes),
+					SIPU_STAT_LOAD(tls_raw_tx_bytes),
+					SIPU_STAT_LOAD(tls_want_read),
+					SIPU_STAT_LOAD(tls_want_write),
+					SIPU_STAT_LOAD(tls_close_notify_tx),
+					SIPU_STAT_LOAD(tls_close_notify_rx),
+					SIPU_STAT_LOAD(tls_fallback_activate),
+					SIPU_STAT_LOAD(tls_fallback_missing_symbols),
+					SIPU_STAT_LOAD(tls_errors),
+					SIPU_STAT_LOAD(tls_off_thread_calls));
 }
 
 #else /* !__linux__ */

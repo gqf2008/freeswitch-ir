@@ -574,7 +574,7 @@ pub const all = [_]Module{
         .name = "mod_rtmp",
         .category = "endpoints",
         .files = &[_][]const u8{ "src/mod/endpoints/mod_rtmp/mod_rtmp.c", "src/mod/endpoints/mod_rtmp/rtmp_sig.c", "src/mod/endpoints/mod_rtmp/rtmp.c", "src/mod/endpoints/mod_rtmp/rtmp_tcp.c", "src/mod/endpoints/mod_rtmp/rtmp_video.c", "src/mod/endpoints/mod_rtmp/libamf/src/amf0.c", "src/mod/endpoints/mod_rtmp/libamf/src/hash.c", "src/mod/endpoints/mod_rtmp/libamf/src/io.c", "src/mod/endpoints/mod_rtmp/libamf/src/ptrarray.c", "src/mod/endpoints/mod_rtmp/libamf/src/types.c" },
-        .cflags = &[_][]const u8{"-Isrc/mod/endpoints/mod_rtmp", "-Isrc/mod/endpoints/mod_rtmp/libamf/src"},
+        .cflags = &[_][]const u8{"-Isrc/mod/endpoints/mod_rtmp/libamf/src"},
         .ext_libs = &[_][]const u8{},
     },
     .{
@@ -587,9 +587,9 @@ pub const all = [_]Module{
     .{
         .name = "mod_sofia",
         .category = "endpoints",
-        .files = &[_][]const u8{ "src/mod/endpoints/mod_sofia/mod_sofia.c", "src/mod/endpoints/mod_sofia/sofia.c", "src/mod/endpoints/mod_sofia/sofia_json_api.c", "src/mod/endpoints/mod_sofia/sofia_glue.c", "src/mod/endpoints/mod_sofia/sofia_presence.c", "src/mod/endpoints/mod_sofia/sofia_reg.c", "src/mod/endpoints/mod_sofia/sofia_media.c", "src/mod/endpoints/mod_sofia/sofia_io_uring_port.c", "src/mod/endpoints/mod_sofia/sofia_io_uring_tport.c", "src/mod/endpoints/mod_sofia/sip-dig.c", "src/mod/endpoints/mod_sofia/rtp.c" },
-        .cflags = &[_][]const u8{"-Isrc/mod/endpoints/mod_sofia"},
-        .ext_libs = &[_][]const u8{"sofia-sip-ua"},
+        .files = &[_][]const u8{ "src/mod/endpoints/mod_sofia/mod_sofia.c", "src/mod/endpoints/mod_sofia/sofia.c", "src/mod/endpoints/mod_sofia/sofia_json_api.c", "src/mod/endpoints/mod_sofia/sofia_glue.c", "src/mod/endpoints/mod_sofia/sofia_presence.c", "src/mod/endpoints/mod_sofia/sofia_reg.c", "src/mod/endpoints/mod_sofia/sofia_media.c", "src/mod/endpoints/mod_sofia/sofia_io_uring_port.c", "src/mod/endpoints/mod_sofia/sofia_io_uring_tport.c", "src/mod/endpoints/mod_sofia/sip-dig.c", "src/mod/endpoints/mod_sofia/rtp.c", "src/mod/endpoints/mod_sofia/sofia_io_uring_tls_anchor.c" },
+        .cflags = &[_][]const u8{ "-Isrc/mod/endpoints/mod_sofia", "-DSIPU_TLS_STATIC_ANCHORS" },
+        .ext_libs = &[_][]const u8{ "ssl", "crypto", "sofia-sip-ua" },
     },
     .{
         .name = "mod_verto",

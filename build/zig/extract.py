@@ -254,6 +254,10 @@ def resolve_module_tokens(toks, varmap, mod_rel_dir, pkg_vars):
         name = m.group(1)
         if name == "AM_CFLAGS":
             return []
+        if name == "openssl_CFLAGS":
+            return []
+        if name == "openssl_LIBS":
+            return ["-lssl", "-lcrypto"]
         val = varmap.get(name)
         if val is None and name.endswith("_LIBS") and name[:-5] in pkg_vars:
             pkg = pkg_vars[name[:-5]]
@@ -327,13 +331,17 @@ def emit_modules():
     pkg_vars = {}
     ca = os.path.join(ROOT, "configure.ac")
     for line in read_lines(ca):
-        m = re.search(r"PKG_CHECK_MODULES\(\[([A-Za-z0-9_]+)\]\s*,\s*\[([^]\s]+)", line)
+        m = re.search(r"PKG_CHECK_MODULES\(\[?([A-Za-z0-9_]+)\]?\s*,\s*\[?([^]\s,]+)", line)
         if m:
             pkg_vars[m.group(1)] = m.group(2)
 
     default_truth = {
         "HAVE_SNDFILE": True,
         "ENABLE_CPP": True,
+        # Modules may gate Linux/TLS sources behind conditional blocks;
+        # non-Linux compile units are themselves target-guarded in source.
+        "ISLINUX": True,
+        "HAVE_TLS": True,
     }
 
     entries = []
