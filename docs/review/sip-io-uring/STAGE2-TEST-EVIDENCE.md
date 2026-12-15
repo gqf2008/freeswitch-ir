@@ -1,5 +1,10 @@
 # Stage 2 increment 1 UDP tport test record
 
+> Historical record for increment 1 at commit `00ffdbf5b8`.  The current
+> working tree adds the TCP increment to the same test source, so running the
+> reproduction commands below now produces the UDP/TCP install log line and
+> the counters recorded in `STAGE2-TCP-TEST-EVIDENCE.md`.
+
 Date: 2026-12-15.  Branch: `feature/sip-io-uring-packet`.
 
 ## Repository test

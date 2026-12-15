@@ -1,6 +1,11 @@
 # Stage 2: SIP signaling packet-level io_uring
 
 Status: established 2026-12-15 after `affcb4be10`.
+Increment 1 UDP packet io_uring implemented, independently reviewed and pushed
+as `00ffdbf5b8` (see `STAGE2-BOUNDARY-DESIGN.md` / `STAGE2-TEST-EVIDENCE.md`).
+Increment 2 TCP stream packet io_uring is an implementation candidate (see
+`STAGE2-TCP-BOUNDARY-DESIGN.md` / `STAGE2-TCP-TEST-EVIDENCE.md`); TLS remains
+legacy for the next increment.
 
 ## Current baseline
 
@@ -8,9 +13,11 @@ FreeSWITCH `mod_sofia` now installs an optional io_uring based sofia-sip
 `su_port` on Linux (`src/mod/endpoints/mod_sofia/sofia_io_uring_port.c`).
 It replaces the su_root reactor's readiness notifications with
 `IORING_OP_POLL_ADD` and its timeout wait with
-`io_uring_enter(...IORING_ENTER_EXT_ARG)`.  This moves SIP event-loop
-wakeups/timers to io_uring, but sofia-sip tport still performs the actual
-per-datagram `recvfrom`/`sendmsg` syscalls.
+`io_uring_enter(...IORING_ENTER_EXT_ARG)`.  With
+`FS_SIP_IO_URING_PACKET=on` the registered UDP/TCP tport vtables also move
+packet/socket `RECVMSG`/`SENDMSG` onto the same ring (`su_soerror`, STUN,
+SigComp and TLS remain on the original tport paths; TLS packet I/O is the
+next increment).
 
 ## Goal
 
