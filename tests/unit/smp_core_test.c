@@ -627,6 +627,31 @@ int main(void)
 			unsigned char longpkt[200];
 			pair = NULL;
 			CHECK(switch_media_plane_add_pair(&ia, &ib, 80, &pair) == SWITCH_STATUS_SUCCESS);
+			CHECK(sendto(pa, pkt, sizeof(pkt), 0, (struct sockaddr *) &fsa_addr, sizeof(fsa_addr)) == (ssize_t) sizeof(pkt));
+			pfd.fd = pb; pfd.events = POLLIN;
+			CHECK(poll(&pfd, 1, 500) == 1);
+			{
+				unsigned char drain[172];
+				CHECK(recvfrom(pb, drain, sizeof(drain), 0, NULL, NULL) == (ssize_t) sizeof(pkt));
+			}
+			{
+				unsigned char pkt2[172];
+				unsigned char drain[172];
+				memcpy(pkt2, pkt, sizeof(pkt));
+				pkt2[8] = 0x20; pkt2[9] = 0; pkt2[10] = 0; pkt2[11] = 2;
+				CHECK(sendto(pa, pkt2, sizeof(pkt2), 0, (struct sockaddr *) &fsa_addr, sizeof(fsa_addr)) == (ssize_t) sizeof(pkt2));
+				CHECK(poll(&pfd, 1, 500) == 1);
+				CHECK(recvfrom(pb, drain, sizeof(drain), 0, NULL, NULL) == (ssize_t) sizeof(pkt2));
+				CHECK(((uint32_t) drain[8] << 24 | (uint32_t) drain[9] << 16 |
+					(uint32_t) drain[10] << 8 | (uint32_t) drain[11]) == 0x22222222u);
+			}
+			for (k = 0; k < 200; k++) {
+				memset(&sa, 0, sizeof(sa));
+				switch_media_plane_get_pair_snapshot(pair, &sa, NULL);
+				if (sa.valid && sa.input_ssrc_changes == 1) break;
+				usleep(1000);
+			}
+			CHECK(sa.valid == 1 && sa.input_ssrc_changes == 1);
 			memcpy(big, pkt, sizeof(pkt));
 			memset(big + sizeof(pkt), 0x55, sizeof(big) - sizeof(pkt));
 			big[1] = 0;
@@ -756,6 +781,26 @@ int main(void)
 			usleep(1000);
 		}
 		CHECK(sa.valid == 1 && sa.inbound_packets == 1);
+		{
+			unsigned char pkt2[172];
+			memcpy(pkt2, pkt, sizeof(pkt));
+			pkt2[8] = 0x20; pkt2[9] = 0; pkt2[10] = 0; pkt2[11] = 2;
+			CHECK(sendto(pa, pkt2, sizeof(pkt2), 0, (struct sockaddr *) &fsa_addr, sizeof(fsa_addr)) == (ssize_t) sizeof(pkt2));
+			pfd.fd = pb; pfd.events = POLLIN;
+			CHECK(poll(&pfd, 1, 1000) == 1);
+			CHECK(recvfrom(pb, rbuf, sizeof(rbuf), 0, NULL, NULL) == (ssize_t) sizeof(pkt2));
+			CHECK(((uint32_t) rbuf[8] << 24 | (uint32_t) rbuf[9] << 16 |
+				(uint32_t) rbuf[10] << 8 | (uint32_t) rbuf[11]) == 0x22222222u);
+			for (tries = 0; tries < 200; tries++) {
+				memset(&sa, 0, sizeof(sa));
+				switch_media_plane_get_pair_snapshot(pair, &sa, NULL);
+				if (sa.valid && sa.input_ssrc_changes == 1) break;
+				usleep(1000);
+			}
+			CHECK(sa.valid == 1 && sa.input_ssrc_changes == 1);
+			memset(&sa, 0, sizeof(sa));
+			switch_media_plane_get_pair_snapshot(pair, &sa, NULL);
+		}
 		act_before = sa.last_activity_ns;
 		usleep(20000);
 		memset(sr, 0, sizeof(sr));
@@ -805,8 +850,8 @@ int main(void)
 		memset(&sb, 0, sizeof(sb));
 		CHECK(switch_media_plane_remove_pair_ex(pair, &sa, &sb) == SWITCH_STATUS_SUCCESS);
 		CHECK(sa.valid == 1 && sb.valid == 1);
-		CHECK(sa.inbound_packets == 1 && sa.inbound_bytes == sizeof(pkt));
-		CHECK(sb.outbound_packets == 1 && sb.next_seq == 201);
+		CHECK(sa.inbound_packets == 2 && sa.inbound_bytes == 2 * sizeof(pkt));
+		CHECK(sb.outbound_packets == 2 && sb.next_seq == 202);
 		CHECK(switch_media_plane_active_pairs() == 0);
 		switch_media_plane_stop();
 		close(fs_a); close(fs_b); close(pa); close(pb);

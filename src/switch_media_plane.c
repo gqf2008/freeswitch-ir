@@ -1084,6 +1084,22 @@ static int smp_leg_note_bad_header(smp_leg_t *leg, int kind)
 	return 0;
 }
 
+static int smp_leg_track_in_ssrc(smp_leg_t *leg, uint32_t in_ssrc)
+{
+	if (!leg) return 0;
+	if (!leg->hot.in_ssrc_valid) {
+		leg->hot.in_ssrc = in_ssrc;
+		leg->hot.in_ssrc_valid = 1;
+		return 0;
+	}
+	if (leg->hot.in_ssrc != in_ssrc) {
+		leg->hot.in_ssrc = in_ssrc;
+		leg->hot.input_ssrc_changes++;
+		return 1;
+	}
+	return 0;
+}
+
 #if defined(__linux__)
 static void smp_leg_publish_pair(smp_leg_t *leg)
 {
@@ -1536,6 +1552,8 @@ static void smp_lane_process_rtp(smp_lane_t *lane, smp_leg_t *leg, int fd)
 	}
 	now_ns = smp_now_mono_ns();
 	in_seq = ((uint32_t) buf[2] << 8) | (uint32_t) buf[3];
+	smp_leg_track_in_ssrc(leg, ((uint32_t) buf[8] << 24) | ((uint32_t) buf[9] << 16) |
+		((uint32_t) buf[10] << 8) | (uint32_t) buf[11]);
 	leg->hot.last_in_seq = in_seq;
 	leg->hot.last_in_seq_valid = 1;
 	leg->hot.last_in_ts = ((uint32_t) buf[4] << 24) | ((uint32_t) buf[5] << 16) |
@@ -2281,6 +2299,7 @@ static void smp_uring_handle_cqe(smp_lane_t *lane, struct io_uring_cqe *cqe)
 		int n = res;
 		int ok = 1;
 		int downgraded = 0;
+		int ssrc_changed = 0;
 		unsigned char *b = ul->buf;
 		smp_leg_t *out;
 		smp_uring_clear_armed(leg, SMP_URING_BIT_RTP_RECV);
@@ -2339,6 +2358,11 @@ static void smp_uring_handle_cqe(smp_lane_t *lane, struct io_uring_cqe *cqe)
 			if (!now_ns) now_ns = smp_mono_ns_fast();
 			ul->rx_ns = now_ns;
 			lane->stat_rx_valid++;
+			{
+				uint32_t ssrc_be;
+				memcpy(&ssrc_be, b + 8, 4);
+				ssrc_changed = smp_leg_track_in_ssrc(leg, ntohl(ssrc_be));
+			}
 			leg->hot.last_in_seq = in_seq;
 			leg->hot.last_in_seq_valid = 1;
 			memcpy(&ts_be, b + 4, 4);
@@ -2347,6 +2371,7 @@ static void smp_uring_handle_cqe(smp_lane_t *lane, struct io_uring_cqe *cqe)
 			leg->hot.inbound_bytes += (uint64_t) n;
 			leg->hot.last_rx_ns = now_ns;
 			smp_leg_mark_activity(leg, now_ns);
+			if (ssrc_changed) smp_leg_publish(leg);
 		}
 		out = leg->partner;
 		if (!out || atomic_load_explicit(&out->state, memory_order_acquire) != SMP_LEG_ACTIVE) {

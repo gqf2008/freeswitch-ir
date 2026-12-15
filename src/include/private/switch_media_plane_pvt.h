@@ -204,8 +204,9 @@ typedef struct __attribute__((aligned(64))) smp_leg {
 	struct smp_leg *partner;
 	void *uring;
 	/* Lane-local hot state: only the lane thread mutates; published
-	 * periodically.  Inbound fields occupy bytes 32..63 of the first cache
-	 * line and outbound/hot metadata occupy bytes 64..127 of the second line. */
+	 * periodically.  Inbound counters occupy bytes 32..63 of the first cache
+	 * line; outbound counters and per-packet header metadata occupy bytes
+	 * 64..127 of the second line. */
 	struct {
 		uint64_t inbound_packets;
 		uint64_t inbound_bytes;
@@ -222,7 +223,8 @@ typedef struct __attribute__((aligned(64))) smp_leg {
 		uint32_t last_in_seq;
 		uint32_t last_in_seq_valid;
 		uint32_t last_in_ts;
-		uint64_t _pad_tx[1];
+		uint32_t in_ssrc;
+		uint32_t in_ssrc_valid;
 		uint64_t tx_drops;
 		uint64_t rx_drops;
 		uint64_t quiesce_drops;
@@ -273,8 +275,6 @@ typedef struct __attribute__((aligned(64))) smp_leg {
 	smp_rtcp_ring_t rtcp_ring;
 	smp_snapshot_t snap;
 	smp_wake_t *wake;
-	uint32_t in_ssrc;
-	int in_ssrc_valid;
 } smp_leg_t;
 
 typedef struct smp_lane {
