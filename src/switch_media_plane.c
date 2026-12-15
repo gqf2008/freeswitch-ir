@@ -2739,6 +2739,10 @@ typedef struct smp_uring {
 	uint64_t batch_now_ns;
 } smp_uring_t;
 
+#ifndef IORING_SETUP_COOP_TASKRUN
+#define IORING_SETUP_COOP_TASKRUN (1U << 8)
+#endif
+
 static int smp_uring_init(smp_uring_t *u, unsigned entries)
 {
 	struct io_uring_params p;
@@ -2746,7 +2750,15 @@ static int smp_uring_init(smp_uring_t *u, unsigned entries)
 	int fd;
 	memset(u, 0, sizeof(*u));
 	memset(&p, 0, sizeof(p));
+	/* Run io_uring task_work cooperatively in the submitting lane instead of
+	 * raising IPIs for every completion; kernels before 5.19 reject the flag
+	 * with EINVAL, so retry once without it. */
+	p.flags = IORING_SETUP_COOP_TASKRUN;
 	fd = (int) syscall(__NR_io_uring_setup, entries, &p);
+	if (fd < 0 && errno == EINVAL) {
+		memset(&p, 0, sizeof(p));
+		fd = (int) syscall(__NR_io_uring_setup, entries, &p);
+	}
 	if (fd < 0) return -1;
 	u->fd = fd;
 	u->entries = p.sq_entries;
