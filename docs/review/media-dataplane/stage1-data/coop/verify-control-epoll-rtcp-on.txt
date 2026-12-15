@@ -1,0 +1,87 @@
+date_utc: 2026-12-15T20:31:17Z
+host: lima-siptest
+kernel: 6.8.0-100-generic
+command: LD_LIBRARY_PATH=/home/sqb.guest/fs-src/.libs tools/media-plane-bench/.libs/fs_stage0 --calls 22 --mode proxy --timer ticking --seconds 1 --warmup 1 --idle 0 --pps 50 --rtcp on --conf tools/media-plane-bench/conf-stage1-verify-epoll --verify-control
+harness_binary_sha256: 7217c0eb8e24bd87b8ccb4c81b85442784a0b1956548b25548b1164f2af616ab
+libfreeswitch_sha256: 2131543af3f2e3dd234cb77a392ac388791db5baafb4ffafaeefa18cb3828967
+conf_sha256: 3f8eb76a1bdf66024d8367c619fe24ade249ab368a4c0bfc74276e60f3420ce8
+---
+2026-12-16 04:31:17.796936 0.00% [WARNING] switch_msrp.c:204 Open of msrp.conf failed
+2026-12-16 04:31:17.796946 0.00% [CONSOLE] switch_core.c:2579 Bringing up environment.
+2026-12-16 04:31:17.796952 0.00% [CONSOLE] switch_core.c:2580 Loading Modules.
+2026-12-16 04:31:17.796968 0.00% [CONSOLE] switch_time.c:1580 Clock calibration disabled.
+2026-12-16 04:31:17.796975 0.00% [CONSOLE] switch_loadable_module.c:1833 Successfully Loaded [CORE_SOFTTIMER_MODULE]
+2026-12-16 04:31:17.797004 0.00% [CONSOLE] switch_loadable_module.c:1833 Successfully Loaded [CORE_PCM_MODULE]
+2026-12-16 04:31:17.797043 0.00% [CONSOLE] switch_loadable_module.c:1833 Successfully Loaded [CORE_SPEEX_MODULE]
+2026-12-16 04:31:17.797053 0.00% [CONSOLE] switch_loadable_module.c:2381 open of pre_load_modules.conf failed
+2026-12-16 04:31:17.797066 0.00% [CONSOLE] switch_loadable_module.c:2470 open of post_load_modules.conf failed
+2026-12-16 04:31:17.797070 0.00% [CONSOLE] switch_loadable_module.c:2474 No modules loaded, assuming 'load all'
+2026-12-16 04:31:17.797093 0.00% [CONSOLE] switch_loadable_module.c:151 Starting runtime thread for CORE_SOFTTIMER_MODULE
+2026-12-16 04:31:17.797189 100.00% [CONSOLE] switch_core.c:2605 [m[33m[44m
+.=============================================================.
+|   _____              ______        _____ _____ ____ _   _   |
+|  |  ___| __ ___  ___/ ___\ \      / /_ _|_   _/ ___| | | |  |
+|  | |_ | '__/ _ \/ _ \___ \\ \ /\ / / | |  | || |   | |_| |  |
+|  |  _|| | |  __/  __/___) |\ V  V /  | |  | || |___|  _  |  |
+|  |_|  |_|  \___|\___|____/  \_/\_/  |___| |_| \____|_| |_|  |
+|                                                             |
+.=============================================================.
+|   Anthony Minessale II, Michael Jerris, Brian West, Others  |
+|   FreeSWITCH (http://www.freeswitch.org)                    |
+|   Paypal Donations Appreciated: paypal@freeswitch.org       |
+|   Brought to you by ClueCon http://www.cluecon.com/         |
+.=============================================================.
+
+.=======================================================================================================.
+|       _                            _    ____ _             ____                                       |
+|      / \   _ __  _ __  _   _  __ _| |  / ___| |_   _  ___ / ___|___  _ __                             |
+|     / _ \ | '_ \| '_ \| | | |/ _` | | | |   | | | | |/ _ \ |   / _ \| '_ \                            |
+|    / ___ \| | | | | | | |_| | (_| | | | |___| | |_| |  __/ |__| (_) | | | |                           |
+|   /_/   \_\_| |_|_| |_|\__,_|\__,_|_|  \____|_|\__,_|\___|\____\___/|_| |_|                           |
+|                                                                                                       |
+|    ____ _____ ____    ____             __                                                             |
+|   |  _ \_   _/ ___|  / ___|___  _ __  / _| ___ _ __ ___ _ __   ___ ___                                |
+|   | |_) || || |     | |   / _ \| '_ \| |_ / _ \ '__/ _ \ '_ \ / __/ _ \                               |
+|   |  _ < | || |___  | |__| (_) | | | |  _|  __/ | |  __/ | | | (_|  __/                               |
+|   |_| \_\|_| \____|  \____\___/|_| |_|_|  \___|_|  \___|_| |_|\___\___|                               |
+|                                                                                                       |
+|     ____ _             ____                                                                           |
+|    / ___| |_   _  ___ / ___|___  _ __         ___ ___  _ __ ___                                       |
+|   | |   | | | | |/ _ \ |   / _ \| '_ \       / __/ _ \| '_ ` _ \                                      |
+|   | |___| | |_| |  __/ |__| (_) | | | |  _  | (_| (_) | | | | | |                                     |
+|    \____|_|\__,_|\___|\____\___/|_| |_| (_)  \___\___/|_| |_| |_|                                     |
+|                                                                                                       |
+.=======================================================================================================.
+[m
+
+ok live stats 204 -> 208
+ok rtcp-event wake events=1
+ok control wake transfer-coordinator 130.4ms
+ok control wake hangup-a 1.5ms
+ok control wake hangup-b 1.4ms
+ok control wake transfer-wake 1.3ms
+ok control wake rtp-break 1.5ms
+ok rtp-break effect flag=1
+ok control wake rtp-kill 1.8ms
+ok rtp-kill effect flag=0
+ok control wake message-queue 1.7ms
+ok control wake private-event 1.5ms
+ok control wake event-queue 1.8ms
+ok control wake signal-data 1.4ms
+ok control wake remote-addr 1.6ms
+ok remote-addr effect port=41001
+ok control wake udptl-mode 1.5ms
+ok udptl-mode effect flag=1
+ok control wake local-addr 1.4ms
+ok local-addr effect old port freed new port bound (58947 + rtcp)
+ok same-endpoint rtcp refresh event
+ok control wake rtp-break-b 1.9ms
+ok rtp-break-b effect flag=1
+ok control wake message-queue-b 1.5ms
+ok control wake downgrade-bad-pt 2.7ms
+skip fault-socket-fatal (non-io_uring backend)
+ok control wake rtcp-overflow-downgrade 2.7ms
+ok stale stats snapshot guarded
+ok media_timeout wake elapsed=106ms
+PASS stage1 control wake verification
+exit_code: 0
