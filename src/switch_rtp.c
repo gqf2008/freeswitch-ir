@@ -533,6 +533,8 @@ struct switch_rtp {
 	switch_jb_t *vbw;
 	uint32_t max_missed_packets;
 	uint32_t missed_count;
+	uint8_t max_missed_explicit;
+	uint8_t auto_adj_confirmed;
 	switch_time_t last_media;
 	uint32_t media_timeout;
 	rtp_msg_t write_msg;
@@ -5302,6 +5304,7 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_create(switch_rtp_t **new_rtp_session
 	rtp_session->stats.inbound.last_processed_seq = -1;
 
 	rtp_session->ready = 1;
+	rtp_session->auto_adj_confirmed = 1;
 	*new_rtp_session = rtp_session;
 
 	rtp_session->autoadj_wait_for_advertised_interval = 0;
@@ -6129,6 +6132,7 @@ SWITCH_DECLARE(void) switch_rtp_set_flag(switch_rtp_t *rtp_session, switch_rtp_f
 	} else if (flag == SWITCH_RTP_FLAG_FLUSH) {
 		reset_jitter_seq(rtp_session);
 	} else if (flag == SWITCH_RTP_FLAG_AUTOADJ) {
+		rtp_session->auto_adj_confirmed = 0;
 		rtp_session->autoadj_window = 20;
 		rtp_session->autoadj_threshold = 10;
 		rtp_session->autoadj_tally = 0;
@@ -8938,6 +8942,7 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 						switch_rtp_set_flag(rtp_session, SWITCH_RTP_FLAG_RTCP_AUTOADJ);
 					} else if (!rtp_session->autoadj_wait_for_advertised_interval || remote_addr_advertised) {
 						switch_rtp_clear_flag(rtp_session, SWITCH_RTP_FLAG_AUTOADJ);
+						rtp_session->auto_adj_confirmed = 1;
 					}
 
 					if (rtp_session->ice.ice_user) {
@@ -8951,6 +8956,7 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 				} else {
 					switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_DEBUG, "Correct %s ip/port confirmed.\n", rtp_type(rtp_session));
 					switch_rtp_clear_flag(rtp_session, SWITCH_RTP_FLAG_AUTOADJ);
+					rtp_session->auto_adj_confirmed = 1;
 				}
 
 				rtp_session->auto_adj_used = 0;
@@ -10388,6 +10394,138 @@ SWITCH_DECLARE(void *) switch_rtp_get_private(switch_rtp_t *rtp_session)
 SWITCH_DECLARE(switch_core_session_t*) switch_rtp_get_core_session(switch_rtp_t *rtp_session)
 {
 	return rtp_session->session;
+}
+
+SWITCH_DECLARE(void) switch_rtp_set_max_missed_explicit(switch_rtp_t *rtp_session, switch_bool_t explicit_flag)
+{
+	if (!rtp_session) return;
+	rtp_session->max_missed_explicit = explicit_flag ? 1 : 0;
+}
+
+static int mp_pmap_allowlisted(switch_rtp_t *rtp_session)
+{
+	payload_map_t *pmap;
+	int negotiated = 0;
+	if (!rtp_session->pmaps || !*rtp_session->pmaps) return 1;
+	for (pmap = *rtp_session->pmaps; pmap && pmap->allocated; pmap = pmap->next) {
+		if (!pmap->negotiated) continue;
+		negotiated++;
+		if (negotiated > 1) return 0;
+		if (pmap->pt != rtp_session->payload || (pmap->pt != 0 && pmap->pt != 8)) return 0;
+		if (pmap->recv_pt != rtp_session->payload) return 0;
+		if (pmap->codec_ms && pmap->codec_ms != 20) return 0;
+		if (pmap->rate && pmap->rate != 8000) return 0;
+	}
+	return 1;
+}
+
+SWITCH_DECLARE(switch_bool_t) switch_rtp_media_plane_eligible(switch_rtp_t *rtp_session)
+{
+	switch_channel_t *channel = NULL;
+#define MP_CHK(cond, tag) do { (void)(tag); if (!(cond)) return SWITCH_FALSE; } while (0)
+	static const switch_rtp_flag_t denied[] = {
+		SWITCH_RTP_FLAG_USE_TIMER,
+		SWITCH_RTP_FLAG_RTCP_MUX,
+		SWITCH_RTP_FLAG_RTCP_PASSTHRU,
+		SWITCH_RTP_FLAG_PASSTHRU,
+		SWITCH_RTP_FLAG_VAD,
+		SWITCH_RTP_FLAG_DETECT_SSRC,
+		SWITCH_RTP_FLAG_BYTESWAP,
+		SWITCH_RTP_FLAG_RAW_WRITE,
+		SWITCH_RTP_FLAG_AUTOFLUSH,
+		SWITCH_RTP_FLAG_STICKY_FLUSH,
+		SWITCH_RTP_FLAG_NACK,
+		SWITCH_RTP_FLAG_MUTE,
+		SWITCH_RTP_FLAG_GOOGLEHACK,
+		SWITCH_RTP_FLAG_PASS_RFC2833,
+		SWITCH_RTP_FLAG_AUTO_CNG,
+		SWITCH_RTP_FLAG_UDPTL,
+		SWITCH_RTP_FLAG_VIDEO,
+		SWITCH_RTP_FLAG_TEXT,
+		SWITCH_RTP_FLAG_SECURE_SEND,
+		SWITCH_RTP_FLAG_SECURE_RECV,
+		SWITCH_RTP_FLAG_FIR,
+		SWITCH_RTP_FLAG_PLI,
+		SWITCH_RTP_FLAG_TMMBR,
+		SWITCH_RTP_FLAG_ESTIMATORS,
+		SWITCH_RTP_FLAG_SHUTDOWN,
+		SWITCH_RTP_FLAG_BREAK
+	};
+	int i;
+	MP_CHK(rtp_session && switch_rtp_ready(rtp_session) && rtp_session->ready == 2, "ready");
+	MP_CHK(rtp_session->flags[SWITCH_RTP_FLAG_PROXY_MEDIA], "proxy_flag");
+	MP_CHK(rtp_session->sock_input && rtp_session->sock_output && rtp_session->sock_input == rtp_session->sock_output, "sock_alias");
+	MP_CHK(rtp_session->remote_addr && rtp_session->local_addr, "addr");
+	MP_CHK(switch_sockaddr_get_family(rtp_session->remote_addr) == switch_sockaddr_get_family(rtp_session->local_addr), "family");
+	MP_CHK(!rtp_session->jb && !rtp_session->vb && !rtp_session->vbw, "jb");
+	MP_CHK(rtp_session->rtp_bugs == 0, "rtp_bugs");
+	MP_CHK(rtp_session->te == INVALID_PT && rtp_session->recv_te == INVALID_PT && rtp_session->cng_pt == INVALID_PT, "te_cng");
+	MP_CHK(rtp_session->payload == 0 || rtp_session->payload == 8, "pt_allowlist");
+	MP_CHK(rtp_session->samples_per_interval == 160 && rtp_session->ms_per_packet == 20000, "frame_allowlist");
+	MP_CHK(mp_pmap_allowlisted(rtp_session), "pmap_allowlist");
+	MP_CHK(rtp_session->crypto_keys[0] == NULL && rtp_session->dtls == NULL, "crypto");
+	for (i = 0; i < (int) (sizeof(denied) / sizeof(denied[0])); i++) {
+		if (rtp_session->flags[denied[i]]) return SWITCH_FALSE;
+	}
+	MP_CHK(!rtp_session->flags[SWITCH_RTP_FLAG_AUTOADJ], "autoadj_flag");
+	if (rtp_session->flags[SWITCH_RTP_FLAG_ENABLE_RTCP]) {
+		MP_CHK(rtp_session->rtcp_sock_input && rtp_session->rtcp_sock_input != rtp_session->sock_input &&
+			rtp_session->rtcp_sock_output && rtp_session->rtcp_sock_output != rtp_session->sock_output &&
+			rtp_session->rtcp_sock_output != rtp_session->sock_input, "rtcp_sock");
+		if (!rtp_session->rtcp_remote_addr || rtp_session->rtcp_interval <= 0) return SWITCH_FALSE;
+		if (rtp_session->flags[SWITCH_RTP_FLAG_RTCP_AUTOADJ] &&
+			(rtp_session->rtcp_remote_addr == NULL || rtp_session->rtcp_auto_adj_used)) return SWITCH_FALSE;
+	}
+	MP_CHK(rtp_session->auto_adj_confirmed != 0, "autoadj_confirmed");
+	MP_CHK(!(rtp_session->max_missed_packets > 0 && (rtp_session->max_missed_explicit || rtp_session->media_timeout == 0)), "max_missed");
+	if (rtp_session->session) {
+		channel = switch_core_session_get_channel(rtp_session->session);
+	}
+	if (channel) {
+		MP_CHK(switch_channel_test_flag(channel, CF_PROXY_MEDIA), "cf_proxy");
+		MP_CHK(switch_channel_test_flag(channel, CF_ANSWERED), "answered");
+		MP_CHK(switch_channel_media_ack(channel), "media_ack");
+		MP_CHK(!(switch_channel_test_flag(channel, CF_PROXY_MODE) || switch_channel_test_flag(channel, CF_HOLD) ||
+			switch_channel_test_flag(channel, CF_HOLD_ON_BRIDGE) || switch_channel_test_flag(channel, CF_LEG_HOLDING) ||
+			switch_channel_test_flag(channel, CF_SUSPEND) || switch_channel_test_flag(channel, CF_AUDIO_PAUSE_READ) ||
+			switch_channel_test_flag(channel, CF_AUDIO_PAUSE_WRITE) || switch_channel_test_flag(channel, CF_BRIDGE_NOWRITE) ||
+			switch_channel_test_flag(channel, CF_ACCEPT_CNG) || switch_channel_test_flag(channel, CF_JITTERBUFFER) ||
+			switch_channel_test_flag(channel, CF_JITTERBUFFER_PLC) || switch_channel_test_flag(channel, CF_CNG_PLC) ||
+			switch_channel_test_flag(channel, CF_VIDEO) || switch_channel_test_flag(channel, CF_HAS_TEXT) ||
+			switch_channel_test_flag(channel, CF_IMAGE_SDP) || switch_channel_test_flag(channel, CF_SECURE)), "cf_flags");
+	}
+	return SWITCH_TRUE;
+}
+
+#undef MP_CHK
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_media_plane_export(switch_rtp_t *rtp_session, switch_rtp_media_plane_info_t *info)
+{
+	if (!rtp_session || !info) return SWITCH_STATUS_FALSE;
+	memset(info, 0, sizeof(*info));
+	info->fd = switch_socket_fd_get(rtp_session->sock_input);
+	info->rtcp_fd = rtp_session->rtcp_sock_input ? switch_socket_fd_get(rtp_session->rtcp_sock_input) : -1;
+	if (rtp_session->remote_addr && rtp_session->remote_addr->salen > 0 &&
+		rtp_session->remote_addr->salen <= sizeof(info->peer_addr)) {
+		info->peer_addr_len = (int) rtp_session->remote_addr->salen;
+		memcpy(info->peer_addr, &rtp_session->remote_addr->sa, rtp_session->remote_addr->salen);
+	}
+	if (rtp_session->rtcp_remote_addr && rtp_session->rtcp_remote_addr->salen > 0 &&
+		rtp_session->rtcp_remote_addr->salen <= sizeof(info->rtcp_peer_addr)) {
+		info->rtcp_peer_addr_len = (int) rtp_session->rtcp_remote_addr->salen;
+		memcpy(info->rtcp_peer_addr, &rtp_session->rtcp_remote_addr->sa, rtp_session->rtcp_remote_addr->salen);
+	}
+	info->ssrc = rtp_session->ssrc;
+	info->seq = rtp_session->seq;
+	info->last_write_ts = rtp_session->last_write_ts;
+	info->payload_type = (uint8_t) rtp_session->payload;
+	info->frame_len = (uint16_t) rtp_session->samples_per_interval;
+	info->media_timeout = rtp_session->media_timeout;
+	info->max_missed_packets = (int) rtp_session->max_missed_packets;
+	info->max_missed_explicit = rtp_session->max_missed_explicit ? 1 : 0;
+	info->rtcp_enabled = rtp_session->flags[SWITCH_RTP_FLAG_ENABLE_RTCP] ? 1 : 0;
+	info->auto_adj_confirmed = rtp_session->auto_adj_confirmed ? 1 : 0;
+	return SWITCH_STATUS_SUCCESS;
 }
 
 /* For Emacs:

@@ -29,7 +29,9 @@
  *
  */
 
+#include "switch_media_plane.h"
 #include <switch.h>
+#include <pthread.h>
 #define DEFAULT_LEAD_FRAMES 10
 
 static const switch_state_handler_table_t audio_bridge_peer_state_handlers;
@@ -341,6 +343,20 @@ SWITCH_DECLARE(void) switch_ivr_bridge_display(switch_core_session_t *session, s
 
 }
 
+typedef struct mp_bridge_pair {
+	int state; /* 0 legacy, 1 wait_control, 2 fast, 3 quiescing, 4 legacy_permanent */
+	int attempted;
+	int paused_a;
+	int paused_b;
+	int done;
+	int signaled;
+	uint32_t token;
+	switch_mutex_t *mutex;
+	switch_thread_cond_t *cond;
+	switch_media_plane_pair_t *lane_pair;
+	void *node;
+} mp_bridge_pair_t;
+
 struct switch_ivr_bridge_data {
 	switch_core_session_t *session;
 	char b_uuid[SWITCH_UUID_FORMATTED_LENGTH + 1];
@@ -350,9 +366,218 @@ struct switch_ivr_bridge_data {
 	int clean_exit;
 	int done;
 	struct switch_ivr_bridge_data *other_leg_data;
+	mp_bridge_pair_t *mp_pair;
 };
 typedef struct switch_ivr_bridge_data switch_ivr_bridge_data_t;
 
+
+typedef struct mp_fast_node {
+	mp_bridge_pair_t *mp;
+	switch_channel_t *ca;
+	switch_channel_t *cb;
+	struct mp_fast_node *next;
+} mp_fast_node_t;
+
+static pthread_mutex_t mp_fast_mutex = PTHREAD_MUTEX_INITIALIZER;
+static mp_fast_node_t *mp_fast_head;
+static pthread_once_t mp_fast_once = PTHREAD_ONCE_INIT;
+
+static int mp_bridge_should_end(switch_channel_t *ca, switch_channel_t *cb)
+{
+	if (switch_channel_test_flag(ca, CF_TRANSFER) || switch_channel_test_flag(cb, CF_TRANSFER)) return 1;
+	if (!switch_channel_ready(ca)) return 1;
+	if (switch_channel_down_nosig(ca) || switch_channel_down_nosig(cb)) return 1;
+	return 0;
+}
+
+static void *mp_fast_coordinator(void *arg)
+{
+	(void) arg;
+	for (;;) {
+		mp_fast_node_t *n;
+		usleep(50000);
+		pthread_mutex_lock(&mp_fast_mutex);
+		for (n = mp_fast_head; n; n = n->next) {
+			mp_bridge_pair_t *mp = n->mp;
+			int st;
+			switch_channel_state_t sa, sb;
+			if (!mp) continue;
+			sa = switch_channel_get_state(n->ca);
+			sb = switch_channel_get_state(n->cb);
+			if (!(sa == CS_ROUTING || sa >= CS_HANGUP || sb == CS_ROUTING || sb >= CS_HANGUP)) continue;
+			switch_mutex_lock(mp->mutex);
+			st = mp->state;
+			if (st == 2 && !mp->done && !mp->signaled) {
+				mp->signaled = 1;
+				switch_thread_cond_broadcast(mp->cond);
+			}
+			switch_mutex_unlock(mp->mutex);
+		}
+		pthread_mutex_unlock(&mp_fast_mutex);
+	}
+	return NULL;
+}
+
+static void mp_fast_coord_start(void)
+{
+	pthread_t th;
+	if (pthread_create(&th, NULL, mp_fast_coordinator, NULL) == 0) {
+		pthread_detach(th);
+	}
+}
+
+static void mp_bridge_register_fast(mp_bridge_pair_t *mp, switch_channel_t *ca, switch_channel_t *cb)
+{
+	mp_fast_node_t *n = calloc(1, sizeof(*n));
+	if (!n) return;
+	n->mp = mp;
+	n->ca = ca;
+	n->cb = cb;
+	pthread_once(&mp_fast_once, mp_fast_coord_start);
+	pthread_mutex_lock(&mp_fast_mutex);
+	n->next = mp_fast_head;
+	mp_fast_head = n;
+	pthread_mutex_unlock(&mp_fast_mutex);
+	mp->node = n;
+}
+
+static void mp_bridge_unregister_fast(mp_bridge_pair_t *mp)
+{
+	mp_fast_node_t *n = mp->node, **pp;
+	if (!n) return;
+	pthread_mutex_lock(&mp_fast_mutex);
+	for (pp = &mp_fast_head; *pp; pp = &(*pp)->next) {
+		if (*pp == n) {
+			*pp = n->next;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&mp_fast_mutex);
+	mp->node = NULL;
+	free(n);
+}
+
+
+static int mp_bridge_gate(switch_core_session_t *sa, switch_core_session_t *sb,
+						  switch_channel_t *ca, switch_channel_t *cb, uint32_t read_frame_count)
+{
+	if (!switch_media_plane_enabled()) return 0;
+	if (read_frame_count < DEFAULT_LEAD_FRAMES) return 0;
+	if (!switch_channel_test_flag(ca, CF_ANSWERED) || !switch_channel_test_flag(cb, CF_ANSWERED)) return 0;
+	if (!switch_channel_media_ack(ca) || !switch_channel_media_ack(cb)) return 0;
+	if (switch_channel_test_flag(ca, CF_VIDEO) || switch_channel_test_flag(cb, CF_VIDEO)) return 0;
+	if (switch_channel_test_flag(ca, CF_HAS_TEXT) || switch_channel_test_flag(cb, CF_HAS_TEXT)) return 0;
+	if (!switch_channel_test_flag(ca, CF_PROXY_MEDIA) || !switch_channel_test_flag(cb, CF_PROXY_MEDIA)) return 0;
+	if (!switch_channel_test_flag(ca, CF_AUDIO) || !switch_channel_test_flag(cb, CF_AUDIO)) return 0;
+	{
+		switch_rtp_t *ra = switch_core_media_get_rtp_session(sa, SWITCH_MEDIA_TYPE_AUDIO);
+		switch_rtp_t *rb = switch_core_media_get_rtp_session(sb, SWITCH_MEDIA_TYPE_AUDIO);
+		if (!ra || !rb) return 0;
+		if (!switch_rtp_media_plane_eligible(ra) || !switch_rtp_media_plane_eligible(rb)) return 0;
+	}
+	return 1;
+}
+
+static int mp_bridge_handshake(switch_core_session_t *sa, switch_core_session_t *sb,
+							   switch_channel_t *ca, switch_channel_t *cb,
+							   mp_bridge_pair_t *mp, int originator, uint32_t read_frame_count)
+{
+	int enter_fast = 0;
+	if (!originator) {
+		switch_mutex_lock(mp->mutex);
+		if (mp->state == 1) {
+			mp->paused_b = 1;
+			switch_thread_cond_broadcast(mp->cond);
+			while (mp->state == 1 && !mp->done) {
+				switch_thread_cond_timedwait(mp->cond, mp->mutex, 50000);
+			}
+		}
+		if (mp->state == 2) enter_fast = 1;
+		switch_mutex_unlock(mp->mutex);
+		return enter_fast;
+	}
+	if (mp->attempted) return mp->state == 2;
+	if (!mp_bridge_gate(sa, sb, ca, cb, read_frame_count)) return 0;
+	switch_mutex_lock(mp->mutex);
+	if (mp->attempted || mp->state != 0) {
+		int enter = mp->state == 2;
+		switch_mutex_unlock(mp->mutex);
+		return enter;
+	}
+	mp->attempted = 1;
+	mp->state = 1;
+	mp->paused_a = 1;
+	mp->paused_b = 0;
+	switch_thread_cond_broadcast(mp->cond);
+	switch_mutex_unlock(mp->mutex);
+	/* interrupt B's blocking read */
+	switch_core_session_kill_channel(sb, SWITCH_SIG_BREAK);
+	{
+		int tries;
+		switch_mutex_lock(mp->mutex);
+		for (tries = 0; tries < 200 && !mp->paused_b; tries++) {
+			switch_thread_cond_timedwait(mp->cond, mp->mutex, 10000);
+		}
+		if (mp->paused_b) {
+			switch_rtp_t *ra = switch_core_media_get_rtp_session(sa, SWITCH_MEDIA_TYPE_AUDIO);
+			switch_rtp_t *rb = switch_core_media_get_rtp_session(sb, SWITCH_MEDIA_TYPE_AUDIO);
+			switch_rtp_media_plane_info_t ia, ib;
+			memset(&ia, 0, sizeof(ia));
+			memset(&ib, 0, sizeof(ib));
+			if (ra && rb &&
+				switch_rtp_media_plane_eligible(ra) && switch_rtp_media_plane_eligible(rb) &&
+				switch_rtp_media_plane_export(ra, &ia) == SWITCH_STATUS_SUCCESS &&
+				switch_rtp_media_plane_export(rb, &ib) == SWITCH_STATUS_SUCCESS &&
+				switch_media_plane_add_pair(&ia, &ib, mp->token, &mp->lane_pair) == SWITCH_STATUS_SUCCESS) {
+				mp->state = 2;
+				enter_fast = 1;
+			} else {
+				mp->state = 4;
+			}
+		} else {
+			mp->state = 4;
+		}
+		switch_thread_cond_broadcast(mp->cond);
+		switch_mutex_unlock(mp->mutex);
+	}
+	return enter_fast;
+}
+
+static void mp_bridge_fast_wait(switch_core_session_t *sa, switch_core_session_t *sb,
+								switch_channel_t *ca, switch_channel_t *cb,
+								switch_ivr_bridge_data_t *data, mp_bridge_pair_t *mp, int originator)
+{
+	if (originator) {
+		mp_bridge_register_fast(mp, ca, cb);
+		switch_mutex_lock(mp->mutex);
+		while (mp->state == 2 && !mp->done && !mp->signaled) {
+			if (data->clean_exit || mp_bridge_should_end(ca, cb)) {
+				mp->signaled = 1;
+				break;
+			}
+			switch_thread_cond_wait(mp->cond, mp->mutex);
+		}
+		if (mp->state == 2) mp->state = 3;
+		switch_mutex_unlock(mp->mutex);
+		if (mp->lane_pair) {
+			switch_media_plane_remove_pair(mp->lane_pair);
+			mp->lane_pair = NULL;
+		}
+		switch_mutex_lock(mp->mutex);
+		mp->state = 4;
+		mp->done = 1;
+		switch_thread_cond_broadcast(mp->cond);
+		switch_mutex_unlock(mp->mutex);
+		mp_bridge_unregister_fast(mp);
+	} else {
+		switch_mutex_lock(mp->mutex);
+		while (!mp->done) {
+			switch_thread_cond_wait(mp->cond, mp->mutex);
+		}
+		switch_mutex_unlock(mp->mutex);
+	}
+	(void) sa; (void) sb;
+}
 static void *audio_bridge_thread(switch_thread_t *thread, void *obj)
 {
 	switch_ivr_bridge_data_t *data = obj;
@@ -382,6 +607,7 @@ static void *audio_bridge_thread(switch_thread_t *thread, void *obj)
 	const char *banner_file = NULL;
 	int played_banner = 0, banner_counter = 0;
 	int pass_val = 0, last_pass_val = 0;
+	mp_bridge_pair_t *mp = data->mp_pair;
 
 #ifdef SWITCH_VIDEO_IN_THREADS
 	struct vid_helper vh = { 0 };
@@ -794,6 +1020,14 @@ static void *audio_bridge_thread(switch_thread_t *thread, void *obj)
 			continue;
 		}
 
+		if (mp && !mp->done && mp_bridge_handshake(session_a, session_b, chan_a, chan_b, mp, originator, read_frame_count)) {
+			mp_bridge_fast_wait(session_a, session_b, chan_a, chan_b, data, mp, originator);
+			if (!switch_channel_ready(chan_a) || switch_channel_down_nosig(chan_b) ||
+				data->clean_exit || switch_channel_test_flag(chan_a, CF_TRANSFER) ||
+				switch_channel_test_flag(chan_b, CF_TRANSFER)) {
+				goto end_of_bridge_loop;
+			}
+		}
 
 		/* read audio from 1 channel and write it to the other */
 		status = switch_core_session_read_frame(session_a, &read_frame, SWITCH_IO_FLAG_NONE, stream_id);
@@ -1660,6 +1894,16 @@ SWITCH_DECLARE(switch_status_t) switch_ivr_multi_threaded_bridge(switch_core_ses
 	a_leg->session_data = session_data;
 	a_leg->clean_exit = 0;
 	a_leg->other_leg_data = b_leg;
+	{
+		switch_memory_pool_t *mp_pool = switch_core_session_get_pool(session);
+		mp_bridge_pair_t *mp_pair = switch_core_session_alloc(session, sizeof(*mp_pair));
+		memset(mp_pair, 0, sizeof(*mp_pair));
+		mp_pair->token = (uint32_t) ((uintptr_t) a_leg ^ ((uintptr_t) b_leg << 1));
+		switch_mutex_init(&mp_pair->mutex, SWITCH_MUTEX_NESTED, mp_pool);
+		switch_thread_cond_create(&mp_pair->cond, mp_pool);
+		a_leg->mp_pair = mp_pair;
+		b_leg->mp_pair = mp_pair;
+	}
 
 	switch_channel_add_state_handler(peer_channel, &audio_bridge_peer_state_handlers);
 

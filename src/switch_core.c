@@ -44,6 +44,7 @@
 #include "private/switch_apr_pvt.h"
 #include "private/switch_core_pvt.h"
 #include "private/switch_rtp_pump.h"
+#include "switch_media_plane.h"
 #include "private/switch_rtp_pvt.h"
 #include <switch_curl.h>
 #include <switch_msrp.h>
@@ -102,6 +103,8 @@ typedef enum {
 
 static int rtp_pump_threads = 0;
 static int rtp_pump_slots = 16;
+static int media_plane_mode = 0; /* 0=off, 1=proxy, 2=auto */
+static switch_media_plane_config_t media_plane_cfg;
 static rtp_pump_mode_t rtp_pump_mode = RTP_PUMP_MODE_OFF;
 static rtp_pump_tx_t rtp_pump_tx = RTP_PUMP_TX_OFF;
 
@@ -1990,6 +1993,7 @@ SWITCH_DECLARE(switch_status_t) switch_core_init(switch_core_flag_t flags, switc
 
 	if (flags & SCF_MINIMAL) return SWITCH_STATUS_SUCCESS;
 
+	switch_media_plane_config_init(&media_plane_cfg);
 	switch_load_core_config("switch.conf");
 
 	switch_core_state_machine_init(runtime.memory_pool);
@@ -2016,6 +2020,21 @@ SWITCH_DECLARE(switch_status_t) switch_core_init(switch_core_flag_t flags, switc
 	if (rtp_pump_tx != RTP_PUMP_TX_OFF && rtp_pump_threads <= 0) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
 						  "rtp-pump-tx has no effect without rtp-pump-threads > 0\n");
+	}
+
+	media_plane_cfg.enabled = media_plane_mode != 0;
+	if (media_plane_mode != 0) {
+		if (rtp_pump_threads > 0) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+							  "rtp-dataplane is disabled because rtp-pump-threads > 0; legacy path retained\n");
+			media_plane_cfg.enabled = 0;
+		} else if (switch_media_plane_start(&media_plane_cfg) != SWITCH_STATUS_SUCCESS) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+							  "rtp-dataplane failed to start; using legacy path\n");
+		} else {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO, "rtp-dataplane=%s started (lanes=%d)\n",
+							  media_plane_mode == 1 ? "proxy" : "auto", media_plane_cfg.threads);
+		}
 	}
 
 	runtime.running = 1;
@@ -2376,6 +2395,38 @@ static void switch_load_core_config(const char *file)
 					} else {
 						rtp_pump_tx = RTP_PUMP_TX_OFF;
 					}
+				} else if (!strcasecmp(var, "rtp-dataplane") && !zstr(val)) {
+					if (!strcasecmp(val, "proxy")) media_plane_mode = 1;
+					else if (!strcasecmp(val, "auto")) media_plane_mode = 2;
+					else media_plane_mode = 0;
+				} else if (!strcasecmp(var, "rtp-dataplane-threads") && !zstr(val)) {
+					media_plane_cfg.threads = !strcasecmp(val, "auto") ? 1 : atoi(val);
+				} else if (!strcasecmp(var, "rtp-dataplane-max-legs-per-lane") && !zstr(val)) {
+					media_plane_cfg.max_legs_per_lane = atoi(val);
+				} else if (!strcasecmp(var, "rtp-dataplane-max-fds-per-lane") && !zstr(val)) {
+					media_plane_cfg.max_fds_per_lane = atoi(val);
+				} else if (!strcasecmp(var, "rtp-dataplane-batch") && !zstr(val)) {
+					media_plane_cfg.batch = atoi(val);
+				} else if (!strcasecmp(var, "rtp-dataplane-max-events") && !zstr(val)) {
+					media_plane_cfg.max_events = atoi(val);
+				} else if (!strcasecmp(var, "rtp-dataplane-control-timeout-ms") && !zstr(val)) {
+					media_plane_cfg.control_timeout_ms = atoi(val);
+				} else if (!strcasecmp(var, "rtp-dataplane-heartbeat-ms") && !zstr(val)) {
+					media_plane_cfg.heartbeat_ms = atoi(val);
+				} else if (!strcasecmp(var, "rtp-dataplane-fault-timeout-ms") && !zstr(val)) {
+					media_plane_cfg.fault_timeout_ms = atoi(val);
+				} else if (!strcasecmp(var, "rtp-dataplane-coordinator-tick-ms") && !zstr(val)) {
+					media_plane_cfg.coordinator_tick_ms = atoi(val);
+				} else if (!strcasecmp(var, "rtp-dataplane-key-ring") && !zstr(val)) {
+					media_plane_cfg.key_ring = atoi(val);
+				} else if (!strcasecmp(var, "rtp-dataplane-normal-ring") && !zstr(val)) {
+					media_plane_cfg.normal_ring = atoi(val);
+				} else if (!strcasecmp(var, "rtp-dataplane-rtcp-ring") && !zstr(val)) {
+					media_plane_cfg.rtcp_ring_cap = atoi(val);
+				} else if (!strcasecmp(var, "rtp-dataplane-backend") && !zstr(val)) {
+					media_plane_cfg.backend = (!strcasecmp(val, "io_uring") || !strcasecmp(val, "uring")) ? 1 : 0;
+				} else if (!strcasecmp(var, "rtp-dataplane-control-check-packets") && !zstr(val)) {
+					media_plane_cfg.control_check_packets = atoi(val);
 				} else if (!strcasecmp(var, "rtp-port-usage-robustness") && switch_true(val)) {
 					runtime.port_alloc_flags |= SPF_ROBUST_UDP;
 				} else if (!strcasecmp(var, "core-db-name") && !zstr(val)) {
@@ -3125,6 +3176,7 @@ SWITCH_DECLARE(switch_status_t) switch_core_destroy(void)
 	switch_log_shutdown();
 
 	switch_core_session_uninit();
+	switch_media_plane_stop();
 	/* Stop the pump after session threads are gone; its storage is kept for
 	 * process lifetime so a late caller cannot touch freed memory. */
 	switch_rtp_pump_global_shutdown();

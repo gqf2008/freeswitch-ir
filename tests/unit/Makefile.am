@@ -13,6 +13,9 @@ noinst_PROGRAMS += switch_timer
 noinst_PROGRAMS += switch_rtp_ice
 noinst_PROGRAMS += switch_rtp_reinvite
 noinst_PROGRAMS += switch_rtp_rtcp_adjust
+noinst_PROGRAMS += switch_media_plane_core
+switch_media_plane_core_SOURCES = smp_core_test.c
+switch_media_plane_core_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/src/include -I$(top_srcdir)
 switch_rtp_pump_SOURCES = switch_rtp_pump.c $(top_srcdir)/src/switch_rtp_pump.c
 switch_rtp_pump_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/libs/apr/include -I$(top_srcdir)/libs/apr/include/arch/unix -I$(top_srcdir)/libs/libteletone/src -I$(top_srcdir)/libs/spandsp/src -I$(top_srcdir)
 

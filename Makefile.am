@@ -319,6 +319,7 @@ library_include_HEADERS = \
 	src/include/switch_types.h \
 	src/include/switch_utils.h \
 	src/include/switch_rtp.h \
+	src/include/switch_media_plane.h \
 	src/include/switch_jitterbuffer.h \
 	src/include/switch_estimators.h \
 	src/include/switch_rtcp_frame.h \
@@ -390,6 +391,7 @@ libfreeswitch_la_SOURCES = \
 	src/switch_regex.c \
 	src/switch_rtp.c \
 	src/switch_rtp_pump.c \
+	src/switch_media_plane.c \
 	src/switch_jitterbuffer.c \
 	src/switch_estimators.c \
 	src/switch_image.c \

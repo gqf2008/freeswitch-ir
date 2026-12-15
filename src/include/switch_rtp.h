@@ -599,6 +599,29 @@ SWITCH_DECLARE(void) switch_rtp_video_refresh(switch_rtp_t *rtp_session);
 SWITCH_DECLARE(void) switch_rtp_video_loss(switch_rtp_t *rtp_session);
 
 SWITCH_DECLARE(switch_core_session_t*) switch_rtp_get_core_session(switch_rtp_t *rtp_session);
+
+typedef struct switch_rtp_media_plane_info {
+	int fd;
+	int rtcp_fd;
+	unsigned char peer_addr[128];
+	int peer_addr_len;
+	unsigned char rtcp_peer_addr[128];
+	int rtcp_peer_addr_len;
+	uint32_t ssrc;
+	uint32_t seq;
+	uint32_t last_write_ts;
+	uint8_t payload_type;
+	uint16_t frame_len;
+	uint32_t media_timeout;
+	int max_missed_packets;
+	int max_missed_explicit;
+	int rtcp_enabled;
+	int auto_adj_confirmed;
+} switch_rtp_media_plane_info_t;
+
+SWITCH_DECLARE(void) switch_rtp_set_max_missed_explicit(switch_rtp_t *rtp_session, switch_bool_t explicit_flag);
+SWITCH_DECLARE(switch_bool_t) switch_rtp_media_plane_eligible(switch_rtp_t *rtp_session);
+SWITCH_DECLARE(switch_status_t) switch_rtp_media_plane_export(switch_rtp_t *rtp_session, switch_rtp_media_plane_info_t *info);
 /*!
   \}
 */
