@@ -73,15 +73,23 @@ typedef struct mod_smpp_gateway_s {
 	switch_threadattr_t *thd_attr;
 	switch_mutex_t *conn_mutex;
 	/* Opt-in Linux io_uring for self-managed connect/send/recv; enabled by
-	 * gateway param "io-uring" or FS_SMPP_IO_URING (the environment variable,
-	 * when set and non-empty, overrides the XML param and can disable it).
+	 * gateway param "io-uring" or FS_SMPP_IO_URING. Toggle parsing is strict:
+	 * only 1/true/yes/on and 0/false/no/off (case-insensitive) are accepted;
+	 * other values are logged and ignored. XML sets the base value (default
+	 * off); a valid non-empty environment value overrides XML, while an
+	 * invalid or empty environment value leaves the XML value unchanged.
 	 * The traditional blocking socket path remains the default fallback.
-	 * running/io_uring/thread_running are accessed via atomic helpers. */
+	 * io_quarantined is sticky after an abandoned/leaked ring so traditional
+	 * I/O is never mixed with kernel-owned requests on the same socket.
+	 * running/io_uring/thread_running/io_quarantined are accessed atomically. */
 	int io_uring;
 	struct mod_smpp_uring *recv_ring;
 	struct mod_smpp_uring *send_ring;
 	switch_mutex_t *io_mutex;
 	switch_mutex_t *send_mutex;
+	switch_thread_cond_t *io_cond;
+	int active_io;
+	int io_quarantined;
 	int thread_running;
 	switch_memory_pool_t *pool;
 } mod_smpp_gateway_t;
@@ -94,6 +102,7 @@ typedef struct mod_smpp_message_s {
 #define MOD_SMPP_TRANS_RESP "mod_smpp::bind_transceiver_resp"
 
 /* mod_smpp_gateway.c */
+int mod_smpp_parse_io_uring_toggle(const char *value, int *enabled);
 switch_status_t mod_smpp_gateway_authenticate(mod_smpp_gateway_t *gateway);
 switch_status_t mod_smpp_gateway_connect(mod_smpp_gateway_t *gateway);
 switch_status_t mod_smpp_gateway_create(mod_smpp_gateway_t **gw, char *name, char *host, int port, int debug, char *system_id,

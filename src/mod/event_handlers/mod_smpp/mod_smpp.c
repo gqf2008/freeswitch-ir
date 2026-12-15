@@ -189,7 +189,15 @@ switch_status_t mod_smpp_do_config()
 					} else if ( ! strncmp(var, "system_type", 11) ) {
 						system_type = (char *) switch_xml_attr_soft(param, "value");
 					} else if ( ! strcasecmp(var, "io-uring") ) {
-						io_uring = switch_true(switch_xml_attr_soft(param, "value")) ? 1 : 0;
+						char *val = (char *) switch_xml_attr_soft(param, "value");
+						int enabled = 0;
+						if (mod_smpp_parse_io_uring_toggle(val, &enabled)) {
+							io_uring = enabled;
+						} else {
+							switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+									"smpp: invalid io-uring value '%s' for gateway[%s]; keeping current/default setting\n",
+									switch_str_nil(val), switch_str_nil(name));
+						}
 					}
 				}
 			}

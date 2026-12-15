@@ -68,6 +68,25 @@ typedef int credis_socket_t;
 #define CR_URING_USE_UAPI 1
 #endif
 #endif
+
+/* Older/minimal libc syscall lists may not know the io_uring syscall
+ * numbers; fill them in only for architectures where the UAPI numbers are
+ * stable and leave other architectures to compile io_uring out safely. */
+#if !defined(__NR_io_uring_setup) || !defined(__NR_io_uring_enter)
+# if defined(__x86_64__) || defined(__i386__) || defined(__aarch64__) || \
+     defined(__powerpc__) || defined(__powerpc64__) || defined(__s390x__) || \
+     defined(__riscv) || defined(__loongarch__)
+#  ifndef __NR_io_uring_setup
+#   define __NR_io_uring_setup 425
+#  endif
+#  ifndef __NR_io_uring_enter
+#   define __NR_io_uring_enter 426
+#  endif
+# endif
+#endif
+#if defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
+#define CR_URING_AVAILABLE 1
+#endif
 #endif
 
 #include "credis.h"
@@ -148,12 +167,7 @@ typedef int credis_socket_t;
 static int cr_receivedata(int fd, unsigned int msecs, char *buf, int size);
 static int cr_senddata(int fd, unsigned int msecs, char *buf, int size);
 
-#ifndef __NR_io_uring_setup
-#define __NR_io_uring_setup 425
-#endif
-#ifndef __NR_io_uring_enter
-#define __NR_io_uring_enter 426
-#endif
+#if defined(CR_URING_AVAILABLE)
 
 #ifdef CR_URING_USE_UAPI
 typedef struct io_uring_sqe cr_uring_sqe_t;
@@ -1226,6 +1240,7 @@ static int cr_uring_send(cr_io_uring *u, int fd, unsigned int msecs,
   return sent;
 }
 
+#endif /* CR_URING_AVAILABLE */
 #endif /* __linux__ */
 
 typedef struct _cr_buffer {
@@ -1257,7 +1272,7 @@ typedef struct _cr_redis {
   cr_buffer buf;
   cr_reply reply;
   int error;
-#if defined(__linux__)
+#if defined(CR_URING_AVAILABLE)
   cr_io_uring uring;
 #endif
 } cr_redis;
@@ -1465,7 +1480,7 @@ static int cr_readln(REDIS rhnd, int start, char **line, int *idx)
   char *nl;
   int rc, len, avail, more;
 
-#if defined(__linux__)
+#if defined(CR_URING_AVAILABLE)
   if (rhnd->uring.poisoned)
     return -1;
 #endif
@@ -1485,7 +1500,7 @@ static int cr_readln(REDIS rhnd, int start, char **line, int *idx)
       avail = buf->size - buf->len;
     }
 
-#if defined(__linux__)
+#if defined(CR_URING_AVAILABLE)
     if (rhnd->uring.active)
       rc = cr_uring_recv(&rhnd->uring, rhnd->fd, rhnd->timeout,
                          buf->data + buf->len, avail);
@@ -1656,7 +1671,7 @@ REDIS cr_new(void)
 
   if ((rhnd = calloc(sizeof(cr_redis), 1)) == NULL)
     return NULL;
-#if defined(__linux__)
+#if defined(CR_URING_AVAILABLE)
   rhnd->uring.ring_fd = -1;
 #endif
   if ((rhnd->ip = malloc(32)) == NULL ||
@@ -1681,12 +1696,12 @@ static int cr_sendandreceive(REDIS rhnd, char recvtype)
 
   DEBUG("Sending message: len=%d, data=%s", rhnd->buf.len, rhnd->buf.data);
 
-#if defined(__linux__)
+#if defined(CR_URING_AVAILABLE)
   if (rhnd->uring.poisoned)
     return CREDIS_ERR_SEND;
 #endif
 
-#if defined(__linux__)
+#if defined(CR_URING_AVAILABLE)
   if (rhnd->uring.active)
     rc = cr_uring_send(&rhnd->uring, rhnd->fd, rhnd->timeout,
                        rhnd->buf.data, rhnd->buf.len);
@@ -1712,7 +1727,7 @@ static int cr_sendfandreceive(REDIS rhnd, char recvtype, const char *format, ...
   va_list ap;
   cr_buffer *buf = &(rhnd->buf);
 
-#if defined(__linux__)
+#if defined(CR_URING_AVAILABLE)
   if (rhnd->uring.poisoned)
     return CREDIS_ERR_SEND;
 #endif
@@ -1741,7 +1756,7 @@ static int cr_sendfandreceive(REDIS rhnd, char recvtype, const char *format, ...
 
 void credis_close(REDIS rhnd)
 {
-#if defined(__linux__)
+#if defined(CR_URING_AVAILABLE)
   if (cr_uring_destroy(&rhnd->uring) != 0) {
     /* A pending kernel request may still reference the socket, the handle
      * buffer or the ring mappings.  Intentionally leak the entire handle
@@ -1812,7 +1827,7 @@ REDIS credis_connect(const char *host, int port, int timeout)
   rhnd->fd = fd;
   rhnd->timeout = timeout;
 
-#if defined(__linux__)
+#if defined(CR_URING_AVAILABLE)
   if (cr_uring_env_enabled() && !cr_uring_globally_disabled) {
     if (cr_uring_init(&rhnd->uring) != 0) {
       DEBUG("io_uring unavailable (%s), using select fallback", strerror(errno));
@@ -1877,7 +1892,7 @@ int cr_multikeybulkcommand(REDIS rhnd, const char *cmd, int keyc,
   cr_buffer *buf = &(rhnd->buf);
   int rc;
 
-#if defined(__linux__)
+#if defined(CR_URING_AVAILABLE)
   if (rhnd->uring.poisoned)
     return CREDIS_ERR_SEND;
 #endif
@@ -1901,7 +1916,7 @@ int cr_multikeystorecommand(REDIS rhnd, const char *cmd, const char *destkey,
   cr_buffer *buf = &(rhnd->buf);
   int rc;
 
-#if defined(__linux__)
+#if defined(CR_URING_AVAILABLE)
   if (rhnd->uring.poisoned)
     return CREDIS_ERR_SEND;
 #endif

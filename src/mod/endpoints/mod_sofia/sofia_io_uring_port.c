@@ -26,7 +26,6 @@
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
-#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,8 +41,29 @@
 #include <sofia-sip/su_wait.h>
 #include <sofia-sip/su_types.h>
 
+#ifndef IORING_ENTER_GETEVENTS
+#define IORING_ENTER_GETEVENTS (1U << 0)
+#endif
 #ifndef IORING_ENTER_EXT_ARG
 #define IORING_ENTER_EXT_ARG (1U << 3)
+#endif
+#ifndef IORING_FEAT_SINGLE_MMAP
+#define IORING_FEAT_SINGLE_MMAP (1U << 0)
+#endif
+#ifndef IORING_OFF_SQ_RING
+#define IORING_OFF_SQ_RING 0ULL
+#endif
+#ifndef IORING_OFF_CQ_RING
+#define IORING_OFF_CQ_RING 0x8000000ULL
+#endif
+#ifndef IORING_OFF_SQES
+#define IORING_OFF_SQES 0x10000000ULL
+#endif
+#ifndef IORING_OP_POLL_ADD
+#define IORING_OP_POLL_ADD 6
+#endif
+#ifndef IORING_OP_ASYNC_CANCEL
+#define IORING_OP_ASYNC_CANCEL 14
 #endif
 
 /* ---- sofia-sip 1.13.x internal port ABI (layout compatibility) ---- */
@@ -264,10 +284,10 @@ static int swu_ring_init(struct swu_ring *r)
 	r->cq_tail = (unsigned *) ((char *) r->cq_ring + p.cq_off.tail);
 	r->cq_mask = (unsigned *) ((char *) r->cq_ring + p.cq_off.ring_mask);
 	r->cqes = (struct io_uring_cqe *) ((char *) r->cq_ring + p.cq_off.cqes);
-	atomic_store_explicit((_Atomic unsigned *) r->sq_head, 0, memory_order_relaxed);
-	atomic_store_explicit((_Atomic unsigned *) r->sq_tail, 0, memory_order_relaxed);
-	atomic_store_explicit((_Atomic unsigned *) r->cq_head, 0, memory_order_relaxed);
-	atomic_store_explicit((_Atomic unsigned *) r->cq_tail, 0, memory_order_relaxed);
+	__atomic_store_n(r->sq_head, 0, __ATOMIC_RELAXED);
+	__atomic_store_n(r->sq_tail, 0, __ATOMIC_RELAXED);
+	__atomic_store_n(r->cq_head, 0, __ATOMIC_RELAXED);
+	__atomic_store_n(r->cq_tail, 0, __ATOMIC_RELAXED);
 	return 0;
 fail:
 	if (r->sqes_mem && r->sqes_mem != MAP_FAILED) munmap(r->sqes_mem, r->sqes_mem_sz);
@@ -295,9 +315,9 @@ static int swu_ring_submit(struct swu_ring *r)
 	long ret;
 	if (!r || r->queued == 0) return 0;
 	to_submit = r->queued;
-	atomic_store_explicit((_Atomic unsigned *) r->sq_tail, r->sq_tail_local, memory_order_release);
+	__atomic_store_n(r->sq_tail, r->sq_tail_local, __ATOMIC_RELEASE);
 	ret = syscall(__NR_io_uring_enter, r->fd, to_submit, 0, 0, NULL, 0);
-	sqh = atomic_load_explicit((_Atomic unsigned *) r->sq_head, memory_order_acquire);
+	sqh = __atomic_load_n(r->sq_head, __ATOMIC_ACQUIRE);
 	if (r->sq_tail_local >= sqh && r->sq_tail_local - sqh <= r->entries) {
 		r->queued = r->sq_tail_local - sqh;
 	}
@@ -308,10 +328,10 @@ static struct io_uring_sqe *swu_ring_get_sqe(struct swu_ring *r)
 {
 	unsigned tail, head, idx;
 	if (!r || r->fd < 0) return NULL;
-	head = atomic_load_explicit((_Atomic unsigned *) r->sq_head, memory_order_acquire);
+	head = __atomic_load_n(r->sq_head, __ATOMIC_ACQUIRE);
 	if (r->sq_tail_local - head >= r->entries) {
 		if (swu_ring_submit(r) != 0) return NULL;
-		head = atomic_load_explicit((_Atomic unsigned *) r->sq_head, memory_order_acquire);
+		head = __atomic_load_n(r->sq_head, __ATOMIC_ACQUIRE);
 		if (r->sq_tail_local - head >= r->entries) return NULL;
 	}
 	tail = r->sq_tail_local;
@@ -321,6 +341,19 @@ static struct io_uring_sqe *swu_ring_get_sqe(struct swu_ring *r)
 	r->queued++;
 	memset(&r->sqes[idx], 0, sizeof(r->sqes[idx]));
 	return &r->sqes[idx];
+}
+
+/* The flags union member is aliased by rw_flags across kernel header
+ * versions; avoid relying on newer names such as poll32_events. */
+static void swu_uring_sqe_flags32(struct io_uring_sqe *sqe, uint32_t flags)
+{
+	sqe->rw_flags = (int32_t) flags;
+}
+
+static void swu_uring_sqe_zero_off_flags(struct io_uring_sqe *sqe)
+{
+	sqe->off = 0;
+	swu_uring_sqe_flags32(sqe, 0);
 }
 
 static void swu_reg_cancel(swu_port_t *self, struct swu_reg *ser)
@@ -334,6 +367,7 @@ static void swu_reg_cancel(swu_port_t *self, struct swu_reg *ser)
 			sqe->fd = -1;
 			sqe->addr = ser->poll_ud;
 			sqe->user_data = SWU_CANCEL_UD;
+			swu_uring_sqe_zero_off_flags(sqe);
 		}
 	}
 	ser->poll_armed = 0;
@@ -350,7 +384,7 @@ static int swu_reg_arm(swu_port_t *self, struct swu_reg *ser)
 	ud = ((uint64_t) (++self->poll_gen) << 32) | (uint32_t) ser->id;
 	sqe->opcode = IORING_OP_POLL_ADD;
 	sqe->fd = ser->wait[0].fd;
-	sqe->poll32_events = (uint32_t) (ser->wait[0].events & (POLLIN | POLLOUT | POLLPRI | POLLERR | POLLHUP));
+	swu_uring_sqe_flags32(sqe, (uint32_t) (ser->wait[0].events & (POLLIN | POLLOUT | POLLPRI | POLLERR | POLLHUP)));
 	sqe->user_data = ud;
 	ser->poll_ud = ud;
 	ser->poll_armed = 1;
@@ -524,7 +558,7 @@ static int swu_port_wait_events(su_port_t *base, su_duration_t tout)
 	struct swu_getevents_arg arg;
 	if (!self || self->ring.fd < 0) return -1;
 	if (submit_n) {
-		atomic_store_explicit((_Atomic unsigned *) self->ring.sq_tail, self->ring.sq_tail_local, memory_order_release);
+		__atomic_store_n(self->ring.sq_tail, self->ring.sq_tail_local, __ATOMIC_RELEASE);
 	}
 	memset(&ts, 0, sizeof(ts));
 	memset(&arg, 0, sizeof(arg));
@@ -546,7 +580,7 @@ static int swu_port_wait_events(su_port_t *base, su_duration_t tout)
 			ret = syscall(__NR_io_uring_enter, self->ring.fd, submit_n, min_complete, flags, NULL, 0);
 		}
 	}
-	sqh = atomic_load_explicit((_Atomic unsigned *) self->ring.sq_head, memory_order_acquire);
+	sqh = __atomic_load_n(self->ring.sq_head, __ATOMIC_ACQUIRE);
 	if (self->ring.sq_tail_local >= sqh && self->ring.sq_tail_local - sqh <= self->ring.entries) {
 		self->ring.queued = self->ring.sq_tail_local - sqh;
 	}
@@ -554,8 +588,8 @@ static int swu_port_wait_events(su_port_t *base, su_duration_t tout)
 		if (errno == ETIME || errno == EINTR) return 0;
 		return -1;
 	}
-	head = atomic_load_explicit((_Atomic unsigned *) self->ring.cq_head, memory_order_acquire);
-	tail = atomic_load_explicit((_Atomic unsigned *) self->ring.cq_tail, memory_order_acquire);
+	head = __atomic_load_n(self->ring.cq_head, __ATOMIC_ACQUIRE);
+	tail = __atomic_load_n(self->ring.cq_tail, __ATOMIC_ACQUIRE);
 	while (head != tail && processed < (self->multishot ? 64u : 1u)) {
 		struct io_uring_cqe *cqe = &self->ring.cqes[head & *self->ring.cq_mask];
 		uint64_t ud = cqe->user_data;
@@ -582,7 +616,7 @@ static int swu_port_wait_events(su_port_t *base, su_duration_t tout)
 		if (ser->cb && ser->poll_ud == 0) swu_reg_arm(self, ser);
 		if (version != self->registers) break;
 	}
-	atomic_store_explicit((_Atomic unsigned *) self->ring.cq_head, head, memory_order_release);
+	__atomic_store_n(self->ring.cq_head, head, __ATOMIC_RELEASE);
 	if (self->ring.queued) swu_ring_submit(&self->ring);
 	return (int) processed;
 }
@@ -666,14 +700,42 @@ int swu_clone_start(su_root_t *parent, su_clone_r return_clone,
 	return su_pthreaded_port_start(swu_port_create, parent, return_clone, magic, init, deinit);
 }
 
+/* Strict io_uring toggle parser: only 1/true/yes/on and 0/false/no/off are
+ * recognised (case-insensitive). Returns 1 when value is a valid token. */
+static int swu_parse_io_uring_toggle(const char *value, int *enabled)
+{
+	if (!value || !*value || !enabled) {
+		return 0;
+	}
+	if (!strcasecmp(value, "1") || !strcasecmp(value, "true") ||
+		!strcasecmp(value, "yes") || !strcasecmp(value, "on")) {
+		*enabled = 1;
+		return 1;
+	}
+	if (!strcasecmp(value, "0") || !strcasecmp(value, "false") ||
+		!strcasecmp(value, "no") || !strcasecmp(value, "off")) {
+		*enabled = 0;
+		return 1;
+	}
+	return 0;
+}
+
 SWITCH_DECLARE(void) switch_sofia_io_uring_port_install(void)
 {
 	static int installed = 0;
 	const char *env;
 	if (installed) return;
 	env = getenv("FS_SIP_IO_URING");
-	if (env && (!strcmp(env, "0") || !strcasecmp(env, "false") || !strcasecmp(env, "off"))) {
-		return;
+	if (env && *env) {
+		int enabled = 0;
+		if (swu_parse_io_uring_toggle(env, &enabled)) {
+			if (!enabled) {
+				return;
+			}
+		} else {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "sofia: invalid FS_SIP_IO_URING value \"%s\"; keeping default su_port selection\n", env);
+		}
 	}
 	su_port_prefer(swu_port_create, swu_clone_start);
 	installed = 1;

@@ -45,16 +45,48 @@ switch_endpoint_interface_t *skinny_endpoint_interface;
 
 skinny_globals_t skinny_globals;
 
+/* Strict io-uring toggle parser shared by XML and environment settings.
+ * Returns 1 if value is a recognised true/false token, 0 otherwise. */
+static int skinny_parse_io_uring_toggle(const char *value, int *enabled)
+{
+	if (!value || !*value || !enabled) {
+		return 0;
+	}
+	if (!strcasecmp(value, "1") || !strcasecmp(value, "true") ||
+		!strcasecmp(value, "yes") || !strcasecmp(value, "on")) {
+		*enabled = 1;
+		return 1;
+	}
+	if (!strcasecmp(value, "0") || !strcasecmp(value, "false") ||
+		!strcasecmp(value, "no") || !strcasecmp(value, "off")) {
+		*enabled = 0;
+		return 1;
+	}
+	return 0;
+}
+
+static int skinny_listener_io_quarantined(listener_t *listener)
+{
+	return listener && __atomic_load_n(&listener->io_quarantined, __ATOMIC_ACQUIRE) != 0;
+}
+
+static int skinny_profile_accept_quarantined(skinny_profile_t *profile)
+{
+	return profile && __atomic_load_n(&profile->io_accept_quarantined, __ATOMIC_ACQUIRE) != 0;
+}
+
 /*****************************************************************************/
 /* OPTIONAL io_uring SOCKET IO (Linux, opt-in)                               */
 /*****************************************************************************/
 /*
  * mod_skinny keeps its per-connection blocking-thread model.  When enabled
  * with the profile parameter "io-uring" or the FS_SKINNY_IO_URING
- * environment variable (when set and non-empty, the environment variable
- * overrides the XML parameter and can disable it).  Self-managed TCP
- * accept/read/write operations are submitted through raw io_uring syscalls
- * from the same threads that previously blocked in accept()/read()/write().
+ * environment variable, self-managed TCP accept/read/write operations are
+ * submitted through raw io_uring syscalls from the same threads that
+ * previously blocked in accept()/read()/write().  Toggle parsing is strict
+ * (1/true/yes/on and 0/false/no/off, case-insensitive); XML sets the base
+ * value (default off), a valid non-empty environment value overrides XML, and
+ * an invalid or empty environment value leaves the XML value unchanged.
  *
  * Design / ownership rules:
  *  - Each blocking worker owns its ring (one accept ring for the profile
@@ -68,14 +100,19 @@ skinny_globals_t skinny_globals;
  *    the ring, not the caller's stack.  wait_op() reaps the operation and any
  *    timeout/cancel requests before returning.  On timeout it submits
  *    IORING_OP_ASYNC_CANCEL, retries transient cancel results, and waits for
- *    the target's CQE.  If cancel is unsupported (EINVAL/ENOSYS/EOPNOTSUPP)
- *    or the ring fails while a request is still pending, the ring and its
- *    kernel-referenced allocations are abandoned/leaked intentionally rather
- *    than freed under a pending kernel request.
+ *    the target's CQE.  If cancel is unsupported
+ *    (EINVAL/ENOSYS/EOPNOTSUPP/EPERM/EACCES) or the ring fails while a request
+ *    is still pending, the ring and its kernel-referenced allocations are
+ *    abandoned/leaked intentionally rather than freed under a pending kernel
+ *    request.
  *  - Socket fd lookup and request submission happen under profile->sock_mutex
  *    (the same lock close_socket() uses), so the fd cannot be closed and
  *    reused between lookup and submission.  Waiting happens outside the lock
  *    so shutdown() can wake a pending request.
+ *  - An abandoned/leaked ring sticky-quarantines the owning listener (or
+ *    profile accept listener): the socket fd is never closed/reused while the
+ *    kernel may still own a request, and traditional recv/send/accept is
+ *    refused on that socket to prevent duplicate or reordered bytes.
  *  - EINTR/EAGAIN are retried; partial writes are advanced and retried;
  *    connection EOF (0 bytes) maps to SWITCH_STATUS_FALSE; timeouts return
  *    SWITCH_STATUS_TIMEOUT.
@@ -84,9 +121,10 @@ skinny_globals_t skinny_globals;
  *    must be defined.  The required opcodes (including ASYNC_CANCEL) are
  *    verified at ring creation via IORING_REGISTER_PROBE.  If the header or
  *    syscall numbers are missing, setup/probe fails, or an opcode is rejected
- *    (EINVAL/ENOSYS/EOPNOTSUPP), io_uring is disabled and the listener falls
- *    back to the original APR/switch_socket path.  The traditional path is
- *    also the default when the toggle is off or on non-Linux builds.
+ *    (EINVAL/ENOSYS/EOPNOTSUPP/EPERM/EACCES), io_uring is disabled and the
+ *    listener falls back to the original APR/switch_socket path.  The
+ *    traditional path is also the default when the toggle is off or on
+ *    non-Linux builds.
  */
 #if defined(__linux__) && defined(__has_include)
 # if __has_include(<linux/io_uring.h>) && __has_include(<sys/syscall.h>)
@@ -150,6 +188,62 @@ skinny_globals_t skinny_globals;
 #define SKINNY_URING_ENTRIES 64
 #define SKINNY_URING_PROBE_OPS 64
 
+/* Sticky per-listener quarantine: once a ring is abandoned/leaked the kernel
+ * may still own a request on this fd, so never mix traditional recv/send with
+ * it and never close/reuse the fd.  shutdown() is not close(); it only wakes
+ * local blocked waits while the socket remains quarantined and open. */
+static void skinny_listener_quarantine(listener_t *listener, const char *reason)
+{
+	int expected = 0;
+
+	if (!listener) {
+		return;
+	}
+	if (!__atomic_compare_exchange_n(&listener->io_quarantined, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+			"skinny: listener[%s:%d @ %s:%d] io_uring state unresolved (%s); quarantining socket and refusing traditional socket IO\n",
+			skinny_undef_str(listener->device_name), listener->device_instance,
+			skinny_undef_str(listener->remote_ip), listener->remote_port,
+			reason ? reason : "fatal ring error");
+	if (listener->profile && listener->profile->sock_mutex) {
+		switch_mutex_lock(listener->profile->sock_mutex);
+		if (listener->sock) {
+			switch_socket_shutdown(listener->sock, SWITCH_SHUTDOWN_READWRITE);
+		}
+		switch_mutex_unlock(listener->profile->sock_mutex);
+	} else if (listener->sock) {
+		switch_socket_shutdown(listener->sock, SWITCH_SHUTDOWN_READWRITE);
+	}
+}
+
+/* Sticky profile-listener quarantine for an abandoned accept ring.  Detach the
+ * listening handle without closing it; the profile thread keeps the temporary
+ * pool (which owns the APR socket cleanup) alive so the fd is not closed or
+ * reused. */
+static void skinny_profile_accept_quarantine(skinny_profile_t *profile, const char *reason)
+{
+	int expected = 0;
+
+	if (!profile) {
+		return;
+	}
+	if (!__atomic_compare_exchange_n(&profile->io_accept_quarantined, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+			"skinny: profile[%s] accept io_uring state unresolved (%s); quarantining listening socket and refusing traditional accept\n",
+			profile->name, reason ? reason : "fatal ring error");
+	if (profile->sock_mutex) {
+		switch_mutex_lock(profile->sock_mutex);
+		profile->sock = NULL;
+		switch_mutex_unlock(profile->sock_mutex);
+	} else {
+		profile->sock = NULL;
+	}
+}
+
 struct skinny_uring_probe_op {
 	uint8_t op;
 	uint8_t resv;
@@ -205,6 +299,14 @@ static int skinny_uring_unsupported;
 static int skinny_uring_is_disabled(void)
 {
 	return __atomic_load_n(&skinny_uring_unsupported, __ATOMIC_ACQUIRE);
+}
+
+/* CQE/error results that mean the kernel rejects the operation rather than a
+ * fatal connection condition; -EPERM/-EACCES commonly come from seccomp or
+ * io_uring_disabled and are treated as unsupported fallback too. */
+static int skinny_uring_errno_unsupported(int err)
+{
+	return err == EINVAL || err == ENOSYS || err == EOPNOTSUPP || err == EPERM || err == EACCES;
 }
 
 static void skinny_uring_disable_available(const char *reason)
@@ -741,8 +843,8 @@ static int skinny_uring_wait_any(struct skinny_io_uring *r)
  * Wait for op_ud.  Optionally arm a relative timeout that cancels the pending
  * operation.  On the normal path both the operation and any timeout/cancel
  * requests are reaped before returning.  If the kernel rejects async cancel
- * (EINVAL/ENOSYS/EOPNOTSUPP) or a fatal ring error occurs while a request is
- * still pending, the ring is abandoned (intentionally leaked) so the kernel
+ * (EINVAL/ENOSYS/EOPNOTSUPP/EPERM/EACCES) or a fatal ring error occurs while a
+ * request is still pending, the ring is abandoned (intentionally leaked) so the kernel
  * never touches freed stage buffers, accept_addr or timeout_ts.
  * Returns 0 on completion (including timeout, flagged via *out_timed_out) or
  * -1 on a fatal ring error.
@@ -788,7 +890,7 @@ static int skinny_uring_wait_op(struct skinny_io_uring *r, uint64_t op_ud, int t
 				timeout_res = res;
 			} else if (cancel_state == 1 && ud == cancel_ud) {
 				cancel_state = 2;
-				if (res == -EINVAL || res == -ENOSYS || res == -EOPNOTSUPP) {
+				if (skinny_uring_errno_unsupported(-res)) {
 					/* Cancel is unsupported.  If the main operation already
 					 * completed, only the timeout request remains pending and
 					 * references r->timeout_ts; leak the ring so it stays valid
@@ -883,7 +985,7 @@ static void skinny_uring_prepare_traditional(listener_t *listener)
 		return;
 	}
 	switch_mutex_lock(listener->profile->sock_mutex);
-	if (listener->sock && !listener->io_traditional_ready) {
+	if (listener->sock && !listener->io_traditional_ready && !skinny_listener_io_quarantined(listener)) {
 		if (listener->profile->non_blocking) {
 			switch_socket_opt_set(listener->sock, SWITCH_SO_NONBLOCK, TRUE);
 		} else {
@@ -903,8 +1005,15 @@ static void skinny_uring_fallback(listener_t *listener, const char *reason)
 	}
 	skinny_uring_disable_available(reason);
 	if (listener->io_ring) {
+		if (listener->io_ring->broken || listener->io_ring->leaked) {
+			skinny_listener_quarantine(listener, "read ring error");
+			return;
+		}
 		skinny_uring_destroy(listener->io_ring);
 		listener->io_ring = NULL;
+	}
+	if (skinny_listener_io_quarantined(listener)) {
+		return;
 	}
 	skinny_uring_prepare_traditional(listener);
 }
@@ -920,7 +1029,7 @@ static switch_status_t skinny_uring_recv(listener_t *listener, char *buf, switch
 	int err;
 
 	*got = 0;
-	if (!ring || ring->broken || !listener->profile) {
+	if (skinny_listener_io_quarantined(listener) || !ring || ring->broken || ring->leaked || !listener->profile) {
 		return SWITCH_STATUS_NOTIMPL;
 	}
 	switch_mutex_lock(listener->profile->sock_mutex);
@@ -936,7 +1045,14 @@ static switch_status_t skinny_uring_recv(listener_t *listener, char *buf, switch
 	}
 	if (skinny_uring_wait_op(ring, op_ud, 200, &res, &timed_out) != 0) {
 		skinny_uring_kill(ring);
+		skinny_listener_quarantine(listener, "read ring failure");
 		skinny_uring_disable_available("read ring failure");
+		return SWITCH_STATUS_FALSE;
+	}
+	if (ring->broken || ring->leaked) {
+		/* Operation completed but timeout/cancel ownership was not drained. */
+		skinny_listener_quarantine(listener, "read ring abandoned");
+		skinny_uring_disable_available("read ring abandoned");
 		return SWITCH_STATUS_FALSE;
 	}
 	if (timed_out) {
@@ -958,7 +1074,7 @@ static switch_status_t skinny_uring_recv(listener_t *listener, char *buf, switch
 		return SWITCH_STATUS_FALSE;
 	}
 	err = -res;
-	if (err == EINVAL || err == ENOSYS || err == EOPNOTSUPP) {
+	if (skinny_uring_errno_unsupported(err)) {
 		return SWITCH_STATUS_NOTIMPL;
 	}
 	if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR) {
@@ -980,7 +1096,7 @@ static switch_status_t skinny_uring_accept_op(skinny_profile_t *profile, struct 
 
 	*out_fd = (switch_os_socket_t) -1;
 	*out_err = 0;
-	if (!ring || ring->broken || !profile) {
+	if (!ring || ring->broken || ring->leaked || !profile) {
 		return SWITCH_STATUS_NOTIMPL;
 	}
 	switch_mutex_lock(profile->sock_mutex);
@@ -1018,7 +1134,7 @@ static switch_status_t skinny_uring_accept_op(skinny_profile_t *profile, struct 
 		return SWITCH_STATUS_SUCCESS;
 	}
 	err = -res;
-	if (err == EINVAL || err == ENOSYS || err == EOPNOTSUPP) {
+	if (skinny_uring_errno_unsupported(err)) {
 		return SWITCH_STATUS_NOTIMPL;
 	}
 	*out_err = err;
@@ -1058,12 +1174,22 @@ switch_status_t skinny_socket_recv(listener_t *listener, char *buf, switch_size_
 	if (want == 0) {
 		return SWITCH_STATUS_SUCCESS;
 	}
+	if (skinny_listener_io_quarantined(listener)) {
+		return SWITCH_STATUS_FALSE;
+	}
 #if defined(SKINNY_HAVE_IO_URING)
 	if (listener->io_ring && !skinny_uring_is_disabled()) {
 		switch_size_t got = 0;
 		switch_status_t st = skinny_uring_recv(listener, buf, want, &got);
 
 		if (st != SWITCH_STATUS_NOTIMPL) {
+			if (listener->io_ring && (listener->io_ring->broken || listener->io_ring->leaked) &&
+					!skinny_listener_io_quarantined(listener)) {
+				skinny_listener_quarantine(listener, "read ring abandoned");
+			}
+			if (skinny_listener_io_quarantined(listener)) {
+				return SWITCH_STATUS_FALSE;
+			}
 			*len = got;
 			return st;
 		}
@@ -1071,15 +1197,20 @@ switch_status_t skinny_socket_recv(listener_t *listener, char *buf, switch_size_
 			/* Fatal ring error after submission: do not fall back to a second
 			 * reader on a socket that may still have a pending request, and do
 			 * not destroy a leaked ring that pending requests may reference. */
+			skinny_listener_quarantine(listener, "read ring error");
 			skinny_uring_disable_available("read ring error");
-			skinny_uring_destroy(listener->io_ring);
-			listener->io_ring = NULL;
 			return SWITCH_STATUS_FALSE;
 		}
 		skinny_uring_fallback(listener, "read unsupported");
+		if (skinny_listener_io_quarantined(listener)) {
+			return SWITCH_STATUS_FALSE;
+		}
 	}
 	skinny_uring_prepare_traditional(listener);
 #endif
+	if (skinny_listener_io_quarantined(listener)) {
+		return SWITCH_STATUS_FALSE;
+	}
 	switch_mutex_lock(listener->profile->sock_mutex);
 	sock = listener->sock;
 	switch_mutex_unlock(listener->profile->sock_mutex);
@@ -1114,11 +1245,17 @@ switch_status_t skinny_socket_send(listener_t *listener, const char *buf, switch
 		switch_mutex_lock(listener->send_mutex);
 		send_locked = 1;
 	}
+	if (skinny_listener_io_quarantined(listener)) {
+		*len = 0;
+		status = SWITCH_STATUS_FALSE;
+		goto unlock_send;
+	}
 
 #if defined(SKINNY_HAVE_IO_URING)
 	if (listener->send_mutex && listener->io_ring && !skinny_uring_is_disabled()) {
 		int fallback = __atomic_load_n(&listener->send_ring_failed, __ATOMIC_ACQUIRE) ? 1 : 0;
 		int disable_uring = 0;
+		int ring_abandoned = 0;
 
 		if (!fallback) {
 			int has_sock;
@@ -1150,6 +1287,11 @@ switch_status_t skinny_socket_send(listener_t *listener, const char *buf, switch
 				int timed_out = 0;
 				int err;
 
+				if (skinny_listener_io_quarantined(listener)) {
+					ring_abandoned = 1;
+					status = SWITCH_STATUS_FALSE;
+					break;
+				}
 				switch_mutex_lock(listener->profile->sock_mutex);
 				if (listener->sock) {
 					have_sock = 1;
@@ -1165,8 +1307,9 @@ switch_status_t skinny_socket_send(listener_t *listener, const char *buf, switch
 					break;
 				}
 				if (!submitted) {
-					if (listener->send_ring->broken) {
+					if (listener->send_ring->broken || listener->send_ring->leaked) {
 						skinny_uring_kill(listener->send_ring);
+						ring_abandoned = 1;
 						status = SWITCH_STATUS_FALSE;
 					} else if (sent == 0) {
 						fallback = 1;
@@ -1178,6 +1321,13 @@ switch_status_t skinny_socket_send(listener_t *listener, const char *buf, switch
 				}
 				if (skinny_uring_wait_op(listener->send_ring, op_ud, 200, &res, &timed_out) != 0) {
 					skinny_uring_kill(listener->send_ring);
+					ring_abandoned = 1;
+					status = SWITCH_STATUS_FALSE;
+					disable_uring = 1;
+					break;
+				}
+				if (listener->send_ring->broken || listener->send_ring->leaked) {
+					ring_abandoned = 1;
 					status = SWITCH_STATUS_FALSE;
 					disable_uring = 1;
 					break;
@@ -1195,7 +1345,7 @@ switch_status_t skinny_socket_send(listener_t *listener, const char *buf, switch
 					break;
 				}
 				err = -res;
-				if (err == EINVAL || err == ENOSYS || err == EOPNOTSUPP) {
+				if (skinny_uring_errno_unsupported(err)) {
 					if (sent == 0) {
 						fallback = 1;
 					} else {
@@ -1214,9 +1364,19 @@ switch_status_t skinny_socket_send(listener_t *listener, const char *buf, switch
 				status = (switch_status_t) err;
 				break;
 			}
-			if (fallback || disable_uring) {
+			if (ring_abandoned || skinny_listener_io_quarantined(listener)) {
+				/* Never destroy a leaked ring or mix traditional writes on a
+				 * socket that may still have a kernel-owned request. */
+				skinny_listener_quarantine(listener, "write ring abandoned");
+				disable_uring = 1;
+			} else if (fallback || disable_uring) {
 				if (listener->send_ring) {
-					skinny_uring_destroy(listener->send_ring);
+					if (listener->send_ring->broken || listener->send_ring->leaked) {
+						skinny_listener_quarantine(listener, "write ring error");
+						ring_abandoned = 1;
+					} else {
+						skinny_uring_destroy(listener->send_ring);
+					}
 					listener->send_ring = NULL;
 				}
 				__atomic_store_n(&listener->send_ring_failed, 1, __ATOMIC_RELEASE);
@@ -1225,13 +1385,33 @@ switch_status_t skinny_socket_send(listener_t *listener, const char *buf, switch
 		if (disable_uring) {
 			skinny_uring_disable_available("write failed or unsupported");
 		}
+		if (ring_abandoned || skinny_listener_io_quarantined(listener)) {
+			*len = sent;
+			status = SWITCH_STATUS_FALSE;
+			goto unlock_send;
+		}
 		if (!fallback) {
 			*len = sent;
 			goto unlock_send;
 		}
+		if (skinny_listener_io_quarantined(listener)) {
+			*len = sent;
+			status = SWITCH_STATUS_FALSE;
+			goto unlock_send;
+		}
 	}
 	skinny_uring_prepare_traditional(listener);
+	if (skinny_listener_io_quarantined(listener)) {
+		*len = 0;
+		status = SWITCH_STATUS_FALSE;
+		goto unlock_send;
+	}
 #endif
+	if (skinny_listener_io_quarantined(listener)) {
+		*len = 0;
+		status = SWITCH_STATUS_FALSE;
+		goto unlock_send;
+	}
 	switch_mutex_lock(listener->profile->sock_mutex);
 	sock = listener->sock;
 	switch_mutex_unlock(listener->profile->sock_mutex);
@@ -1241,9 +1421,7 @@ switch_status_t skinny_socket_send(listener_t *listener, const char *buf, switch
 	} else {
 		status = switch_socket_send(sock, buf, len);
 	}
-#if defined(SKINNY_HAVE_IO_URING)
 unlock_send:
-#endif
 	if (send_locked) {
 		switch_mutex_unlock(listener->send_mutex);
 	}
@@ -3017,12 +3195,31 @@ static void close_socket(switch_socket_t **sock, skinny_profile_t *profile)
 	switch_mutex_unlock(profile->sock_mutex);
 }
 
+static void close_listener_socket(listener_t *listener)
+{
+	skinny_profile_t *profile;
+
+	if (!listener || !listener->profile) {
+		return;
+	}
+	profile = listener->profile;
+	if (skinny_listener_io_quarantined(listener)) {
+		/* Leave the quarantined fd open; teardown leaks the listener pool so
+		 * the APR socket cleanup does not close it. */
+		switch_mutex_lock(profile->sock_mutex);
+		listener->sock = NULL;
+		switch_mutex_unlock(profile->sock_mutex);
+	} else {
+		close_socket(&listener->sock, profile);
+	}
+}
+
 switch_status_t kill_listener(listener_t *listener, void *pvt)
 {
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO, "Killing listener %s:%d.\n",
 			listener->device_name, listener->device_instance);
 	switch_clear_flag_locked(listener, LFLAG_RUNNING);
-	close_socket(&listener->sock, listener->profile);
+	close_listener_socket(listener);
 	return SWITCH_STATUS_SUCCESS;
 }
 
@@ -3078,6 +3275,7 @@ static void *SWITCH_THREAD_FUNC listener_run(switch_thread_t *thread, void *obj)
 	switch_status_t status;
 	skinny_message_t *request = NULL;
 	skinny_profile_t *profile;
+	int listener_quarantined = 0;
 
 	switch_assert(listener);
 	assert(listener->profile);
@@ -3093,6 +3291,7 @@ static void *SWITCH_THREAD_FUNC listener_run(switch_thread_t *thread, void *obj)
 	listener->send_ring = NULL;
 	listener->send_mutex = NULL;
 	__atomic_store_n(&listener->send_ring_failed, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&listener->io_quarantined, 0, __ATOMIC_RELEASE);
 	listener->io_traditional_ready = 0;
 
 #if defined(SKINNY_HAVE_IO_URING)
@@ -3207,15 +3406,37 @@ static void *SWITCH_THREAD_FUNC listener_run(switch_thread_t *thread, void *obj)
 #if defined(SKINNY_HAVE_IO_URING)
 	__atomic_store_n(&listener->send_ring_failed, 1, __ATOMIC_RELEASE);
 	if (listener->send_ring) {
+		if (listener->send_ring->broken || listener->send_ring->leaked) {
+			skinny_uring_kill(listener->send_ring);
+			skinny_listener_quarantine(listener, "write ring leaked");
+			listener_quarantined = 1;
+		}
 		skinny_uring_destroy(listener->send_ring);
 		listener->send_ring = NULL;
 	}
 	if (listener->io_ring) {
+		if (listener->io_ring->broken || listener->io_ring->leaked) {
+			skinny_uring_kill(listener->io_ring);
+			skinny_listener_quarantine(listener, "read ring leaked");
+			listener_quarantined = 1;
+		}
 		skinny_uring_destroy(listener->io_ring);
 		listener->io_ring = NULL;
 	}
 #endif
-	if (listener->sock) {
+	if (skinny_listener_io_quarantined(listener)) {
+		listener_quarantined = 1;
+	}
+	if (listener_quarantined) {
+		/* Never close/reuse a socket whose leaked ring may still own a
+		 * request; detach the handle but keep the listener pool (which owns
+		 * the APR socket cleanup) alive. */
+		if (listener->sock) {
+			switch_mutex_lock(profile->sock_mutex);
+			listener->sock = NULL;
+			switch_mutex_unlock(profile->sock_mutex);
+		}
+	} else if (listener->sock) {
 		close_socket(&listener->sock, profile);
 	}
 	if (listener->send_mutex) {
@@ -3229,8 +3450,15 @@ static void *SWITCH_THREAD_FUNC listener_run(switch_thread_t *thread, void *obj)
 	}
 
 	if (listener->pool) {
-		switch_memory_pool_t *pool = listener->pool;
-		switch_core_destroy_memory_pool(&pool);
+		if (listener_quarantined) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+					"skinny: listener[%s:%d] teardown leaked quarantined socket/pool instead of closing it\n",
+					skinny_undef_str(listener->device_name), listener->device_instance);
+		} else {
+			switch_memory_pool_t *pool = listener->pool;
+			listener->pool = NULL;
+			switch_core_destroy_memory_pool(&pool);
+		}
 	}
 
 	switch_mutex_lock(profile->listener_mutex);
@@ -3428,30 +3656,26 @@ sock_fail:
 			}
 			if (accept_ring) {
 				ast = skinny_uring_accept_op(profile, accept_ring, 500, &uring_fd, &accept_errno);
-				if (accept_ring && accept_ring->leaked) {
-					/* A pending accept may still reference the old listener
-					 * socket/accept_addr.  Retire the abandoned ring (leaked
-					 * intentionally) and reopen the listener on a fresh socket
-					 * rather than racing a traditional accept on the old one.
-					 * The accept may have completed before the ring was
+				if (accept_ring && (accept_ring->leaked || accept_ring->broken)) {
+					/* A pending accept may still reference the listener
+					 * socket/accept_addr.  Never fall back to traditional
+					 * accept or close/reuse that socket: quarantine the
+					 * profile listener and stop this accept thread.  The
+					 * accept may have completed before the ring was
 					 * abandoned; close that accepted descriptor since we are
 					 * discarding the connection. */
 					if (uring_fd != (switch_os_socket_t) -1) {
 						close((int) uring_fd);
 						uring_fd = (switch_os_socket_t) -1;
 					}
-					skinny_uring_destroy(accept_ring);
-					accept_ring = NULL;
+					skinny_uring_kill(accept_ring);
+					skinny_profile_accept_quarantine(profile, "accept ring abandoned");
 					skinny_uring_disable_available("accept ring abandoned");
 					if (listener_pool) {
 						switch_core_destroy_memory_pool(&listener_pool);
 						listener_pool = NULL;
 					}
-					close_socket(&profile->sock, profile);
-					if (!skinny_globals.running) {
-						goto end;
-					}
-					goto new_socket;
+					goto end;
 				}
 				if (ast == SWITCH_STATUS_SUCCESS) {
 					errs = 0;
@@ -3675,6 +3899,7 @@ sock_fail:
 		listener->send_ring = NULL;
 		listener->send_mutex = NULL;
 		__atomic_store_n(&listener->send_ring_failed, 0, __ATOMIC_RELEASE);
+		__atomic_store_n(&listener->io_quarantined, 0, __ATOMIC_RELEASE);
 		listener->io_traditional_ready = 0;
 
 		switch_mutex_init(&listener->flag_mutex, SWITCH_MUTEX_NESTED, listener->pool);
@@ -3717,7 +3942,7 @@ sock_fail:
 		if (!skinny_globals.running || switch_test_flag(profile, PFLAG_RESPAWN)) {
 			/* Shutdown/respawn won the race after accept and before launch:
 			 * close the accepted socket and drop the unpublished listener. */
-			close_socket(&listener->sock, profile);
+			close_listener_socket(listener);
 			if (listener->pool) {
 				switch_memory_pool_t *pool = listener->pool;
 				listener->pool = NULL;
@@ -3753,12 +3978,25 @@ end:
 		switch_socket_close(inbound_socket);
 		inbound_socket = NULL;
 	}
-	close_socket(&profile->sock, profile);
+	if (skinny_profile_accept_quarantined(profile)) {
+		/* profile->sock was detached without close by the quarantine helper;
+		 * leave it and the owning tmp_pool open so the fd is never reused
+		 * while a kernel ACCEPT request may still reference it. */
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+				"skinny: profile[%s] leaving quarantined listening socket open and leaking temp pool\n",
+				profile->name);
+	} else {
+		close_socket(&profile->sock, profile);
+	}
 
 	if (tmp_pool) {
-		switch_memory_pool_t *pool = tmp_pool;
-		tmp_pool = NULL;
-		switch_core_destroy_memory_pool(&pool);
+		if (skinny_profile_accept_quarantined(profile)) {
+			tmp_pool = NULL; /* intentionally leaked to preserve the socket fd */
+		} else {
+			switch_memory_pool_t *pool = tmp_pool;
+			tmp_pool = NULL;
+			switch_core_destroy_memory_pool(&pool);
+		}
 	}
 
 	if (listener_pool) {
@@ -3851,7 +4089,14 @@ switch_status_t skinny_profile_set(skinny_profile_t *profile, const char *var, c
 	} else if (!strcasecmp(var, "non-blocking")) {
 		profile->non_blocking = switch_true(val);
 	} else if (!strcasecmp(var, "io-uring")) {
-		__atomic_store_n(&profile->io_uring, switch_true(val) ? 1 : 0, __ATOMIC_RELEASE);
+		int enabled = 0;
+		if (skinny_parse_io_uring_toggle(val, &enabled)) {
+			__atomic_store_n(&profile->io_uring, enabled, __ATOMIC_RELEASE);
+		} else {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+					"skinny: invalid io-uring value '%s' for profile[%s]; keeping current/default setting\n",
+					switch_str_nil(val), profile->name);
+		}
 	} else if (!strcasecmp(var, "ext-voicemail")) {
 		if (!profile->ext_voicemail || strcmp(val, profile->ext_voicemail)) {
 			profile->ext_voicemail = switch_core_strdup(profile->pool, val);
@@ -3928,6 +4173,7 @@ static switch_status_t load_skinny_config(void)
 				profile->non_blocking = SWITCH_FALSE;
 				profile->digit_timeout = 10000; /* 10 seconds */
 				__atomic_store_n(&profile->io_uring, 0, __ATOMIC_RELEASE);
+				__atomic_store_n(&profile->io_accept_quarantined, 0, __ATOMIC_RELEASE);
 				switch_mutex_init(&profile->sql_mutex, SWITCH_MUTEX_NESTED, profile->pool);
 				switch_mutex_init(&profile->listener_mutex, SWITCH_MUTEX_NESTED, profile->pool);
 				switch_mutex_init(&profile->sock_mutex, SWITCH_MUTEX_NESTED, profile->pool);
@@ -3946,15 +4192,24 @@ static switch_status_t load_skinny_config(void)
 				} /* param */
 
 				/* The environment toggle, when set and non-empty, has final
-				 * precedence over the XML param (including disabling it). */
-#if defined(SKINNY_HAVE_IO_URING)
+				 * precedence over the XML param (including disabling it).
+				 * Parsing is strict: only recognised true/false tokens
+				 * override; invalid values are logged and ignored (keeping
+				 * the XML/default value). */
 				{
 					const char *io_uring_env = getenv("FS_SKINNY_IO_URING");
 					if (io_uring_env && *io_uring_env) {
-						__atomic_store_n(&profile->io_uring, switch_true(io_uring_env) ? 1 : 0, __ATOMIC_RELEASE);
+						int enabled = 0;
+						if (skinny_parse_io_uring_toggle(io_uring_env, &enabled)) {
+							__atomic_store_n(&profile->io_uring, enabled, __ATOMIC_RELEASE);
+						} else {
+							switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+									"skinny: invalid FS_SKINNY_IO_URING value '%s'; keeping XML/default setting\n",
+									io_uring_env);
+						}
 					}
 				}
-#else
+#if !defined(SKINNY_HAVE_IO_URING)
 				__atomic_store_n(&profile->io_uring, 0, __ATOMIC_RELEASE);
 #endif
 

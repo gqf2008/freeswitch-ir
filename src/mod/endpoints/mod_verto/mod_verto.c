@@ -71,6 +71,25 @@ SWITCH_MODULE_DEFINITION(mod_verto, mod_verto_load, mod_verto_shutdown, mod_vert
 #define VERTO_URING_USE_UAPI 1
 #endif
 #endif
+
+/* Older/minimal libc syscall lists may not know the io_uring syscall
+ * numbers; fill them in only for architectures where the UAPI numbers are
+ * stable and leave other architectures to compile io_uring out safely. */
+#if !defined(__NR_io_uring_setup) || !defined(__NR_io_uring_enter)
+# if defined(__x86_64__) || defined(__i386__) || defined(__aarch64__) || \
+     defined(__powerpc__) || defined(__powerpc64__) || defined(__s390x__) || \
+     defined(__riscv) || defined(__loongarch__)
+#  ifndef __NR_io_uring_setup
+#   define __NR_io_uring_setup 425
+#  endif
+#  ifndef __NR_io_uring_enter
+#   define __NR_io_uring_enter 426
+#  endif
+# endif
+#endif
+#if defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
+#define VERTO_URING_AVAILABLE 1
+#endif
 #endif
 
 #ifdef WIN32
@@ -5046,7 +5065,7 @@ static void handle_mcast_sub(verto_profile_t *profile)
 	handle_mcast_payload(profile, bytes);
 }
 
-#if defined(__linux__)
+#if defined(VERTO_URING_AVAILABLE)
 /*
  * Optional Linux io_uring acceleration for the raw, self-managed Verto socket
  * layer.  Disabled by default; opt in with FS_VERTO_IO_URING=1 (or
@@ -5097,13 +5116,6 @@ static void handle_mcast_sub(verto_profile_t *profile)
  * traditional socket reads on descriptors with pending io_uring requests;
  * credis-style close/free of pending state is never performed.
  */
-
-#ifndef __NR_io_uring_setup
-#define __NR_io_uring_setup 425
-#endif
-#ifndef __NR_io_uring_enter
-#define __NR_io_uring_enter 426
-#endif
 
 #ifdef VERTO_URING_USE_UAPI
 typedef struct io_uring_sqe verto_uring_sqe_t;
@@ -6238,7 +6250,7 @@ prep_fail:
 	/* No SQE from this iteration was submitted; traditional loop is safe. */
 	return 0;
 }
-#endif /* __linux__ */
+#endif /* VERTO_URING_AVAILABLE */
 
 static int profile_one_loop(verto_profile_t *profile)
 {
@@ -6352,7 +6364,7 @@ static void runtime(verto_profile_t *profile)
 	int i;
 	int listeners = 0;
 	int uring_leaked = 0;
-#if defined(__linux__)
+#if defined(VERTO_URING_AVAILABLE)
 	verto_io_uring_t *uring = NULL;
 #endif
 
@@ -6386,7 +6398,7 @@ static void runtime(verto_profile_t *profile)
 		}
 	}
 
-#if defined(__linux__)
+#if defined(VERTO_URING_AVAILABLE)
 	if (verto_uring_enabled()) {
 		uring = switch_core_alloc(profile->pool, sizeof(*uring));
 		if (!uring || verto_uring_init(uring) != 0) {
@@ -6422,7 +6434,7 @@ static void runtime(verto_profile_t *profile)
 	while(profile->running) {
 		int loop_rc;
 
-#if defined(__linux__)
+#if defined(VERTO_URING_AVAILABLE)
 		if (uring && uring->leaked) {
 			/* Never let traditional accept/recv race requests still owned by
 			 * the quarantined ring on the same sockets. */
@@ -6445,7 +6457,7 @@ static void runtime(verto_profile_t *profile)
 
  error:
 
-#if defined(__linux__)
+#if defined(VERTO_URING_AVAILABLE)
 	if (uring) {
 		uring_leaked = verto_uring_destroy(uring);
 	}

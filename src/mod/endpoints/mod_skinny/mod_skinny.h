@@ -126,10 +126,16 @@ struct skinny_profile {
 	int auto_restart;
 	int non_blocking;
 	/* Opt-in Linux io_uring for self-managed accept/read/write; enabled by
-	 * profile param "io-uring" or FS_SKINNY_IO_URING (the environment variable,
-	 * when set and non-empty, overrides the XML param and can disable it).
-	 * Defaults to the traditional APR/switch_socket path. */
+	 * profile param "io-uring" or FS_SKINNY_IO_URING. Toggle parsing is
+	 * strict: only 1/true/yes/on and 0/false/no/off (case-insensitive) are
+	 * accepted; other values are logged and ignored. XML sets the base value
+	 * (default off); a valid non-empty environment value overrides XML, while
+	 * an invalid or empty environment value leaves the XML value unchanged.
+	 * Defaults to the traditional APR/switch_socket path.
+	 * io_accept_quarantined is sticky after an abandoned accept ring so the
+	 * listening fd is left open and traditional accept is refused. */
 	int io_uring;
+	int io_accept_quarantined;
 	switch_hash_t *soft_key_set_sets_hash;
 	switch_hash_t *device_type_params_hash;
 	/* lock on device names for multiple connection handling */
@@ -221,6 +227,7 @@ struct listener {
 	struct skinny_io_uring *send_ring;
 	switch_mutex_t *send_mutex;
 	int send_ring_failed;
+	int io_quarantined;
 	int io_traditional_ready;
 	char remote_ip[50];
 	switch_port_t remote_port;

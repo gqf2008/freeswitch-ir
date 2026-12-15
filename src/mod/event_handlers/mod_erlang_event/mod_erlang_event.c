@@ -82,6 +82,15 @@
 #ifndef IORING_FEAT_SINGLE_MMAP
 #define IORING_FEAT_SINGLE_MMAP (1U << 0)
 #endif
+#ifndef IORING_OFF_SQ_RING
+#define IORING_OFF_SQ_RING 0ULL
+#endif
+#ifndef IORING_OFF_CQ_RING
+#define IORING_OFF_CQ_RING 0x8000000ULL
+#endif
+#ifndef IORING_OFF_SQES
+#define IORING_OFF_SQES 0x10000000ULL
+#endif
 #endif
 #if defined(ERLANG_HAVE_LINUX_IO_URING_HEADER) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
 #define ERLANG_USE_IO_URING 1
@@ -318,6 +327,20 @@ static struct io_uring_sqe *erl_uring_get_sqe(erlang_uring_t *r)
 	return &r->sqes[idx];
 }
 
+/* The flags union member is aliased by rw_flags across kernel header
+ * versions; avoid relying on newer names such as poll32_events or
+ * timeout_flags that older UAPI headers do not provide. */
+static void erl_uring_sqe_flags32(struct io_uring_sqe *sqe, uint32_t flags)
+{
+	sqe->rw_flags = (int32_t) flags;
+}
+
+static void erl_uring_sqe_zero_off_flags(struct io_uring_sqe *sqe)
+{
+	sqe->off = 0;
+	erl_uring_sqe_flags32(sqe, 0);
+}
+
 static int erl_uring_submit_once(erlang_uring_t *r, unsigned min_complete, unsigned flags)
 {
 	unsigned to_submit;
@@ -446,6 +469,7 @@ static int erl_uring_arm_cancel(erlang_uring_t *r, uint64_t target, uint64_t can
 	sqe->fd = -1;
 	sqe->addr = target;
 	sqe->user_data = cancel_tag;
+	erl_uring_sqe_zero_off_flags(sqe);
 	return 0;
 }
 
@@ -525,7 +549,7 @@ static int erlang_send_all_locked(int fd, const char *buf, size_t len)
 		sqe->fd = fd;
 		sqe->addr = (unsigned long) (sendbuf + off);
 		sqe->len = (unsigned int) (len - off);
-		sqe->msg_flags = MSG_NOSIGNAL;
+		erl_uring_sqe_flags32(sqe, MSG_NOSIGNAL);
 		sqe->user_data = tag;
 		if (erl_uring_submit_retry(&erlang_send_ctx.ring, 0, 0) < 0) {
 			/* SQ tail was published; the kernel may now read sendbuf. */
@@ -574,7 +598,8 @@ static int erlang_send_all_locked(int fd, const char *buf, size_t len)
 			return 0;
 		}
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "erlang io_uring send failed: %s\n", strerror(-res));
-		if (res == -EINVAL || res == -ENOSYS || res == -EOPNOTSUPP || res == -EPERM) {
+		if (res == -EINVAL || res == -ENOSYS || res == -EOPNOTSUPP ||
+			res == -EPERM || res == -EACCES) {
 			/* Opcode/feature unsupported; the confirmed request is already retired,
 			 * so tear the idle ring down now instead of leaking it at shutdown. */
 			erl_uring_destroy(&erlang_send_ctx.ring);
@@ -753,7 +778,7 @@ static int erlang_poll_ctx_wait(erlang_poll_ctx_t *ctx, long ms, int *revents)
 		tag = ERL_URING_TAG((uint32_t) ++ctx->serial, ERL_URING_OP_POLL, 0);
 		sqe->opcode = ERL_IO_OP_POLL_ADD;
 		sqe->fd = ctx->fd;
-		sqe->poll32_events = (uint32_t) POLLIN;
+		erl_uring_sqe_flags32(sqe, (uint32_t) POLLIN);
 		sqe->user_data = tag;
 		ctx->poll_tag = tag;
 		ctx->poll_armed = 1;
@@ -781,7 +806,7 @@ static int erlang_poll_ctx_wait(erlang_poll_ctx_t *ctx, long ms, int *revents)
 		sqe->fd = -1;
 		sqe->addr = (unsigned long) &ctx->ts;
 		sqe->len = 1;
-		sqe->timeout_flags = 0;
+		erl_uring_sqe_zero_off_flags(sqe);
 		sqe->user_data = tag;
 		ctx->timeout_tag = tag;
 		ctx->timeout_armed = 1;
@@ -1099,7 +1124,7 @@ static int erlang_accept_ctx_wait(erlang_accept_ctx_t *ctx, long ms, int *listen
 		tag = ERL_URING_TAG((uint32_t) ++ctx->serial, ERL_URING_OP_POLL, 0);
 		sqe->opcode = ERL_IO_OP_POLL_ADD;
 		sqe->fd = ctx->listen_fd;
-		sqe->poll32_events = (uint32_t) POLLIN;
+		erl_uring_sqe_flags32(sqe, (uint32_t) POLLIN);
 		sqe->user_data = tag;
 		ctx->listen_tag = tag;
 		ctx->listen_armed = 1;
@@ -1122,7 +1147,7 @@ static int erlang_accept_ctx_wait(erlang_accept_ctx_t *ctx, long ms, int *listen
 		tag = ERL_URING_TAG((uint32_t) ++ctx->serial, ERL_URING_OP_POLL, 1);
 		sqe->opcode = ERL_IO_OP_POLL_ADD;
 		sqe->fd = ctx->epmd_fd;
-		sqe->poll32_events = (uint32_t) (POLLERR | POLLHUP);
+		erl_uring_sqe_flags32(sqe, (uint32_t) (POLLERR | POLLHUP));
 		sqe->user_data = tag;
 		ctx->epmd_tag = tag;
 		ctx->epmd_armed = 1;
@@ -1149,7 +1174,7 @@ static int erlang_accept_ctx_wait(erlang_accept_ctx_t *ctx, long ms, int *listen
 		sqe->fd = -1;
 		sqe->addr = (unsigned long) &ctx->ts;
 		sqe->len = 1;
-		sqe->timeout_flags = 0;
+		erl_uring_sqe_zero_off_flags(sqe);
 		sqe->user_data = tag;
 		ctx->timeout_tag = tag;
 		ctx->timeout_armed = 1;

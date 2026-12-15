@@ -72,6 +72,15 @@
 #ifndef IORING_FEAT_SINGLE_MMAP
 #define IORING_FEAT_SINGLE_MMAP (1U << 0)
 #endif
+#ifndef IORING_OFF_SQ_RING
+#define IORING_OFF_SQ_RING 0ULL
+#endif
+#ifndef IORING_OFF_CQ_RING
+#define IORING_OFF_CQ_RING 0x8000000ULL
+#endif
+#ifndef IORING_OFF_SQES
+#define IORING_OFF_SQES 0x10000000ULL
+#endif
 #endif
 #if defined(MULTICAST_HAVE_LINUX_IO_URING_HEADER) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
 #define MULTICAST_USE_IO_URING 1
@@ -351,6 +360,20 @@ static struct io_uring_sqe *mc_uring_get_sqe(mc_uring_t *r)
 	r->sq_local_tail = tail + 1;
 	r->sq_queued++;
 	return &r->sqes[idx];
+}
+
+/* The flags union member is aliased by rw_flags across kernel header
+ * versions; avoid relying on newer names such as poll32_events, msg_flags
+ * or timeout_flags that older UAPI headers do not provide. */
+static void mc_uring_sqe_flags32(struct io_uring_sqe *sqe, uint32_t flags)
+{
+	sqe->rw_flags = (int32_t) flags;
+}
+
+static void mc_uring_sqe_zero_off_flags(struct io_uring_sqe *sqe)
+{
+	sqe->off = 0;
+	mc_uring_sqe_flags32(sqe, 0);
 }
 
 static int mc_uring_submit_once(mc_uring_t *r, unsigned min_complete, unsigned flags)
@@ -642,7 +665,7 @@ static int mc_send_uring_sendto(mc_send_ctx_t *ctx, int fd, const struct sockadd
 			sqe->fd = fd;
 			sqe->addr = (unsigned long) &req->msg;
 			sqe->len = 1;
-			sqe->msg_flags = MSG_DONTWAIT;
+			mc_uring_sqe_flags32(sqe, MSG_DONTWAIT);
 			sqe->user_data = tag;
 			if (mc_uring_submit_retry(&ctx->ring, 0, 0) < 0) {
 				/* SQ tail was published; the kernel may now own the request. */
@@ -688,6 +711,7 @@ static int mc_send_uring_sendto(mc_send_ctx_t *ctx, int fd, const struct sockadd
 						sqe->fd = -1;
 						sqe->addr = tag;
 						sqe->user_data = cancel_tag;
+						mc_uring_sqe_zero_off_flags(sqe);
 						if (mc_uring_submit_retry(&ctx->ring, 0, 0) < 0) {
 							mc_send_ctx_abort_leak(ctx);
 							return -1;
@@ -744,7 +768,8 @@ static int mc_send_uring_sendto(mc_send_ctx_t *ctx, int fd, const struct sockadd
 			return 1;
 		}
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "multicast io_uring send failed: %s\n", strerror(-res));
-		if (res == -EINVAL || res == -ENOSYS || res == -EOPNOTSUPP || res == -EPERM) {
+		if (res == -EINVAL || res == -EOPNOTSUPP || res == -ENOSYS ||
+			res == -EPERM || res == -EACCES) {
 			/* Opcode/feature unsupported on this kernel; no request remains in flight. */
 			ctx->ready = 0;
 			ctx->failed = 1;
@@ -1678,7 +1703,7 @@ static int mc_recv_arm_poll(mc_recv_ctx_t *ctx, unsigned slot)
 	tag = MC_URING_TAG(ctx->generation, MC_URING_OP_POLL, slot);
 	sqe->opcode = MC_IO_OP_POLL_ADD;
 	sqe->fd = ctx->fd[slot];
-	sqe->poll32_events = (uint32_t) POLLIN;
+	mc_uring_sqe_flags32(sqe, (uint32_t) POLLIN);
 	sqe->user_data = tag;
 	ctx->poll_tag[slot] = tag;
 	ctx->poll_armed[slot] = 1;
@@ -1705,7 +1730,7 @@ static int mc_recv_arm_recv(mc_recv_ctx_t *ctx, unsigned slot)
 	sqe->fd = ctx->fd[slot];
 	sqe->addr = (unsigned long) ctx->buf[slot];
 	sqe->len = MULTICAST_BUFFSIZE - 1;
-	sqe->msg_flags = 0;
+	mc_uring_sqe_flags32(sqe, 0);
 	sqe->user_data = tag;
 	ctx->recv_tag[slot] = tag;
 	ctx->recv_armed[slot] = 1;
@@ -1733,7 +1758,7 @@ static int mc_recv_arm_timeout(mc_recv_ctx_t *ctx, long ms)
 	sqe->fd = -1;
 	sqe->addr = (unsigned long) &ctx->ts;
 	sqe->len = 1;
-	sqe->timeout_flags = 0;
+	mc_uring_sqe_zero_off_flags(sqe);
 	sqe->user_data = tag;
 	ctx->timeout_tag = tag;
 	ctx->timeout_armed = 1;
@@ -1976,6 +2001,7 @@ static int mc_recv_submit_cancel(mc_recv_ctx_t *ctx, uint64_t target, unsigned s
 	sqe->opcode = MC_IO_OP_ASYNC_CANCEL;
 	sqe->fd = -1;
 	sqe->addr = target;
+	mc_uring_sqe_zero_off_flags(sqe);
 	sqe->user_data = MC_URING_TAG(ctx->generation, op, slot);
 	return 0;
 }
