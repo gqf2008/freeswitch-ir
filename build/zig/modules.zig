@@ -587,7 +587,7 @@ pub const all = [_]Module{
     .{
         .name = "mod_sofia",
         .category = "endpoints",
-        .files = &[_][]const u8{ "src/mod/endpoints/mod_sofia/mod_sofia.c", "src/mod/endpoints/mod_sofia/sofia.c", "src/mod/endpoints/mod_sofia/sofia_json_api.c", "src/mod/endpoints/mod_sofia/sofia_glue.c", "src/mod/endpoints/mod_sofia/sofia_presence.c", "src/mod/endpoints/mod_sofia/sofia_reg.c", "src/mod/endpoints/mod_sofia/sofia_media.c", "src/mod/endpoints/mod_sofia/sofia_io_uring_port.c", "src/mod/endpoints/mod_sofia/sip-dig.c", "src/mod/endpoints/mod_sofia/rtp.c" },
+        .files = &[_][]const u8{ "src/mod/endpoints/mod_sofia/mod_sofia.c", "src/mod/endpoints/mod_sofia/sofia.c", "src/mod/endpoints/mod_sofia/sofia_json_api.c", "src/mod/endpoints/mod_sofia/sofia_glue.c", "src/mod/endpoints/mod_sofia/sofia_presence.c", "src/mod/endpoints/mod_sofia/sofia_reg.c", "src/mod/endpoints/mod_sofia/sofia_media.c", "src/mod/endpoints/mod_sofia/sofia_io_uring_port.c", "src/mod/endpoints/mod_sofia/sofia_io_uring_tport.c", "src/mod/endpoints/mod_sofia/sip-dig.c", "src/mod/endpoints/mod_sofia/rtp.c" },
         .cflags = &[_][]const u8{"-Isrc/mod/endpoints/mod_sofia"},
         .ext_libs = &[_][]const u8{"sofia-sip-ua"},
     },

@@ -57,6 +57,8 @@
 #define HAVE_FUNC 1
 
 SWITCH_DECLARE(void) switch_sofia_io_uring_port_install(void);
+int switch_sofia_io_uring_stats(char *buf, size_t len);
+int switch_sofia_io_uring_can_unload(void);
 
 #endif
 

@@ -4537,6 +4537,7 @@ SWITCH_STANDARD_API(sofia_function)
 		"sofia <status|xmlstatus> gateway <name>\n\n"
 		"sofia loglevel <all|default|tport|iptsec|nea|nta|nth_client|nth_server|nua|soa|sresolv|stun> [0-9]\n"
 		"sofia tracelevel <console|alert|crit|err|warning|notice|info|debug>\n\n"
+		"sofia io_uring_stats\n"
 		"sofia help\n"
 		"--------------------------------------------------------------------------------\n";
 
@@ -4586,6 +4587,15 @@ SWITCH_STANDARD_API(sofia_function)
 			}
 		} else {
 			stream->write_function(stream, "%s", usage_string);
+		}
+		goto done;
+	} else if (!strcasecmp(argv[0], "io_uring_stats")) {
+		char sbuf[2048];
+		int n = switch_sofia_io_uring_stats(sbuf, sizeof(sbuf));
+		if (n > 0) {
+			stream->write_function(stream, "%s", sbuf);
+		} else {
+			stream->write_function(stream, "io_uring stats unavailable\n");
 		}
 		goto done;
 	} else if (!strcasecmp(argv[0], "help")) {
@@ -7041,6 +7051,17 @@ void mod_sofia_shutdown_cleanup(void) {
 
 SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_sofia_shutdown)
 {
+	/* Runtime unload must leave globals/profiles intact, but engine shutdown
+	 * must always stop profiles and run sofia cleanup before other core
+	 * subsystems disappear. */
+	if (!switch_core_running() ||
+		(switch_core_flags() & SCF_SHUTTING_DOWN)) {
+		mod_sofia_shutdown_cleanup();
+		return switch_sofia_io_uring_can_unload() ? SWITCH_STATUS_SUCCESS : SWITCH_STATUS_NOUNLOAD;
+	}
+	/* io_uring su_port/tport vtables registered in libsofia-sip point into
+	 * this module; unloading would leave dangling callbacks behind. */
+	if (!switch_sofia_io_uring_can_unload()) return SWITCH_STATUS_NOUNLOAD;
 	mod_sofia_shutdown_cleanup();
 	return SWITCH_STATUS_SUCCESS;
 }

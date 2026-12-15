@@ -3,7 +3,7 @@ include $(top_srcdir)/build/modmake.rulesam
 MODNAME=mod_sofia
 
 noinst_LTLIBRARIES = libsofiamod.la
-libsofiamod_la_SOURCES   =  mod_sofia.c sofia.c sofia_json_api.c sofia_glue.c sofia_presence.c sofia_reg.c sofia_media.c sofia_io_uring_port.c sip-dig.c rtp.c mod_sofia.h sip-dig.h
+libsofiamod_la_SOURCES   =  mod_sofia.c sofia.c sofia_json_api.c sofia_glue.c sofia_presence.c sofia_reg.c sofia_media.c sofia_io_uring_port.c sofia_io_uring_tport.c sip-dig.c rtp.c mod_sofia.h sofia_io_uring_internal.h sip-dig.h
 libsofiamod_la_LDFLAGS   = -static
 libsofiamod_la_CFLAGS  = $(AM_CFLAGS) -I. $(SOFIA_SIP_CFLAGS) $(STIRSHAKEN_CFLAGS)
 if HAVE_STIRSHAKEN
@@ -45,6 +45,18 @@ test_sipp_based_tests_LDADD = libsofiamod.la $(SOFIA_SIP_LIBS)
 
 TESTS = test/test_sofia_funcs.sh test/test_nuafail test/test_603plus
 #TESTS += test/test_run_sipp.sh
+
+EXTRA_DIST = test/io_uring_stub/switch.h test/test_io_uring_tport_modes.sh COPYING.LGPL-2.1 COPYRIGHTS.sofia-sip
+
+if ISLINUX
+mod_sofia_la_LIBADD += -ldl
+noinst_PROGRAMS += test/test_io_uring_tport
+TESTS += test/test_io_uring_tport_modes.sh
+test_test_io_uring_tport_SOURCES = test/test_io_uring_tport.c sofia_io_uring_port.c sofia_io_uring_tport.c
+test_test_io_uring_tport_CFLAGS = $(AM_CFLAGS) $(SOFIA_SIP_CFLAGS) -I$(srcdir)/test/io_uring_stub -DSIPU_TEST_STANDALONE -include $(srcdir)/test/io_uring_stub/switch.h
+test_test_io_uring_tport_LDFLAGS = $(AM_LDFLAGS) -avoid-version -no-undefined
+test_test_io_uring_tport_LDADD = $(SOFIA_SIP_LIBS) -lpthread -ldl
+endif
 
 if ISMAC
 mod_sofia_la_LDFLAGS += -framework CoreFoundation -framework SystemConfiguration
