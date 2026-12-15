@@ -43,23 +43,27 @@ power-of-two bucket lower bounds.
 `stage1-data/head/invalid/`.  Median is 13.9% below the `595cf33b67` Stage 1
 baseline median 3.5829 us and 2.50x below the calibrated 7.71 us threshold.
 
-## 5000 calls / 500k pps - 2 valid rounds
+## 5000 calls / 500k pps - 3 valid rounds
 
 | run | us/peer-forwarded-pkt | cores | actual pps | p50 / p99 / p999 bucket lower bounds us | loadavg start/end |
 |---|---:|---:|---:|---|---|
 | `stage1-data/head/head_5000_1.json` | 3.6310 | 1.817 | 500,401 | 1024 / 16384 / 16384 | 0.00 / 1.38 |
 | `stage1-data/head/head_5000_2.json` | 3.7080 | 1.853 | 499,755 | 1024 / 8192 / 16384 | 1.38 / 2.52 |
-| **median / min-max** | **3.6695** / 3.6310-3.7080 | 1.835 | 500,078 | | |
+| `stage1-data/head/head_5000_3.json` | 3.6021 | 1.802 | 500,221 | 1024 / 8192 / 16384 | 0.00 / 1.00 |
+| **median / min-max** | **3.6310** / 3.6021-3.7080 | 1.817 | 500,221 | | |
 
-Median is 7.4% below the `595cf33b67` Stage 1 baseline median 3.9619 us and
-1.86x below the calibrated 6.84 us threshold.  These two clean rounds were
-collected after the coordinator fast path; earlier COOP-only evidence remains
-in `STAGE1-COOP-TASKRUN-EVIDENCE.md`.
+Median is 8.3% below the `595cf33b67` Stage 1 baseline median 3.9619 us and
+1.88x below the calibrated 6.84 us threshold.  `head_5000_4.json` (3.6597 us,
+zero drops) was excluded by the loadavg gate (`loadavg_end_too_high`,
+1.00 -> 12.71) and is retained under `stage1-data/head/invalid/`.  These
+three clean rounds were collected after the coordinator fast path; earlier
+COOP-only evidence remains in `STAGE1-COOP-TASKRUN-EVIDENCE.md`.
 
 ## Notes
 
 - Earlier 2000/5000 sessions were run under host/VM load spikes; runs failing
-  the frozen loadavg gate were excluded and retained where copied.
+  the frozen loadavg gate were excluded and retained under
+  `stage1-data/head/invalid/`.
 - An io_uring multishot receive prototype (per-leg 2-buffer provided-buffer
   ring) was evaluated locally and measured noise-level CPU differences versus
   the baseline; it was reverted and is not part of this build.  No prototype
