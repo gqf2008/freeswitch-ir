@@ -299,6 +299,7 @@ typedef struct __attribute__((aligned(64))) smp_leg {
 	uint8_t uring_op_ref;
 	uint8_t uring_rtp_pending;
 	uint8_t uring_rtcp_pending;
+	_Atomic uint8_t snap_dirty;
 	uint16_t uring_rtp_errors;
 	uint16_t uring_rtcp_errors;
 	uint16_t send_errors;

@@ -602,6 +602,7 @@ SWITCH_DECLARE(uint32_t) switch_media_plane_leg_discard_rtcp(void *leg_handle)
 	while (smp_rtcp_ring_pop(&leg->rtcp_ring, &ev)) dropped++;
 	if (dropped) {
 		leg->hot.stale_event_drops += dropped;
+		atomic_store_explicit(&leg->snap_dirty, 1u, memory_order_release);
 		smp_leg_publish(leg);
 	}
 	return dropped;
@@ -1052,6 +1053,7 @@ SWITCH_DECLARE(smp_leg_t *) smp_leg_create(int sock_fd, uint32_t pair_token, uin
 	leg->rtcp_slot = 0;
 	atomic_init(&leg->activity_ns, 0);
 	atomic_init(&leg->activity_valid, 0);
+	atomic_init(&leg->snap_dirty, 0);
 #define SMP_INIT_SNAP(field) atomic_init(&leg->snap.field, 0)
 	SMP_INIT_SNAP(version);
 	SMP_INIT_SNAP(last_rx_ns);
@@ -1262,6 +1264,7 @@ SWITCH_DECLARE(void) smp_leg_configure(smp_leg_t *leg, const struct sockaddr *pe
 	atomic_store_explicit(&leg->snap.next_seq, next_seq, memory_order_relaxed);
 	atomic_store_explicit(&leg->snap.last_sent_ts, last_ts, memory_order_relaxed);
 	atomic_store_explicit(&leg->snap.last_activity_valid, 0, memory_order_relaxed);
+	atomic_store_explicit(&leg->snap_dirty, 1u, memory_order_release);
 }
 
 SWITCH_DECLARE(void) smp_leg_set_rtcp_fd(smp_leg_t *leg, int rtcp_fd)
@@ -1286,6 +1289,7 @@ SWITCH_DECLARE(void) smp_leg_seed_activity(smp_leg_t *leg, uint64_t last_media_u
 	leg->hot.last_activity_valid = valid;
 	atomic_store_explicit(&leg->activity_ns, ns, memory_order_relaxed);
 	atomic_store_explicit(&leg->activity_valid, valid, memory_order_release);
+	atomic_store_explicit(&leg->snap_dirty, 1u, memory_order_release);
 }
 
 static void smp_leg_mark_activity(smp_leg_t *leg, uint64_t now_ns)
@@ -1540,6 +1544,7 @@ SWITCH_DECLARE(void) smp_leg_rtcp_publish(smp_leg_t *leg)
 	uint64_t jitter_bits = 0;
 	uint32_t since;
 	if (!leg || !leg->rtcp_tx) return;
+	atomic_store_explicit(&leg->snap_dirty, 1u, memory_order_release);
 	tx = leg->rtcp_tx;
 	p = &tx->pub;
 	jitter = tx->stats.inter_jitter;
@@ -2375,6 +2380,7 @@ static void smp_lane_process_rtp(smp_lane_t *lane, smp_leg_t *leg, int fd)
 	ssize_t n;
 	smp_leg_t *out;
 	if (!leg) return;
+	atomic_store_explicit(&leg->snap_dirty, 1u, memory_order_relaxed);
 	memset(&from, 0, sizeof(from));
 	memset(&mh, 0, sizeof(mh));
 	iov.iov_base = buf;
@@ -2443,6 +2449,7 @@ static void smp_lane_process_rtp(smp_lane_t *lane, smp_leg_t *leg, int fd)
 	lane->stat_tx_attempt++;
 	out = leg->partner;
 	if (!out) return;
+	atomic_store_explicit(&out->snap_dirty, 1u, memory_order_relaxed);
 	seq = (++out->hot.next_seq) & 0xffffu;
 	ssrc = out->hot.ssrc;
 	ts = ((uint32_t) buf[4] << 24) | ((uint32_t) buf[5] << 16) |
@@ -2523,6 +2530,7 @@ static void smp_leg_handle_rtcp(smp_leg_t *leg, const unsigned char *data, uint3
 	smp_rtcp_event_t ev;
 	uint32_t fresh = 0;
 	if (!leg || !data) return;
+	atomic_store_explicit(&leg->snap_dirty, 1u, memory_order_relaxed);
 	if (len > (uint32_t) sizeof(ev.data)) {
 		leg->hot.oversize_drops++;
 		return;
@@ -3189,7 +3197,10 @@ static void smp_uring_handle_cqe(smp_lane_t *lane, struct io_uring_cqe *cqe)
 						if (atomic_load_explicit(&pl->state, memory_order_acquire) != SMP_LEG_ACTIVE) continue;
 						if (pl->uring_rtp_pending) smp_uring_try_arm_rtp(lane, pl);
 						if (pl->rtcp_fd >= 0 && pl->uring_rtcp_pending) smp_uring_try_arm_rtcp(lane, pl);
-						smp_leg_publish(pl);
+						/* Publish only legs whose snapshot-relevant state changed since
+						 * the last publish.  Clean legs already have exact snapshots. */
+						if (atomic_exchange_explicit(&pl->snap_dirty, 0u, memory_order_acquire))
+							smp_leg_publish(pl);
 					}
 				}
 			}
@@ -3207,6 +3218,7 @@ static void smp_uring_handle_cqe(smp_lane_t *lane, struct io_uring_cqe *cqe)
 	if (kind == 5) {
 		smp_uring_rtcp_t *ur = leg->uring_rtcp;
 		int n = res;
+		atomic_store_explicit(&leg->snap_dirty, 1u, memory_order_relaxed);
 		if (atomic_load_explicit(&leg->state, memory_order_acquire) != SMP_LEG_ACTIVE) {
 			smp_uring_clear_armed(leg, SMP_URING_BIT_RTCP_RECV);
 			/* A datagram already consumed by the kernel must still reach the
@@ -3279,6 +3291,7 @@ static void smp_uring_handle_cqe(smp_lane_t *lane, struct io_uring_cqe *cqe)
 		int ssrc_changed = 0;
 		unsigned char *b = ul->buf;
 		smp_leg_t *out;
+		atomic_store_explicit(&leg->snap_dirty, 1u, memory_order_relaxed);
 		smp_uring_clear_armed(leg, SMP_URING_BIT_RTP_RECV);
 		if (leg->hot.downgrade_reason & (SMP_FAULT_BAD_PT | SMP_FAULT_PAYLOAD_LEN)) {
 			leg->hot.quiesce_drops++;
@@ -3380,6 +3393,7 @@ static void smp_uring_handle_cqe(smp_lane_t *lane, struct io_uring_cqe *cqe)
 		lane->stat_tx_attempt++;
 		if (smp_uring_prep_send_recv_pair(lane, leg, slot, out, (size_t) n) != 0) {
 			lane->stat_tx_drop++;
+			atomic_store_explicit(&out->snap_dirty, 1u, memory_order_relaxed);
 			smp_uring_try_arm_rtp(lane, leg);
 		}
 		return;
@@ -3394,6 +3408,7 @@ static void smp_uring_handle_cqe(smp_lane_t *lane, struct io_uring_cqe *cqe)
 			out = ul->out_leg;
 		}
 		if (out) {
+			atomic_store_explicit(&out->snap_dirty, 1u, memory_order_relaxed);
 			if (res == (int) ul->send_len) {
 				lane->stat_tx_success++;
 				out->send_errors = 0;
