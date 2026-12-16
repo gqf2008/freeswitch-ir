@@ -14,11 +14,10 @@ intervals; they are not a generalized performance claim.
   -p MemoryMax=16G` (8 CPUs, 16 GiB memory cap).
 - Source: branch `feature/sip-io-uring-packet` at `9ba6b3de4c`, plus
   `src/mod/endpoints/mod_sofia/test/sip_io_bench_stream.c` (SHA-256
-  `ce01390c392bd6fc1048dc50a6f00eef94a8a755022a3b26573240df5b931441`)
-  and the shared `test/tls_fixture_pem.h` fixture.
+  `535c8dbab657d45e762cecb77a5cc242bfd86e3d3984aea25a5ff4c871cb3a74`) and the shared `test/tls_fixture_pem.h` fixture.
 - Binary: `src/mod/endpoints/mod_sofia/test/sip_io_bench_stream`, built with
   the new Makefile target, SHA-256
-  `6033e53872546b551834692c4c98a0124a5032445afe64ea02f117c8d515dbb0`.
+  `54a63c97ad88876949b8b2c6d2ad4b9b9e733399c1890e37cc33564f3012d7c5`.
 - sofia-sip 1.13.20 (`libsofia-sip-ua.so.0.6.0` SHA-256
   `287274d9524f32f85e22ca007a67ea1b28a09a35256cbb41139d2310f9aada2a`),
   shim sources `sofia_io_uring_port.c` and `sofia_io_uring_tport.c`.
@@ -54,9 +53,9 @@ intervals; they are not a generalized performance claim.
 
 | backend | transactions/sec (r1 / r2 / r3) | median tps | CPU us/request (r1 / r2 / r3) | median CPU | median p50 us | median p99 us | median p999 us |
 |---|---|---:|---|---:|---:|---:|---:|
-| io_uring | 11756.829 / 11549.391 / 11756.138 | 11756.138 | 84.9990 / 86.5245 / 85.0034 | 85.0034 | 125.0 | 132.0 | 145.0 |
-| epoll/poll | 13010.880 / 12950.130 / 12969.008 | 12969.008 | 76.8246 / 77.1512 / 77.0498 | 77.0498 | 135.0 | 147.0 | 162.0 |
-| **io_uring delta** | | **-9.35%** | | **+10.32%** | -7.41% | **-10.20%** | **-10.49%** |
+| io_uring | 11554.489 / 11652.907 / 11663.821 | 11652.907 | 86.4848 / 85.7613 / 85.6911 | 85.7613 | 126.0 | 135.0 | 148.0 |
+| epoll/poll | 12676.721 / 13091.524 / 12744.885 | 12744.885 | 78.8288 / 76.3888 / 78.4000 | 78.4000 | 140.0 | 150.0 | 165.0 |
+| **io_uring delta** | | **-8.57%** | | **+9.39%** | -10.00% | **-10.00%** | **-10.30%** |
 
 Raw logs: `bench-stream-data/tcp_options_{uring,epoll}_{1,2,3}.log`.
 
@@ -64,9 +63,9 @@ Raw logs: `bench-stream-data/tcp_options_{uring,epoll}_{1,2,3}.log`.
 
 | backend | transactions/sec (r1 / r2 / r3) | median tps | CPU us/request (r1 / r2 / r3) | median CPU | median p50 us | median p99 us | median p999 us |
 |---|---|---:|---|---:|---:|---:|---:|
-| io_uring | 11555.530 / 11667.740 / 11702.189 | 11667.740 | 86.5087 / 85.6753 / 85.4195 | 85.6753 | 126.0 | 133.0 | 148.0 |
-| epoll/poll | 12912.973 / 12836.097 / 12933.373 | 12912.973 | 77.3726 / 77.8390 / 77.2856 | 77.3726 | 139.0 | 147.0 | 161.0 |
-| **io_uring delta** | | **-9.64%** | | **+10.73%** | -9.35% | **-9.52%** | **-8.07%** |
+| io_uring | 11655.528 / 11583.170 / 11632.783 | 11632.783 | 85.7964 / 86.2853 / 85.8928 | 85.8928 | 126.0 | 135.0 | 156.0 |
+| epoll/poll | 12698.727 / 12726.127 / 12603.236 | 12698.727 | 78.2491 / 78.5191 / 79.3093 | 78.5191 | 141.0 | 150.0 | 164.0 |
+| **io_uring delta** | | **-8.39%** | | **+9.39%** | -10.64% | **-10.00%** | **-4.88%** |
 
 Raw logs: `bench-stream-data/tcp_invite_{uring,epoll}_{1,2,3}.log`.
 
@@ -74,9 +73,9 @@ Raw logs: `bench-stream-data/tcp_invite_{uring,epoll}_{1,2,3}.log`.
 
 | backend | transactions/sec (r1 / r2 / r3) | median tps | CPU us/request (r1 / r2 / r3) | median CPU | median p50 us | median p99 us | median p999 us |
 |---|---|---:|---|---:|---:|---:|---:|
-| io_uring | 9371.918 / 9365.949 / 9386.758 | 9371.918 | 106.6530 / 106.7188 / 106.4829 | 106.6530 | 157.0 | 165.0 | 199.0 |
-| epoll/poll | 7572.637 / 7623.959 / 7538.894 | 7572.637 | 131.9869 / 131.0747 / 132.5463 | 131.9869 | 8442.0 | 8595.0 | 8965.0 |
-| **io_uring delta** | | **+23.76%** | | **-19.19%** | -98.14% | **-98.08%** | **-97.78%** |
+| io_uring | 9177.789 / 9207.806 / 9350.046 | 9207.806 | 108.8935 / 108.5024 / 106.8916 | 108.5024 | 159.0 | 168.0 | 210.0 |
+| epoll/poll | 7652.143 / 7634.648 / 7596.519 | 7634.648 | 130.5876 / 130.8853 / 131.5386 | 130.8853 | 8373.0 | 8570.0 | 9100.0 |
+| **io_uring delta** | | **+20.61%** | | **-17.10%** | -98.10% | **-98.04%** | **-97.69%** |
 
 Raw logs: `bench-stream-data/tls_options_{uring,epoll}_{1,2,3}.log`.
 
@@ -84,21 +83,21 @@ Raw logs: `bench-stream-data/tls_options_{uring,epoll}_{1,2,3}.log`.
 
 | backend | transactions/sec (r1 / r2 / r3) | median tps | CPU us/request (r1 / r2 / r3) | median CPU | median p50 us | median p99 us | median p999 us |
 |---|---|---:|---|---:|---:|---:|---:|
-| io_uring | 9363.603 / 9364.905 / 9326.335 | 9363.603 | 106.7483 / 106.7022 / 107.1642 | 106.7483 | 157.0 | 166.0 | 203.0 |
-| epoll/poll | 7612.563 / 7663.414 / 7563.822 | 7612.563 | 131.2586 / 130.3876 / 132.1820 | 131.2586 | 8399.0 | 8592.0 | 8950.0 |
-| **io_uring delta** | | **+23.00%** | | **-18.67%** | -98.13% | **-98.07%** | **-97.73%** |
+| io_uring | 9241.542 / 9187.807 / 9304.857 | 9241.542 | 108.1520 / 108.7476 / 107.4501 | 108.1520 | 160.0 | 170.0 | 218.0 |
+| epoll/poll | 7547.084 / 7490.222 / 7599.766 | 7547.084 | 132.4049 / 132.5157 / 131.4806 | 132.4049 | 8463.0 | 8874.0 | 16128.0 |
+| **io_uring delta** | | **+22.45%** | | **-18.32%** | -98.11% | **-98.08%** | **-98.65%** |
 
 Raw logs: `bench-stream-data/tls_invite_{uring,epoll}_{1,2,3}.log`.
 
 ## Conclusion
 
 - **TCP (exploratory 3-run sample)**: in this stream microbenchmark the
-  io_uring stack measured -9.35% / -9.64% median throughput for OPTIONS /
-  INVITE and +10.32% / +10.73% median CPU per request relative to the epoll
-  control, with median p99/p999 latency about 8-10% lower.  No confidence
+  io_uring stack measured -8.57% / -8.39% median throughput for OPTIONS /
+  INVITE and +9.39% / +9.39% median CPU per request relative to the epoll
+  control, with median p99/p999 latency about 5-10% lower.  No confidence
   intervals were computed.
-- **TLS (exploratory 3-run sample)**: the io_uring stack measured +23.76% /
-  +23.00% median throughput and -19.19% / -18.67% median CPU per request
+- **TLS (exploratory 3-run sample)**: the io_uring stack measured +20.61% /
+  +22.45% median throughput and -17.10% / -18.32% median CPU per request
   relative to the epoll control for OPTIONS / INVITE, with median p99/p999
   latency about 98% lower (median p50 about 0.16 ms versus about 8.4 ms for
   legacy epoll).

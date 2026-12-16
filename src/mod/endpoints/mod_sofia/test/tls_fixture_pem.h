@@ -1,3 +1,17 @@
+/*
+ * FreeSWITCH Modular Media Switching Software Library / Soft-Switch Application
+ * Copyright (C) 2005-2026, Anthony Minessale II <anthm@freeswitch.org>
+ *
+ * Version: MPL 1.1
+ *
+ * The contents of this file are subject to the Mozilla Public License Version
+ * 1.1 (the "License"); you may not use this file except in compliance with
+ * the License. You may obtain a copy of the License at
+ * http://www.mozilla.org/MPL/
+ *
+ * tls_fixture_pem.h -- shared localhost TLS certificate/key test fixture
+ * extracted from test_io_uring_tls.c.
+ */
 static const char tls_fixture_pem[] =
 "-----BEGIN CERTIFICATE-----\n"
 "MIIC6DCCAdCgAwIBAgIUW0mHJfFQ1WeTN1y0AYPKQXqqDj8wDQYJKoZIhvcNAQEL\n"
@@ -45,3 +59,14 @@ static const char tls_fixture_pem[] =
 "ps0PLEhBiEOfT27IQqy2WBuUEdxpwVGZd3FiYK1g3yXBc4qnyB1rDArVtrxweR8T\n"
 "Wr4pEumP9G4YNhaOCSajIt4=\n"
 "-----END PRIVATE KEY-----\n";
+
+/* For Emacs:
+ * Local Variables:
+ * mode:c
+ * indent-tabs-mode:t
+ * tab-width:4
+ * c-basic-offset:4
+ * End:
+ * For VIM:
+ * vim:set softtabstop=4 shiftwidth=4 tabstop=4 noet:
+ */

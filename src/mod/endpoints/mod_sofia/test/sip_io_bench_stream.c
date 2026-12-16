@@ -115,16 +115,15 @@ static int make_cert_dir(char *dir, size_t dirsz)
 }
 
 static int make_dest(tp_name_t dst[1], char *portbuf, size_t portbufsz,
-					 const su_sockaddr_t *from)
+					 char *ipbuf, size_t ipbufsz, const su_sockaddr_t *from)
 {
-	char ip[64];
 	memset(dst, 0, sizeof(*dst));
 	dst->tpn_proto = g_proto;
 	if (from->su_family != AF_INET) return -1;
-	if (!inet_ntop(AF_INET, &from->su_sin.sin_addr, ip, sizeof(ip))) return -1;
+	if (!inet_ntop(AF_INET, &from->su_sin.sin_addr, ipbuf, (socklen_t) ipbufsz)) return -1;
 	snprintf(portbuf, portbufsz, "%u", ntohs(from->su_port));
-	dst->tpn_host = ip;
-	dst->tpn_canon = ip;
+	dst->tpn_host = ipbuf;
+	dst->tpn_canon = ipbuf;
 	dst->tpn_port = portbuf;
 	return 0;
 }
@@ -209,7 +208,7 @@ static void tpac_recv(tp_stack_t *stack, tport_t *tp, msg_t *msg,
 	{
 		su_addrinfo_t *ai = msg_addrinfo(msg);
 		tp_name_t dt[1];
-		char dport[16];
+		char dport[16], dip[64];
 		char reply_text[1024];
 		int n = snprintf(reply_text, sizeof(reply_text),
 			"SIP/2.0 200 OK\r\n"
@@ -219,7 +218,8 @@ static void tpac_recv(tp_stack_t *stack, tport_t *tp, msg_t *msg,
 			"Call-ID: %s\r\nCSeq: %s\r\nContent-Length: 0\r\n\r\n",
 			!strcmp(g_proto, "tls") ? "TLS" : "TCP", callid, cseq);
 		if (n > 0 && ai && ai->ai_addrlen <= sizeof(su_sockaddr_t) &&
-			make_dest(dt, dport, sizeof(dport), (const su_sockaddr_t *) ai->ai_addr) == 0) {
+			make_dest(dt, dport, sizeof(dport), dip, sizeof(dip),
+					  (const su_sockaddr_t *) ai->ai_addr) == 0) {
 			msg_t *reply = msg_make(sip_default_mclass(), 0, reply_text, (ssize_t) strlen(reply_text));
 			if (reply) {
 				if (!tport_tsend(tp, reply, dt, TAG_END())) g_errors++;
@@ -274,6 +274,7 @@ static int run_bench(su_root_t *root, tport_t *server, tport_t *client,
 	unsigned next_send = 0;
 	int started = 0, rc = 1;
 	uint64_t start = 0, last_progress, last_reply_us = 0;
+	unsigned last_completed = 0;
 	struct rusage r0, r1;
 	int final_errors = 0;
 	last_progress = mono_us();
@@ -284,6 +285,10 @@ static int run_bench(su_root_t *root, tport_t *server, tport_t *client,
 	dst->tpn_canon = "127.0.0.1";
 	dst->tpn_port = sportbuf;
 	for (;;) {
+		if (g_completed != last_completed) {
+			last_completed = g_completed;
+			last_progress = mono_us();
+		}
 		if (!started && g_completed >= g_warm) {
 			start = mono_us();
 			if (getrusage(RUSAGE_SELF, &r0) != 0) goto out;

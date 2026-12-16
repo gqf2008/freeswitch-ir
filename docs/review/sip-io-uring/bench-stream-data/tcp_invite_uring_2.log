@@ -12,5 +12,5 @@ tls: rx_plain_bytes=0 tx_plain_bytes=0 raw_rx_bytes=0 raw_tx_bytes=0
 tls: want_read=0 want_write=0 close_notify_tx=0 close_notify_rx=0
 tls: fallback_activate=0 fallback_missing=0 errors=0 off_thread=0
 su_port async: submitted=84002 completed=84002 cancelled=2 cancel_pending=0 cancel_sqe=2 pending=20002 wakeups=20001
-{"mode":"uring","proto":"tcp","method":"INVITE","requests":20000,"wall_s":1.714128,"transactions_per_sec":11667.740,"cpu_us_per_request":85.6753,"cpu_ms_per_1000":85.6753,"p50_us":126.00,"p99_us":133.00,"p999_us":141.00}
+{"mode":"uring","proto":"tcp","method":"INVITE","requests":20000,"wall_s":1.726643,"transactions_per_sec":11583.170,"cpu_us_per_request":86.2853,"cpu_ms_per_1000":86.2853,"p50_us":127.00,"p99_us":134.00,"p999_us":156.00}
 rc=0

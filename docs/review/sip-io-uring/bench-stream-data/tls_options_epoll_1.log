@@ -1,2 +1,2 @@
-{"mode":"epoll","proto":"tls","method":"OPTIONS","requests":20000,"wall_s":2.641088,"transactions_per_sec":7572.637,"cpu_us_per_request":131.9869,"cpu_ms_per_1000":131.9869,"p50_us":8442.00,"p99_us":8595.00,"p999_us":8965.00}
+{"mode":"epoll","proto":"tls","method":"OPTIONS","requests":20000,"wall_s":2.613647,"transactions_per_sec":7652.143,"cpu_us_per_request":130.5876,"cpu_ms_per_1000":130.5876,"p50_us":8344.00,"p99_us":8565.00,"p999_us":10393.00}
 rc=0
