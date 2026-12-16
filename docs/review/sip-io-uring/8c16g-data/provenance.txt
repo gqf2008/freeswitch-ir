@@ -1,0 +1,24 @@
+date_utc: 2026-12-16T02:00:21Z
+ssh_alias: tap-gpu-01 (tap-ai-002 / 172.19.68.217)
+hostname: tap-ai-002
+kernel: 5.15.0-113-generic
+gcc (Ubuntu 11.4.0-1ubuntu1~22.04) 11.4.0
+model name	: Intel(R) Xeon(R) Gold 6133 CPU @ 2.50GHz
+---
+git_commit: 9ba6b3de4ce744bd466409ab4ff701e4f9a8715e
+sofia_version: 1.13.20
+c463fb877c79350da6cb156a95babb819bfad4d1f0664a3a4edbd4c00f54b42d  src/mod/endpoints/mod_sofia/test/test_io_uring_tport
+260d2365da3873c61b75fbb37536aadeefaad9c769038f58af0bf3fb904dfba3  src/mod/endpoints/mod_sofia/test/test_io_uring_tls
+287274d9524f32f85e22ca007a67ea1b28a09a35256cbb41139d2310f9aada2a  /storage/wosai/fs-deps/prefix/lib/libsofia-sip-ua.so.0.6.0
+test_io_uring_tport_ldd_sofia: 	libsofia-sip-ua.so.0 => /storage/wosai/fs-deps/prefix/lib/libsofia-sip-ua.so.0 (0x00007f3bf3bbe000)
+test_io_uring_tls_ldd_sofia: 	libsofia-sip-ua.so.0 => /storage/wosai/fs-deps/prefix/lib/libsofia-sip-ua.so.0 (0x00007f4cfee3a000)
+---
+scope_Cpus_allowed_list: 0-7
+scope_memory.max: 17179869184
+scope_pids.max: 115110
+scope_nproc: 8
+scope_command: systemd-run --scope --quiet -p AllowedCPUs=0-7 -p MemoryMax=16G -- bash -c ...
+test_io_uring_tport_build: make -C src/mod/endpoints/mod_sofia CFLAGS="-g -O2 -Wno-error=pedantic" test/test_io_uring_tport
+test_io_uring_tls_build: make -C src/mod/endpoints/mod_sofia CFLAGS="-g -O2 -Wno-error=pedantic" test/test_io_uring_tls
+tport_modes_command: TEST_REQUIRE_URING=1 timeout 120 sh test/test_io_uring_tport_modes.sh (exit 0, 6 PASS)
+tls_test_command: timeout 120 ./test/test_io_uring_tls (exit 0, PASS tls io_uring smoke)

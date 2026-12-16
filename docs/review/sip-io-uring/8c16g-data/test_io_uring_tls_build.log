@@ -1,0 +1,115 @@
+make: Entering directory '/storage/wosai/fs-8c16/src/mod/endpoints/mod_sofia'
+  CC       test/test_io_uring_tls-test_io_uring_tls.o
+  CC       test_test_io_uring_tls-sofia_io_uring_port.o
+  CC       test_test_io_uring_tls-sofia_io_uring_tport.o
+sofia_io_uring_tport.c: In function ‘sipu_tls_resolve_api’:
+sofia_io_uring_tport.c:2435:33: warning: ISO C forbids conversion of object pointer to function pointer type [-Wpedantic]
+ 2435 |                 if (!_fp) _fp = (__typeof__(g_tls_api.field)) dlsym(RTLD_DEFAULT, #field); \
+      |                                 ^
+sofia_io_uring_tport.c:2438:9: note: in expansion of macro ‘SIPU_TLS_RESOLVE’
+ 2438 |         SIPU_TLS_RESOLVE(BIO_s_mem);
+      |         ^~~~~~~~~~~~~~~~
+sofia_io_uring_tport.c:2435:33: warning: ISO C forbids conversion of object pointer to function pointer type [-Wpedantic]
+ 2435 |                 if (!_fp) _fp = (__typeof__(g_tls_api.field)) dlsym(RTLD_DEFAULT, #field); \
+      |                                 ^
+sofia_io_uring_tport.c:2439:9: note: in expansion of macro ‘SIPU_TLS_RESOLVE’
+ 2439 |         SIPU_TLS_RESOLVE(BIO_new);
+      |         ^~~~~~~~~~~~~~~~
+sofia_io_uring_tport.c:2435:33: warning: ISO C forbids conversion of object pointer to function pointer type [-Wpedantic]
+ 2435 |                 if (!_fp) _fp = (__typeof__(g_tls_api.field)) dlsym(RTLD_DEFAULT, #field); \
+      |                                 ^
+sofia_io_uring_tport.c:2440:9: note: in expansion of macro ‘SIPU_TLS_RESOLVE’
+ 2440 |         SIPU_TLS_RESOLVE(BIO_free);
+      |         ^~~~~~~~~~~~~~~~
+sofia_io_uring_tport.c:2435:33: warning: ISO C forbids conversion of object pointer to function pointer type [-Wpedantic]
+ 2435 |                 if (!_fp) _fp = (__typeof__(g_tls_api.field)) dlsym(RTLD_DEFAULT, #field); \
+      |                                 ^
+sofia_io_uring_tport.c:2441:9: note: in expansion of macro ‘SIPU_TLS_RESOLVE’
+ 2441 |         SIPU_TLS_RESOLVE(BIO_read);
+      |         ^~~~~~~~~~~~~~~~
+sofia_io_uring_tport.c:2435:33: warning: ISO C forbids conversion of object pointer to function pointer type [-Wpedantic]
+ 2435 |                 if (!_fp) _fp = (__typeof__(g_tls_api.field)) dlsym(RTLD_DEFAULT, #field); \
+      |                                 ^
+sofia_io_uring_tport.c:2442:9: note: in expansion of macro ‘SIPU_TLS_RESOLVE’
+ 2442 |         SIPU_TLS_RESOLVE(BIO_write);
+      |         ^~~~~~~~~~~~~~~~
+sofia_io_uring_tport.c:2435:33: warning: ISO C forbids conversion of object pointer to function pointer type [-Wpedantic]
+ 2435 |                 if (!_fp) _fp = (__typeof__(g_tls_api.field)) dlsym(RTLD_DEFAULT, #field); \
+      |                                 ^
+sofia_io_uring_tport.c:2443:9: note: in expansion of macro ‘SIPU_TLS_RESOLVE’
+ 2443 |         SIPU_TLS_RESOLVE(BIO_ctrl);
+      |         ^~~~~~~~~~~~~~~~
+sofia_io_uring_tport.c:2435:33: warning: ISO C forbids conversion of object pointer to function pointer type [-Wpedantic]
+ 2435 |                 if (!_fp) _fp = (__typeof__(g_tls_api.field)) dlsym(RTLD_DEFAULT, #field); \
+      |                                 ^
+sofia_io_uring_tport.c:2444:9: note: in expansion of macro ‘SIPU_TLS_RESOLVE’
+ 2444 |         SIPU_TLS_RESOLVE(SSL_set_bio);
+      |         ^~~~~~~~~~~~~~~~
+sofia_io_uring_tport.c:2435:33: warning: ISO C forbids conversion of object pointer to function pointer type [-Wpedantic]
+ 2435 |                 if (!_fp) _fp = (__typeof__(g_tls_api.field)) dlsym(RTLD_DEFAULT, #field); \
+      |                                 ^
+sofia_io_uring_tport.c:2445:9: note: in expansion of macro ‘SIPU_TLS_RESOLVE’
+ 2445 |         SIPU_TLS_RESOLVE(SSL_read);
+      |         ^~~~~~~~~~~~~~~~
+sofia_io_uring_tport.c:2435:33: warning: ISO C forbids conversion of object pointer to function pointer type [-Wpedantic]
+ 2435 |                 if (!_fp) _fp = (__typeof__(g_tls_api.field)) dlsym(RTLD_DEFAULT, #field); \
+      |                                 ^
+sofia_io_uring_tport.c:2446:9: note: in expansion of macro ‘SIPU_TLS_RESOLVE’
+ 2446 |         SIPU_TLS_RESOLVE(SSL_write);
+      |         ^~~~~~~~~~~~~~~~
+sofia_io_uring_tport.c:2435:33: warning: ISO C forbids conversion of object pointer to function pointer type [-Wpedantic]
+ 2435 |                 if (!_fp) _fp = (__typeof__(g_tls_api.field)) dlsym(RTLD_DEFAULT, #field); \
+      |                                 ^
+sofia_io_uring_tport.c:2447:9: note: in expansion of macro ‘SIPU_TLS_RESOLVE’
+ 2447 |         SIPU_TLS_RESOLVE(SSL_get_error);
+      |         ^~~~~~~~~~~~~~~~
+sofia_io_uring_tport.c:2435:33: warning: ISO C forbids conversion of object pointer to function pointer type [-Wpedantic]
+ 2435 |                 if (!_fp) _fp = (__typeof__(g_tls_api.field)) dlsym(RTLD_DEFAULT, #field); \
+      |                                 ^
+sofia_io_uring_tport.c:2448:9: note: in expansion of macro ‘SIPU_TLS_RESOLVE’
+ 2448 |         SIPU_TLS_RESOLVE(SSL_pending);
+      |         ^~~~~~~~~~~~~~~~
+sofia_io_uring_tport.c:2435:33: warning: ISO C forbids conversion of object pointer to function pointer type [-Wpedantic]
+ 2435 |                 if (!_fp) _fp = (__typeof__(g_tls_api.field)) dlsym(RTLD_DEFAULT, #field); \
+      |                                 ^
+sofia_io_uring_tport.c:2449:9: note: in expansion of macro ‘SIPU_TLS_RESOLVE’
+ 2449 |         SIPU_TLS_RESOLVE(SSL_shutdown);
+      |         ^~~~~~~~~~~~~~~~
+sofia_io_uring_tport.c:2435:33: warning: ISO C forbids conversion of object pointer to function pointer type [-Wpedantic]
+ 2435 |                 if (!_fp) _fp = (__typeof__(g_tls_api.field)) dlsym(RTLD_DEFAULT, #field); \
+      |                                 ^
+sofia_io_uring_tport.c:2450:9: note: in expansion of macro ‘SIPU_TLS_RESOLVE’
+ 2450 |         SIPU_TLS_RESOLVE(SSL_get_shutdown);
+      |         ^~~~~~~~~~~~~~~~
+sofia_io_uring_tport.c:2435:33: warning: ISO C forbids conversion of object pointer to function pointer type [-Wpedantic]
+ 2435 |                 if (!_fp) _fp = (__typeof__(g_tls_api.field)) dlsym(RTLD_DEFAULT, #field); \
+      |                                 ^
+sofia_io_uring_tport.c:2451:9: note: in expansion of macro ‘SIPU_TLS_RESOLVE’
+ 2451 |         SIPU_TLS_RESOLVE(SSL_is_init_finished);
+      |         ^~~~~~~~~~~~~~~~
+sofia_io_uring_tport.c:2435:33: warning: ISO C forbids conversion of object pointer to function pointer type [-Wpedantic]
+ 2435 |                 if (!_fp) _fp = (__typeof__(g_tls_api.field)) dlsym(RTLD_DEFAULT, #field); \
+      |                                 ^
+sofia_io_uring_tport.c:2452:9: note: in expansion of macro ‘SIPU_TLS_RESOLVE’
+ 2452 |         SIPU_TLS_RESOLVE(SSL_free);
+      |         ^~~~~~~~~~~~~~~~
+sofia_io_uring_tport.c:2435:33: warning: ISO C forbids conversion of object pointer to function pointer type [-Wpedantic]
+ 2435 |                 if (!_fp) _fp = (__typeof__(g_tls_api.field)) dlsym(RTLD_DEFAULT, #field); \
+      |                                 ^
+sofia_io_uring_tport.c:2453:9: note: in expansion of macro ‘SIPU_TLS_RESOLVE’
+ 2453 |         SIPU_TLS_RESOLVE(SSL_CTX_free);
+      |         ^~~~~~~~~~~~~~~~
+sofia_io_uring_tport.c:2435:33: warning: ISO C forbids conversion of object pointer to function pointer type [-Wpedantic]
+ 2435 |                 if (!_fp) _fp = (__typeof__(g_tls_api.field)) dlsym(RTLD_DEFAULT, #field); \
+      |                                 ^
+sofia_io_uring_tport.c:2454:9: note: in expansion of macro ‘SIPU_TLS_RESOLVE’
+ 2454 |         SIPU_TLS_RESOLVE(SSL_CTX_up_ref);
+      |         ^~~~~~~~~~~~~~~~
+sofia_io_uring_tport.c:2435:33: warning: ISO C forbids conversion of object pointer to function pointer type [-Wpedantic]
+ 2435 |                 if (!_fp) _fp = (__typeof__(g_tls_api.field)) dlsym(RTLD_DEFAULT, #field); \
+      |                                 ^
+sofia_io_uring_tport.c:2455:9: note: in expansion of macro ‘SIPU_TLS_RESOLVE’
+ 2455 |         SIPU_TLS_RESOLVE(ERR_clear_error);
+      |         ^~~~~~~~~~~~~~~~
+  CCLD     test/test_io_uring_tls
+make: Leaving directory '/storage/wosai/fs-8c16/src/mod/endpoints/mod_sofia'
