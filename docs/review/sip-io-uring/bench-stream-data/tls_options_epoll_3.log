@@ -1,0 +1,2 @@
+{"mode":"epoll","proto":"tls","method":"OPTIONS","requests":20000,"wall_s":2.652909,"transactions_per_sec":7538.894,"cpu_us_per_request":132.5463,"cpu_ms_per_1000":132.5463,"p50_us":8476.00,"p99_us":8755.00,"p999_us":9035.00}
+rc=0

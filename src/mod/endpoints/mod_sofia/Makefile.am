@@ -46,7 +46,7 @@ test_sipp_based_tests_LDADD = libsofiamod.la $(SOFIA_SIP_LIBS)
 TESTS = test/test_sofia_funcs.sh test/test_nuafail test/test_603plus
 #TESTS += test/test_run_sipp.sh
 
-EXTRA_DIST = test/io_uring_stub/switch.h test/test_io_uring_tport_modes.sh COPYING.LGPL-2.1 COPYRIGHTS.sofia-sip
+EXTRA_DIST = test/io_uring_stub/switch.h test/tls_fixture_pem.h test/test_io_uring_tport_modes.sh COPYING.LGPL-2.1 COPYRIGHTS.sofia-sip
 
 if ISLINUX
 mod_sofia_la_LIBADD += -ldl
@@ -60,6 +60,12 @@ test_sip_io_bench_SOURCES = test/sip_io_bench.c sofia_io_uring_port.c sofia_io_u
 test_sip_io_bench_CFLAGS = $(AM_CFLAGS) $(SOFIA_SIP_CFLAGS) -I$(srcdir)/test/io_uring_stub -DSIPU_TEST_STANDALONE -include $(srcdir)/test/io_uring_stub/switch.h
 test_sip_io_bench_LDFLAGS = $(AM_LDFLAGS) -avoid-version -no-undefined
 test_sip_io_bench_LDADD = $(SOFIA_SIP_LIBS) -lpthread -ldl
+
+noinst_PROGRAMS += test/sip_io_bench_stream
+test_sip_io_bench_stream_SOURCES = test/sip_io_bench_stream.c sofia_io_uring_port.c sofia_io_uring_tport.c
+test_sip_io_bench_stream_CFLAGS = $(AM_CFLAGS) $(SOFIA_SIP_CFLAGS) $(openssl_CFLAGS) -I$(srcdir)/test/io_uring_stub -DSIPU_TEST_STANDALONE -include $(srcdir)/test/io_uring_stub/switch.h
+test_sip_io_bench_stream_LDFLAGS = $(AM_LDFLAGS) -avoid-version -no-undefined
+test_sip_io_bench_stream_LDADD = $(SOFIA_SIP_LIBS) $(openssl_LIBS) -lpthread -ldl
 
 noinst_PROGRAMS += test/test_io_uring_tport
 TESTS += test/test_io_uring_tport_modes.sh
