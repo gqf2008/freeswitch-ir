@@ -1,0 +1,27 @@
+date_utc: 2026-12-16T01:20:00Z
+ssh_alias: tap-gpu-01 (resolves to tap-ai-002 / 172.19.68.217)
+hostname: tap-ai-002
+kernel: 5.15.0-113-generic
+model name	: Intel(R) Xeon(R) Gold 6133 CPU @ 2.50GHz
+MemTotal:       98432032 kB
+CPU(s):                             80
+Thread(s) per core:                 2
+Core(s) per socket:                 20
+Socket(s):                          2
+NUMA node(s):                       2
+NUMA node0 CPU(s):                  0-19,40-59
+NUMA node1 CPU(s):                  20-39,60-79
+---
+git_commit: 9ba6b3de4ce744bd466409ab4ff701e4f9a8715e
+CFLAGS: -O3 -g -march=native -mtune=native -Wno-error=array-bounds
+439cf96f7ba13ccc6be1e4f54c328e39c419a32c272be22ba00034b76c393a4e  .libs/libfreeswitch.so
+a5cc83b25d35fcc958023e9badd63abe984c46b723f599076870c4473512f317  tools/media-plane-bench/fs_stage0.c
+78bac0a3770a1788aeb35195657619a9fa5763aa060baa50f5210ca669634ed0  tools/media-plane-bench/.libs/fs_stage0
+86e86845c2130673a01de98704e902851ebc95188930b72efda8c897b36cee40  tools/media-plane-bench/conf-stage1-2-uring/freeswitch.xml
+0085433f582df16f6e5b1340ce9dfa62de1ff80520f2f63801d83e7d55fbc510  tools/media-plane-bench/conf-stage1-5-uring/freeswitch.xml
+021478acbc649ae8be6e9da27d38942e19b6254035eca750128d865636b5448e  tools/media-plane-bench/conf-stage1-8-uring/freeswitch.xml
+---
+scope_Cpus_allowed_list: 0-31
+scope_memory.max: 17179869184
+scope_pids.max: 115110
+scope_nproc: 32

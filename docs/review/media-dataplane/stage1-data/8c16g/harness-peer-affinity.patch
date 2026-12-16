@@ -1,0 +1,25 @@
+--- /tmp/fs_stage0_172_orig.c	2026-12-16 09:05:27.481669711 +0800
++++ /storage/wosai/fs-8c16/tools/media-plane-bench/fs_stage0.c	2026-12-16 09:12:40.983827863 +0800
+@@ -39,6 +39,7 @@
+ #include <arpa/inet.h>
+ #include <sys/wait.h>
+ #include <sys/resource.h>
++#include <sched.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+ #include <dlfcn.h>
+@@ -1715,7 +1716,14 @@
+ 		pid_t pid = fork();
+ 		if (pid == 0) {
+ 			int rc;
++			const char *peer_cpu_env = getenv("FS_PEER_CPU_START");
+ 			g_worker_idx = i;
++			if (peer_cpu_env) {
++				cpu_set_t cset; int base = atoi(peer_cpu_env); int k;
++				CPU_ZERO(&cset);
++				for (k = 0; k < 24; k++) CPU_SET(base + k, &cset);
++				sched_setaffinity(0, sizeof(cset), &cset);
++			}
+ 			if (getenv("FS_PEER_NICE")) nice(atoi(getenv("FS_PEER_NICE")));
+ 			rc = child_run(s0, s1 - s0);
+ 			_exit(rc);
