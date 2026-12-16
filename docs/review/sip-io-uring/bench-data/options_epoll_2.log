@@ -1,0 +1,2 @@
+server bound 127.0.0.1:53346 root=epoll
+{"mode":"epoll","method":"OPTIONS","requests":20000,"wall_s":0.832029,"transactions_per_sec":24037.624,"cpu_us_per_request":71.4390,"cpu_ms_per_1000":71.4390,"p50_us":2659.00,"p99_us":2686.00,"p999_us":2803.00,"timeouts":20927}

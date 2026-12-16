@@ -55,6 +55,12 @@ libsofiamod_la_SOURCES += sofia_io_uring_tls_anchor.c
 libsofiamod_la_CFLAGS += $(openssl_CFLAGS) -DSIPU_TLS_STATIC_ANCHORS
 mod_sofia_la_LIBADD += $(openssl_LIBS)
 endif
+noinst_PROGRAMS += test/sip_io_bench
+test_sip_io_bench_SOURCES = test/sip_io_bench.c sofia_io_uring_port.c sofia_io_uring_tport.c
+test_sip_io_bench_CFLAGS = $(AM_CFLAGS) $(SOFIA_SIP_CFLAGS) -I$(srcdir)/test/io_uring_stub -DSIPU_TEST_STANDALONE -include $(srcdir)/test/io_uring_stub/switch.h
+test_sip_io_bench_LDFLAGS = $(AM_LDFLAGS) -avoid-version -no-undefined
+test_sip_io_bench_LDADD = $(SOFIA_SIP_LIBS) -lpthread -ldl
+
 noinst_PROGRAMS += test/test_io_uring_tport
 TESTS += test/test_io_uring_tport_modes.sh
 test_test_io_uring_tport_SOURCES = test/test_io_uring_tport.c sofia_io_uring_port.c sofia_io_uring_tport.c
