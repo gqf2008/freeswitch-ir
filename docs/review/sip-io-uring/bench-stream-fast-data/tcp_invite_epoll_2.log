@@ -1,0 +1,2 @@
+{"mode":"epoll","proto":"tcp","method":"INVITE","requests":20000,"wall_s":1.588954,"transactions_per_sec":12586.897,"cpu_us_per_request":79.4149,"cpu_ms_per_1000":79.4149,"p50_us":144.00,"p99_us":150.00,"p999_us":162.00}
+rc=0

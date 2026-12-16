@@ -1,0 +1,12 @@
+packet_io: enabled=1 installed=1
+rx_packets=8386 rx_bytes=3927111 rx_errors=0
+tx_submitted=9003 tx_completed=9003 tx_bytes=5418204 tx_errors=0
+arm_errors=0 submit_errors=0 send_queue_full=0
+fallback: disabled=0 version=0 sigcomp=0 no_port=0 dup=0 arm=0
+poll_filtered=1 states_created=4 states_destroyed=3
+tls: handshakes=3 active=0 ssl_read_calls=9003 ssl_write_calls=9000
+tls: rx_plain_bytes=3666111 tx_plain_bytes=5157111 raw_rx_bytes=3927111 raw_tx_bytes=5418204
+tls: want_read=3 want_write=0 close_notify_tx=3 close_notify_rx=0
+tls: fallback_activate=0 fallback_missing=0 errors=0 off_thread=0
+su_port async: submitted=17393 completed=17392 cancelled=0 cancel_pending=0 cancel_sqe=0 pending=1 wakeups=1
+

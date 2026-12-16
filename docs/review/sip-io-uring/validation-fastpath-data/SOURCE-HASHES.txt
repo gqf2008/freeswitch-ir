@@ -1,0 +1,6 @@
+a661df2d2bf2fcb53696c1d550b6c1591e22f0a2e0c45cd5604941eb0708a50b  src/mod/endpoints/mod_sofia/sofia_io_uring_tport.c
+534332c9b934eb03bdabb321872dd7600ec4a76ab0bf9972e96778be7b163b4d  src/mod/endpoints/mod_sofia/test/test_io_uring_tport.c
+08eb1e1a1c52b55a49b7a522842e57f3b31bdc316e10535d857f0e3fad34e7ee  src/mod/endpoints/mod_sofia/test/test_io_uring_tls.c
+1366cf71b190ad6d6e84d8c660fcb478879bb383ab593885f5d4551b9c2bedc7  /storage/wosai/fs-8c16/src/mod/endpoints/mod_sofia/test/test_io_uring_tport
+e48eb882c35eb014606d6b7af1ac311ad628001fcb1af30ce9300172cebe9ae9  /storage/wosai/fs-8c16/src/mod/endpoints/mod_sofia/test/test_io_uring_tls
+8f97378cfd706274585e4510754fb040fa1c57a7a31e536074a160ac91147431  /storage/wosai/fs-8c16/src/mod/endpoints/mod_sofia/test/sip_io_bench_stream

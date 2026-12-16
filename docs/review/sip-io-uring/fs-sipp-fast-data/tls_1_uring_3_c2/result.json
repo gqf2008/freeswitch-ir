@@ -1,0 +1,32 @@
+{
+  "mode": "uring",
+  "proto": "tls",
+  "connection_mode": "1",
+  "clients": 2,
+  "round": 3,
+  "rate_target": 500,
+  "warmup_quiesce_ms": 122,
+  "measured_quiesce_ms": 121,
+  "calls_target": 2000,
+  "sipp_rc": 0,
+  "successful_calls": 2000,
+  "failed_calls": 0,
+  "wall_s": 9.227337217,
+  "client_wall_s": 9.08,
+  "fs_cpu_s": 17.17,
+  "fs_cpu_us_per_success": 8585.0,
+  "fs_cores": 1.8607751723180577,
+  "sipp_time": {
+    "user_s": 0.5700000000000001,
+    "sys_s": 0.36,
+    "wall_s": 9.08,
+    "maxrss_kb": 26452.0
+  },
+  "rtt_samples": 2000,
+  "rtt_mean_ms": 5.7820135,
+  "rtt_p50_ms": 4.0,
+  "rtt_p99_ms": 24.0,
+  "rtt_p999_ms": 48.0,
+  "stats_before": "packet_io: enabled=1 installed=1\nrx_packets=0 rx_bytes=0 rx_errors=0\ntx_submitted=0 tx_completed=0 tx_bytes=0 tx_errors=0\ntx_sync=0 tx_sync_bytes=0\narm_errors=0 submit_errors=0 send_queue_full=0\nfallback: disabled=0 version=0 sigcomp=0 no_port=0 dup=0 arm=0\npoll_filtered=1 states_created=1 states_destroyed=0\ntls: handshakes=0 active=0 ssl_read_calls=0 ssl_write_calls=0\ntls: rx_plain_bytes=0 tx_plain_bytes=0 raw_rx_bytes=0 raw_tx_bytes=0\ntls: want_read=0 want_write=0 close_notify_tx=0 close_notify_rx=0\ntls: fallback_activate=0 fallback_missing=0 errors=0 off_thread=0\nsu_port async: submitted=1 completed=0 cancelled=0 cancel_pending=0 cancel_sqe=0 pending=1 wakeups=1\n\n",
+  "stats_after": "packet_io: enabled=1 installed=1\nrx_packets=7907 rx_bytes=3927111 rx_errors=0\ntx_submitted=0 tx_completed=0 tx_bytes=5418204 tx_errors=0\ntx_sync=9003 tx_sync_bytes=5418204\narm_errors=0 submit_errors=0 send_queue_full=0\nfallback: disabled=0 version=0 sigcomp=0 no_port=0 dup=0 arm=0\npoll_filtered=1 states_created=4 states_destroyed=3\ntls: handshakes=3 active=0 ssl_read_calls=9003 ssl_write_calls=9000\ntls: rx_plain_bytes=3666111 tx_plain_bytes=5157111 raw_rx_bytes=3927111 raw_tx_bytes=5418204\ntls: want_read=3 want_write=0 close_notify_tx=3 close_notify_rx=0\ntls: fallback_activate=0 fallback_missing=0 errors=0 off_thread=0\nsu_port async: submitted=7911 completed=7910 cancelled=0 cancel_pending=0 cancel_sqe=0 pending=1 wakeups=1\n\n"
+}

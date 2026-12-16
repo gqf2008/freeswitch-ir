@@ -80,6 +80,8 @@ static volatile void *g_anchor_12, *g_anchor_13, *g_anchor_14, *g_anchor_15;
 static volatile void *g_anchor_16, *g_anchor_17;
 extern void sipu_tport_test_tls_inject(int op, int kind, int count);
 extern void sipu_tport_test_tls_mark_read_shut(tport_t *tp);
+extern void sipu_tport_test_sync_inject(int kind, int count, size_t bytes);
+extern void sipu_tport_test_disable_sync_send(int disabled);
 __attribute__((weak)) void *tport_wss_create_ssl_ctx(const char *dir)
 {
 	(void) dir;
@@ -146,6 +148,7 @@ struct rx_capture {
 	size_t fromlen;
 };
 static struct rx_capture g_srv_rx, g_cli_rx;
+static char g_rx_sequence[16384];
 static int g_srv_errors, g_cli_errors;
 static int g_auto_reply, g_auto_reply_sent;
 struct off_thread_arg { tport_t *sec; tp_name_t *dst; };
@@ -179,6 +182,17 @@ static void copy_rx(struct rx_capture *cap, msg_t *msg)
 		len = msg_buf_committed(msg);
 	} else {
 		data = text;
+	}
+	if (text) {
+		const char *cid = strstr(text, "Call-ID: ");
+		if (cid) {
+			const char *e = strstr(cid, "\r\n");
+			size_t used = strlen(g_rx_sequence);
+			if (e && used + (size_t) (e - cid) + 2 < sizeof(g_rx_sequence)) {
+				memcpy(g_rx_sequence + used, cid, (size_t) (e - cid));
+				strcpy(g_rx_sequence + used + (size_t) (e - cid), "\n");
+			}
+		}
 	}
 	if (len > sizeof(cap->buf) - 1) len = sizeof(cap->buf) - 1;
 	if (data && len) memcpy(cap->buf, data, len);
@@ -740,6 +754,217 @@ static int do_tls_fault_fatal_test(su_root_t *root, char *certdir)
 	return 0;
 }
 
+static int do_tls_sync_inject_test(su_root_t *root, char *certdir)
+{
+	tport_t *server, *client, *cli_sec = NULL;
+	tp_name_t stpn[1], ctpn[1], dst[1], dt[1];
+	const char *transports[] = { "tls", NULL };
+	char sportbuf[16], dport[16];
+	long sync0, syncb0, err0, qsub, qcomp, qsync, qsyncb;
+	int i;
+	if (make_cert_dir((char *) certdir, 256) != 0) return 1;
+	memset(stpn, 0, sizeof(stpn));
+	stpn->tpn_proto = "tls"; stpn->tpn_host = "127.0.0.1";
+	stpn->tpn_canon = "127.0.0.1"; stpn->tpn_port = "0";
+	server = tport_tcreate(g_srv_stack, tp_class, root, TAG_END());
+	if (!server || tport_tbind(server, stpn, transports, TPTAG_SERVER(1),
+							   TPTAG_CERTIFICATE(certdir), TAG_END()) != 0) {
+		if (server) tport_destroy(server);
+		return 1;
+	}
+	memset(ctpn, 0, sizeof(ctpn));
+	ctpn->tpn_proto = "*"; ctpn->tpn_host = "*"; ctpn->tpn_canon = "*"; ctpn->tpn_port = "*";
+	client = tport_tcreate(g_cli_stack, tp_class, root, TAG_END());
+	if (!client || tport_tbind(client, ctpn, transports, TPTAG_SERVER(0),
+							   TPTAG_CERTIFICATE(certdir), TAG_END()) != 0) {
+		if (client) tport_destroy(client);
+		tport_destroy(server);
+		return 1;
+	}
+	snprintf(sportbuf, sizeof(sportbuf), "%s", tport_name(tport_primaries(server))->tpn_port);
+	memset(dst, 0, sizeof(dst));
+	dst->tpn_proto = "tls"; dst->tpn_host = "127.0.0.1";
+	dst->tpn_canon = "127.0.0.1"; dst->tpn_port = sportbuf;
+	g_srv_rx.count = 0; g_cli_rx.count = 0;
+	g_rx_sequence[0] = 0;
+	sync0 = stats_value("tx_sync=");
+	syncb0 = stats_value("tx_sync_bytes=");
+	err0 = stats_value("errors=");
+	for (i = 0; i < 4; i++) {
+		char msg[512];
+		msg_t *m;
+		tport_t *sent;
+		const char *id = i == 0 ? "sync-partial" : i == 1 ? "sync-eagain" : i == 2 ? "sync-eintr" : "sync-normal";
+		int server_reply = (i & 1);
+		int len = snprintf(msg, sizeof(msg),
+			"%s\r\n"
+			"Via: SIP/2.0/TLS 127.0.0.1;branch=z9hG4bK-sync%d\r\n"
+			"From: <sip:sync@127.0.0.1>;tag=1\r\n"
+			"To: <sip:127.0.0.1>;tag=2\r\n"
+			"Call-ID: %s\r\n"
+			"CSeq: %d OPTIONS\r\n"
+			"Content-Length: 0\r\n\r\n",
+			server_reply ? "SIP/2.0 200 OK" : "OPTIONS sip:127.0.0.1 SIP/2.0",
+			i, id, i + 1);
+		if (i == 0) sipu_tport_test_sync_inject(3, 1, 17);
+		else if (i == 1) sipu_tport_test_sync_inject(1, 1, 0);
+		else if (i == 2) sipu_tport_test_sync_inject(2, 1, 0);
+		else sipu_tport_test_sync_inject(0, 0, 0);
+		m = msg_make(sip_default_mclass(), 0, msg, (ssize_t) len);
+		if (server_reply) {
+			if (g_srv_rx.from.su_family == AF_INET)
+				snprintf(dport, sizeof(dport), "%u", ntohs(g_srv_rx.from.su_port));
+			else
+				snprintf(dport, sizeof(dport), "%u", ntohs(g_srv_rx.from.su_sin6.sin6_port));
+			memset(dt, 0, sizeof(dt));
+			dt->tpn_proto = "tls"; dt->tpn_host = "127.0.0.1";
+			dt->tpn_canon = "127.0.0.1"; dt->tpn_port = dport;
+			sent = m ? tport_tsend(server, m, dt, TAG_END()) : NULL;
+		} else {
+			sent = m ? tport_tsend(client, m, dst, TAG_END()) : NULL;
+		}
+		if (!sent) {
+			fprintf(stderr, "tls-sync-inject: send %d failed errno=%d\n", i, errno);
+			if (m) msg_destroy(m);
+			sipu_tport_test_sync_inject(0, 0, 0);
+			tport_destroy(client); tport_destroy(server); return 1;
+		}
+		if (i == 0) cli_sec = sent;
+		msg_destroy(m);
+		if (server_reply) {
+			if (!step_until(root, &g_cli_rx.count, (i + 1) / 2, 5000) ||
+				!strstr(g_cli_rx.buf, id)) {
+				fprintf(stderr, "tls-sync-inject: client missing %s count=%d\n", id, g_cli_rx.count);
+				tport_destroy(client); tport_destroy(server); return 1;
+			}
+		} else {
+			if (!step_until(root, &g_srv_rx.count, (i + 2) / 2, 5000) ||
+				!strstr(g_srv_rx.buf, id)) {
+				fprintf(stderr, "tls-sync-inject: server missing %s count=%d\n", id, g_srv_rx.count);
+				tport_destroy(client); tport_destroy(server); return 1;
+			}
+		}
+		if (i == 0 && stats_value("tx_sync_bytes=") != syncb0 + 17) {
+			fprintf(stderr, "tls-sync-inject: partial prefix bytes=%ld expected=%ld\n",
+					stats_value("tx_sync_bytes="), syncb0 + 17);
+			tport_destroy(client); tport_destroy(server); return 1;
+		}
+		if ((i == 1 || i == 2) && stats_value("tx_sync_bytes=") != syncb0 + 17) {
+			fprintf(stderr, "tls-sync-inject: retry changed sync bytes=%ld expected=%ld\n",
+					stats_value("tx_sync_bytes="), syncb0 + 17);
+			tport_destroy(client); tport_destroy(server); return 1;
+		}
+	}
+	/* Queue a second record behind an in-flight partial write.  Keep the
+	 * second send disabled from the direct path until it is received. */
+	qsub = stats_value("tx_submitted=");
+	qcomp = stats_value("tx_completed=");
+	qsync = stats_value("tx_sync=");
+	qsyncb = stats_value("tx_sync_bytes=");
+	{
+		int k;
+		for (k = 0; k < 2; k++) {
+			char msg[512];
+			msg_t *m;
+			tport_t *sent;
+			const char *id = k == 0 ? "sync-queue-a" : "sync-queue-b";
+			int len = snprintf(msg, sizeof(msg),
+				"OPTIONS sip:127.0.0.1 SIP/2.0\r\n"
+				"Via: SIP/2.0/TLS 127.0.0.1;branch=z9hG4bK-queue%d\r\n"
+				"From: <sip:sync@127.0.0.1>;tag=1\r\n"
+				"To: <sip:127.0.0.1>;tag=2\r\n"
+				"Call-ID: %s\r\n"
+				"CSeq: %d OPTIONS\r\n"
+				"Content-Length: 0\r\n\r\n", k, id, k + 5);
+			if (k == 0) sipu_tport_test_sync_inject(3, 1, 17);
+			else sipu_tport_test_disable_sync_send(1);
+			m = msg_make(sip_default_mclass(), 0, msg, (ssize_t) len);
+			sent = m ? tport_tsend(client, m, dst, TAG_END()) : NULL;
+			if (!sent) {
+				fprintf(stderr, "tls-sync-inject: queued send %d failed errno=%d\n", k, errno);
+				if (m) msg_destroy(m);
+				sipu_tport_test_disable_sync_send(0);
+				tport_destroy(client); tport_destroy(server); return 1;
+			}
+			msg_destroy(m);
+		}
+	}
+	if (!step_until(root, &g_srv_rx.count, 4, 5000)) {
+		fprintf(stderr, "tls-sync-inject: queue receive count=%d\n", g_srv_rx.count);
+		sipu_tport_test_disable_sync_send(0);
+		tport_destroy(client); tport_destroy(server); return 1;
+	}
+	{
+		const char *qa = strstr(g_rx_sequence, "sync-queue-a");
+		const char *qb = strstr(g_rx_sequence, "sync-queue-b");
+		if (!qa || !qb || qa > qb) {
+			fprintf(stderr, "tls-sync-inject: queue order invalid\n");
+			sipu_tport_test_disable_sync_send(0);
+			tport_destroy(client); tport_destroy(server); return 1;
+		}
+	}
+	sipu_tport_test_disable_sync_send(0);
+	if (stats_value("tx_submitted=") != qsub + 2 ||
+		stats_value("tx_completed=") != qcomp + 2 ||
+		stats_value("tx_sync=") != qsync ||
+		stats_value("tx_sync_bytes=") != qsyncb + 17) {
+		fprintf(stderr, "tls-sync-inject: queued FIFO accounting mismatch sub=%ld/%ld comp=%ld/%ld sync=%ld/%ld syncb=%ld/%ld\n",
+				stats_value("tx_submitted="), qsub + 2,
+				stats_value("tx_completed="), qcomp + 2,
+				stats_value("tx_sync="), qsync,
+				stats_value("tx_sync_bytes="), qsyncb + 17);
+		tport_destroy(client); tport_destroy(server); return 1;
+	}
+	/* Keep the disable hook active until this forced-async message is
+	 * received, then restore normal direct-send behavior. */
+	{
+		char msg[512];
+		msg_t *m;
+		tport_t *sent;
+		int len = snprintf(msg, sizeof(msg),
+			"OPTIONS sip:127.0.0.1 SIP/2.0\r\n"
+			"Via: SIP/2.0/TLS 127.0.0.1;branch=z9hG4bK-forced\r\n"
+			"From: <sip:sync@127.0.0.1>;tag=1\r\n"
+			"To: <sip:127.0.0.1>;tag=2\r\n"
+			"Call-ID: sync-forced-async\r\n"
+			"CSeq: 7 OPTIONS\r\n"
+			"Content-Length: 0\r\n\r\n");
+		sipu_tport_test_disable_sync_send(1);
+		m = msg_make(sip_default_mclass(), 0, msg, (ssize_t) len);
+		sent = m ? tport_tsend(client, m, dst, TAG_END()) : NULL;
+		if (!sent) {
+			fprintf(stderr, "tls-sync-inject: forced async send failed errno=%d\n", errno);
+			if (m) msg_destroy(m);
+			sipu_tport_test_disable_sync_send(0);
+			tport_destroy(client); tport_destroy(server); return 1;
+		}
+		msg_destroy(m);
+	}
+	if (!step_until(root, &g_srv_rx.count, 5, 5000) || !strstr(g_srv_rx.buf, "sync-forced-async")) {
+		fprintf(stderr, "tls-sync-inject: forced async missing count=%d\n", g_srv_rx.count);
+		sipu_tport_test_disable_sync_send(0);
+		tport_destroy(client); tport_destroy(server); return 1;
+	}
+	sipu_tport_test_disable_sync_send(0);
+	if (stats_value("tx_completed=") != stats_value("tx_submitted=") ||
+		stats_value("tx_sync=") != sync0 + 1 ||
+		stats_value("errors=") != err0) {
+		fprintf(stderr, "tls-sync-inject: accounting/error mismatch\n");
+		tport_destroy(client); tport_destroy(server); return 1;
+	}
+	tport_shutdown(cli_sec, 2);
+	for (i = 0; i < 20; i++) su_root_step(root, 1);
+	tport_destroy(client);
+	tport_destroy(server);
+	for (i = 0; i < 20; i++) su_root_step(root, 1);
+	if (stats_value("active=") != 0 || stats_value("errors=") != err0) {
+		fprintf(stderr, "tls-sync-inject: shutdown active/errors=%ld/%ld\n",
+				stats_value("active="), stats_value("errors="));
+		return 1;
+	}
+	return 0;
+}
+
 static int do_tls_eof_reply_test(su_root_t *root, char *certdir)
 {
 	tport_t *server;
@@ -1222,6 +1447,7 @@ int main(void)
 		return 77;
 	}
 	if (do_tls_basic_test(root, certdir) != 0) fail = 1;
+	if (!fail && do_tls_sync_inject_test(root, certdir) != 0) fail = 1;
 	if (!fail && do_tls_eof_reply_test(root, certdir) != 0) fail = 1;
 	if (!fail && do_tls_activation_fallback_test(root, certdir) != 0) fail = 1;
 	if (!fail && do_tls_oversize_test(root, certdir) != 0) fail = 1;

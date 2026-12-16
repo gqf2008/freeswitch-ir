@@ -412,6 +412,8 @@ struct sipu_stats {
 	uint64_t rx_errors;
 	uint64_t tx_submitted;
 	uint64_t tx_completed;
+	uint64_t tx_sync;
+	uint64_t tx_sync_bytes;
 	uint64_t tx_bytes;
 	uint64_t tx_errors;
 	uint64_t arm_errors;
@@ -443,6 +445,47 @@ struct sipu_stats {
 	uint64_t tls_errors;
 	uint64_t tls_off_thread_calls;
 };
+
+#ifdef SIPU_TEST_STANDALONE
+static int g_test_disable_sync_send;
+static int g_test_sync_inject_kind;
+static int g_test_sync_inject_count;
+static size_t g_test_sync_inject_bytes;
+void sipu_tport_test_disable_sync_send(int disabled)
+{
+	__atomic_store_n(&g_test_disable_sync_send, disabled, __ATOMIC_RELAXED);
+}
+
+/* kind 1 = EAGAIN, 2 = EINTR, 3 = write only the requested prefix. */
+void sipu_tport_test_sync_inject(int kind, int count, size_t bytes)
+{
+	__atomic_store_n(&g_test_sync_inject_kind, kind, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_test_sync_inject_bytes, bytes, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_test_sync_inject_count, count, __ATOMIC_RELAXED);
+}
+
+static int sipu_sync_inject_take(int *kind, size_t *bytes)
+{
+	int count = __atomic_load_n(&g_test_sync_inject_count, __ATOMIC_RELAXED);
+	if (count <= 0) return 0;
+	if (__atomic_compare_exchange_n(&g_test_sync_inject_count, &count, count - 1, 0,
+									__ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+		*kind = __atomic_load_n(&g_test_sync_inject_kind, __ATOMIC_RELAXED);
+		*bytes = __atomic_load_n(&g_test_sync_inject_bytes, __ATOMIC_RELAXED);
+		return 1;
+	}
+	return 0;
+}
+#endif
+
+static int sipu_sync_send_enabled(void)
+{
+#ifdef SIPU_TEST_STANDALONE
+	return !__atomic_load_n(&g_test_disable_sync_send, __ATOMIC_RELAXED);
+#else
+	return 1;
+#endif
+}
 
 static int g_install_attempted;
 static int g_capture_in_udp;
@@ -2748,14 +2791,75 @@ static int sipu_tls_submit_cipher(struct sipu_state *st, struct sipu_tls_cipher 
 
 static int sipu_tls_start_cipher(struct sipu_state *st)
 {
-	if (!st || !st->tls_active || st->tls_port_lost || st->tls_cipher_inflight)
-		return 0;
-	if (!st->tls_cipher_head || !st->port || st->io_fd < 0) return 0;
-	if (sipu_tls_submit_cipher(st, st->tls_cipher_head, 1) != 0) {
-		sipu_tls_fail(st, errno ? errno : EIO);
-		return 0;
+	int did = 0;
+	while (st && st->tls_active && !st->tls_port_lost &&
+		!st->tls_cipher_inflight && st->tls_cipher_head && st->port && st->io_fd >= 0) {
+		struct sipu_tls_cipher *c = st->tls_cipher_head;
+		ssize_t wr;
+		if (!sipu_sync_send_enabled()) {
+			if (sipu_tls_submit_cipher(st, c, 1) != 0) {
+				sipu_tls_fail(st, errno ? errno : EIO);
+				return did;
+			}
+			return 1;
+		}
+#ifdef SIPU_TEST_STANDALONE
+		{
+			int ikind = 0;
+			size_t ibytes = 0;
+			if (sipu_sync_inject_take(&ikind, &ibytes)) {
+				if (ikind == 1 || ikind == 2) {
+					wr = -1;
+					errno = ikind == 1 ? EAGAIN : EINTR;
+				} else {
+					size_t left = c->len - c->sent;
+					if (ibytes && ibytes < left) left = ibytes;
+					else if (left > 1) left = 1;
+					wr = send(st->io_fd, c->buf + c->sent, left, MSG_DONTWAIT | MSG_NOSIGNAL);
+				}
+			} else {
+				wr = send(st->io_fd, c->buf + c->sent, c->len - c->sent,
+						  MSG_DONTWAIT | MSG_NOSIGNAL);
+			}
+		}
+#else
+		wr = send(st->io_fd, c->buf + c->sent, c->len - c->sent,
+				  MSG_DONTWAIT | MSG_NOSIGNAL);
+#endif
+		if (wr == (ssize_t) (c->len - c->sent)) {
+			/* Fast path: no older cipher is in flight, so a complete direct
+			 * write preserves TLS record order and avoids a CQ round trip. */
+			st->tls_cipher_head = c->next;
+			if (!st->tls_cipher_head) st->tls_cipher_tail = NULL;
+			if (st->tls_cipher_bytes >= c->len) st->tls_cipher_bytes -= c->len;
+			else st->tls_cipher_bytes = 0;
+			if (st->tls_cipher_count) st->tls_cipher_count--;
+			sipu_stat_inc(&g_stats.tx_sync);
+			sipu_stat_add(&g_stats.tx_sync_bytes, (uint64_t) wr);
+			sipu_stat_add(&g_stats.tls_raw_tx_bytes, (uint64_t) wr);
+			sipu_stat_add(&g_stats.tx_bytes, (uint64_t) wr);
+			free(c->buf);
+			free(c);
+			did = 1;
+			continue;
+		}
+		if (wr < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+			sipu_tls_fail(st, errno ? errno : EPIPE);
+			return did;
+		}
+		if (wr > 0) {
+			c->sent += (size_t) wr;
+			sipu_stat_add(&g_stats.tx_sync_bytes, (uint64_t) wr);
+			sipu_stat_add(&g_stats.tls_raw_tx_bytes, (uint64_t) wr);
+			sipu_stat_add(&g_stats.tx_bytes, (uint64_t) wr);
+		}
+		if (sipu_tls_submit_cipher(st, c, 1) != 0) {
+			sipu_tls_fail(st, errno ? errno : EIO);
+			return did;
+		}
+		return 1;
 	}
-	return 1;
+	return did;
 }
 
 static int sipu_tls_drain_wbio(struct sipu_state *st)
@@ -3878,6 +3982,7 @@ int sipu_tport_format_stats(char *buf, size_t buflen)
 					"packet_io: enabled=%d installed=%d\n"
 					"rx_packets=%llu rx_bytes=%llu rx_errors=%llu\n"
 					"tx_submitted=%llu tx_completed=%llu tx_bytes=%llu tx_errors=%llu\n"
+					"tx_sync=%llu tx_sync_bytes=%llu\n"
 					"arm_errors=%llu submit_errors=%llu send_queue_full=%llu\n"
 					"fallback: disabled=%llu version=%llu sigcomp=%llu no_port=%llu dup=%llu arm=%llu\n"
 					"poll_filtered=%llu states_created=%llu states_destroyed=%llu\n"
@@ -3893,6 +3998,8 @@ int sipu_tport_format_stats(char *buf, size_t buflen)
 					SIPU_STAT_LOAD(tx_completed),
 					SIPU_STAT_LOAD(tx_bytes),
 					SIPU_STAT_LOAD(tx_errors),
+					SIPU_STAT_LOAD(tx_sync),
+					SIPU_STAT_LOAD(tx_sync_bytes),
 					SIPU_STAT_LOAD(arm_errors),
 					SIPU_STAT_LOAD(submit_errors),
 					SIPU_STAT_LOAD(send_queue_full),

@@ -1,0 +1,67 @@
+------------------------------ Scenario Screen -------- [1-9]: Change Screen --
+  Call rate (length)   Port   Total-time  Total-calls  Remote-host
+  250.0(50 ms)/1.000s   5081      15.06 s         2500  127.0.0.1:5060(TCP)
+
+  Call limit 2500 hit, 0.0 s period       0 ms scheduler resolution            
+  0 calls (limit 2000)                    Peak was 1286 calls, after 7 s
+  0 Running, 2502 Paused, 3799 Woken up
+  0 dead call msg (discarded)             0 out-of-call msg (discarded)
+  0 open sockets                          0/0/0 TCP errors (send/recv/cong)
+
+                                 Messages  Retrans   Timeout   Unexpected-Msg
+      INVITE ---------->         2500      0         0                         
+         100 <----------         2500      0         0         0               
+         180 <----------         0         0         0         0               
+         183 <----------         0         0         0         0               
+         200 <----------  E-RTD1 2500      0         0         0               
+         ACK ---------->         2500      0                                   
+       Pause [     50ms]         2500                          0        
+         BYE ---------->         2500      0         0                         
+         200 <----------         2500      0         0         0               
+
+Last Error: Failed to delete FD from epoll, errno = 1 (Operation not per...
+------- Waiting for active calls to end. Press [q] again to force exit. -------
+----------------------------- Statistics Screen ------- [1-9]: Change Screen --
+  Start Time             | 2026-12-17	00:15:10.962495	1797437710.962495         
+  Last Reset Time        | 2026-12-17	00:15:26.029389	1797437726.029389         
+  Current Time           | 2026-12-17	00:15:26.029533	1797437726.029533         
+-------------------------+---------------------------+--------------------------
+  Counter Name           | Periodic value            | Cumulative value
+-------------------------+---------------------------+--------------------------
+  Elapsed Time           | 00:00:00:000000           | 00:00:00:000000          
+  Call Rate              |    0.000 cps              |  165.926 cps             
+-------------------------+---------------------------+--------------------------
+  Incoming calls created |        0                  |        0                 
+  Outgoing calls created |        0                  |     2500                 
+  Total Calls created    |                           |     2500                 
+  Current Calls          |        0                  |                          
+-------------------------+---------------------------+--------------------------
+  Successful call        |        0                  |     2500                 
+  Failed call            |        0                  |        0                 
+-------------------------+---------------------------+--------------------------
+  Response Time 1        | 00:00:00:000000           | 00:00:00:000000          
+  Call Length            | 00:00:00:000000           | 00:00:00:000000          
+Last Error: Failed to delete FD from epoll, errno = 1 (Operation not per...
+------- Waiting for active calls to end. Press [q] again to force exit. -------
+---------------------------- Repartition Screen ------- [1-9]: Change Screen --
+  Average Response Time Repartition 1                                          
+             0 ms <= n <         10 ms :       2382
+            10 ms <= n <         20 ms :         69
+            20 ms <= n <         30 ms :         13
+            30 ms <= n <         40 ms :          6
+            40 ms <= n <         50 ms :          6
+            50 ms <= n <        100 ms :         24
+           100 ms <= n <        150 ms :          0
+           150 ms <= n <        200 ms :          0
+                   n >=        200 ms :          0
+  Average Call Length Repartition                                              
+             0 ms <= n <         10 ms :          0
+            10 ms <= n <         50 ms :          0
+            50 ms <= n <        100 ms :          0
+           100 ms <= n <        500 ms :          0
+           500 ms <= n <       1000 ms :          0
+          1000 ms <= n <       5000 ms :          0
+          5000 ms <= n <      10000 ms :       2500
+                   n >=      10000 ms :          0
+Last Error: Failed to delete FD from epoll, errno = 1 (Operation not per...
+------- Waiting for active calls to end. Press [q] again to force exit. -------

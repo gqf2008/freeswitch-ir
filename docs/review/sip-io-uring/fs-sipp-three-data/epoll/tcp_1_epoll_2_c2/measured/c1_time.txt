@@ -1,0 +1,4 @@
+user_s=0.45
+sys_s=0.34
+wall_s=15.26
+maxrss_kb=11080

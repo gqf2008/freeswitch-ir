@@ -46,7 +46,7 @@ test_sipp_based_tests_LDADD = libsofiamod.la $(SOFIA_SIP_LIBS)
 TESTS = test/test_sofia_funcs.sh test/test_nuafail test/test_603plus
 #TESTS += test/test_run_sipp.sh
 
-EXTRA_DIST = test/io_uring_stub/switch.h test/tls_fixture_pem.h test/test_io_uring_tport_modes.sh COPYING.LGPL-2.1 COPYRIGHTS.sofia-sip
+EXTRA_DIST = test/io_uring_stub/switch.h test/tls_fixture_pem.h test/test_io_uring_tport_modes.sh test/run_sofia_sipp_bench.sh COPYING.LGPL-2.1 COPYRIGHTS.sofia-sip
 
 if ISLINUX
 mod_sofia_la_LIBADD += -ldl

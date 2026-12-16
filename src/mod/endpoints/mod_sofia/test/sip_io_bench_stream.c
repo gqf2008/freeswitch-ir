@@ -356,7 +356,7 @@ out:
 			rc = 1;
 		} else {
 			const char *fallback;
-			unsigned long long rx_packets = 0, tx_submitted = 0, tx_completed = 0;
+			unsigned long long rx_packets = 0, tx_submitted = 0, tx_completed = 0, tx_sync = 0;
 			unsigned long long handshakes = 0, ssl_read_calls = 0, ssl_write_calls = 0;
 			unsigned long long rx_plain = 0, tx_plain = 0, raw_rx = 0, raw_tx = 0;
 			int ok = 1;
@@ -373,12 +373,14 @@ out:
 				strstr(stats, "send_queue_full=0");
 			ok = ok && stat_get(stats, "rx_packets=", &rx_packets) &&
 				stat_get(stats, "tx_submitted=", &tx_submitted) &&
-				stat_get(stats, "tx_completed=", &tx_completed);
-			/* Each of the g_total requests and g_total replies is submitted
-			 * once by the client or server tport: 2 * g_total writes. */
-			ok = ok && tx_submitted == 2ULL * g_total && tx_completed == 2ULL * g_total;
+				stat_get(stats, "tx_completed=", &tx_completed) &&
+				stat_get(stats, "tx_sync=", &tx_sync);
+			/* Direct sends and io_uring submissions together account for every
+			 * request/reply.  rx_packets is a receive-batch counter. */
+			ok = ok && rx_packets > 0 && tx_completed == tx_submitted &&
+				tx_sync + tx_submitted == 2ULL * g_total;
 			if (!strcmp(g_proto, "tls")) {
-				ok = ok && rx_packets >= 2ULL * g_total;
+				ok = ok && rx_packets > 0;
 				ok = ok && stat_get(stats, "tls: handshakes=", &handshakes) && handshakes >= 2;
 				ok = ok && stat_get(stats, "ssl_read_calls=", &ssl_read_calls) && ssl_read_calls > 0;
 				ok = ok && stat_get(stats, "ssl_write_calls=", &ssl_write_calls) && ssl_write_calls > 0;
@@ -387,8 +389,6 @@ out:
 				ok = ok && stat_get(stats, "raw_rx_bytes=", &raw_rx) && raw_rx > 0 &&
 					stat_get(stats, "raw_tx_bytes=", &raw_tx) && raw_tx > 0;
 				ok = ok && strstr(stats, "tls: fallback_activate=0 fallback_missing=0 errors=0 off_thread=0") != NULL;
-			} else {
-				ok = ok && rx_packets == 2ULL * g_total;
 			}
 			if (!ok) {
 				fprintf(stderr, "FAIL packet io_uring stats/fallback state\n");

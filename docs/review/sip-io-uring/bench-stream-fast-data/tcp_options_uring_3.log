@@ -1,0 +1,17 @@
+[log4] sofia: io_uring su_port installed
+[log4] sofia: packet io_uring UDP/TCP transport installed (sofia-sip 1.13.20)
+[log4] sofia: packet io_uring TLS stream transport installed (sofia-sip 1.13.20)
+packet_io: enabled=1 installed=1
+rx_packets=42000 rx_bytes=9531568 rx_errors=0
+tx_submitted=42000 tx_completed=42000 tx_bytes=9531568 tx_errors=0
+tx_sync=0 tx_sync_bytes=0
+arm_errors=0 submit_errors=0 send_queue_full=0
+fallback: disabled=0 version=0 sigcomp=0 no_port=0 dup=0 arm=0
+poll_filtered=2 states_created=2 states_destroyed=2
+tls: handshakes=0 active=0 ssl_read_calls=0 ssl_write_calls=0
+tls: rx_plain_bytes=0 tx_plain_bytes=0 raw_rx_bytes=0 raw_tx_bytes=0
+tls: want_read=0 want_write=0 close_notify_tx=0 close_notify_rx=0
+tls: fallback_activate=0 fallback_missing=0 errors=0 off_thread=0
+su_port async: submitted=84002 completed=84002 cancelled=2 cancel_pending=0 cancel_sqe=2 pending=0 wakeups=0
+{"mode":"uring","proto":"tcp","method":"OPTIONS","requests":20000,"wall_s":1.576117,"transactions_per_sec":12689.413,"cpu_us_per_request":78.7778,"cpu_ms_per_1000":78.7778,"p50_us":116.00,"p99_us":137.00,"p999_us":290.00}
+rc=0

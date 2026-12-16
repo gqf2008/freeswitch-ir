@@ -1,0 +1,2 @@
+The following events occurred:
+2026-12-16	22:55:35.689597	1797432935.689597: Failed to delete FD from epoll, errno = 1 (Operation not permitted)

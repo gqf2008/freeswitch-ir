@@ -1,0 +1,25 @@
+Three-way module/build provenance (2026-12-16, 172.19.68.217)
+
+direct (TCP+TLS direct fast paths):
+  module: /tmp/mod-direct/mod_sofia.so
+  module SHA-256: e18a416499063b95784084b5e375c420906bb2e56da12e50abbfe618fda13ac5
+  source: sofia_io_uring_tport.c SHA-256 6934b8cd27190ecd7c3672cc4ef2c2d3bdaa56fcc6e00ad12f855c09599cecbc
+  result dir: fs-sipp-three-data/direct/
+  counter proof: tx_sync=18000 per direct round
+
+revert (no TCP direct fast path, previous reviewed optimization):
+  module: /tmp/mod-revert/mod_sofia.so
+  module SHA-256: c830175a74479344231cfd0f40c453e462a50e74ae5034347e04b12bdb6fc649
+  source: sofia_io_uring_tport.c SHA-256 13583a9c9239232ac432f269db76c7d9c5cacae00ab4c0bcad794615aa6e0bda
+  result dir: fs-sipp-three-data/revert/
+  counter proof: tx_submitted=tx_completed=18000 per reverted round
+
+epoll control:
+  uses /tmp/mod-revert/mod_sofia.so with FS_SIP_IO_URING=off,
+  FS_SIP_IO_URING_PACKET=off and SU_PORT=epoll.
+  result dir: fs-sipp-three-data/epoll/
+
+Build: gcc -O3 -g -march=native -mtune=native -Wno-error=array-bounds
+  -Wno-error=pedantic, sofia-sip 1.13.20.
+All variants used separate result directories and separate module paths;
+no result directory was shared between variants.
