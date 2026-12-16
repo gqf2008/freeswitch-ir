@@ -3696,21 +3696,6 @@ SWITCH_DECLARE(void) switch_rtp_set_media_timeout(switch_rtp_t *rtp_session, uin
 					  "%s MEDIA TIMEOUT %s set to %u\n", switch_core_session_get_name(rtp_session->session), rtp_type(rtp_session), ms);
 	rtp_session->media_timeout = ms;
 	__atomic_store_n(&rtp_session->media_plane_timeout, ms, __ATOMIC_RELEASE);
-	{
-		void *leg_handle;
-		int locked = 0;
-		if (rtp_session->flag_mutex) {
-			switch_mutex_lock(rtp_session->flag_mutex);
-			locked = 1;
-		}
-		leg_handle = __atomic_load_n(&rtp_session->media_plane_leg_handle, __ATOMIC_ACQUIRE);
-		if (leg_handle &&
-			__atomic_load_n(&rtp_session->media_plane_state, __ATOMIC_ACQUIRE) ==
-			SWITCH_RTP_MEDIA_PLANE_LANE_OWNED) {
-			switch_media_plane_leg_set_media_timeout(leg_handle, ms);
-		}
-		if (locked) switch_mutex_unlock(rtp_session->flag_mutex);
-	}
 	switch_rtp_reset_media_timer(rtp_session);
 	if (rtp_session->session)
 		switch_core_session_media_plane_wake_signal(rtp_session->session, SMP_PENDING_CONTROL, 0);

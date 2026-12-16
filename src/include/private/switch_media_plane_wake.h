@@ -47,7 +47,6 @@ void switch_rtp_media_plane_bind_leg_handle(switch_rtp_t *rtp_session, void *leg
 uint32_t switch_rtp_media_plane_pending(switch_rtp_t *rtp_session);
 uint32_t switch_core_session_media_plane_pending_events(switch_core_session_t *session);
 int switch_media_plane_coordinator_tick_ms(void);
-SWITCH_DECLARE(void) switch_media_plane_leg_set_media_timeout(void *leg_handle, uint32_t ms);
 SWITCH_DECLARE(switch_status_t) switch_rtp_media_plane_export_and_wait(switch_rtp_t *rtp_session,
 																	 switch_rtp_media_plane_info_t *info);
 switch_status_t switch_media_plane_add_pair_wake(const switch_rtp_media_plane_info_t *a,
