@@ -269,10 +269,13 @@ typedef struct swu_port {
 	int wake_armed;
 	int shutting_down;
 	int api_users;
+	pthread_t owner_thread;
+	int owner_valid;
 	struct swu_port *live_next;
 	pthread_mutex_t pending_mu;
 	struct swu_async_req *pending_head;
 	struct swu_async_req **pending_tail;
+	unsigned pending_items;
 	pthread_mutex_t async_mu;
 	struct swu_async_slot *async_slots;
 	unsigned async_cap;
@@ -428,6 +431,27 @@ static void swu_uring_sqe_zero_off_flags(struct io_uring_sqe *sqe)
 
 static __thread swu_port_t *swu_tls_loop_port;
 
+/* The port's SQ/CQ ring is single-producer: only the thread stepping this
+ * port touches the SQ ring directly.  Remember that owner thread so
+ * submissions made between steps on the owner thread (e.g. a synchronous
+ * tport_tsend from the same sofia thread) can use the ring directly instead
+ * of taking the cross-thread pending queue + eventfd wake path. */
+static void swu_port_set_owner(swu_port_t *self)
+{
+	pthread_t tid = pthread_self();
+	if (__atomic_load_n(&self->owner_valid, __ATOMIC_RELAXED) &&
+		pthread_equal(self->owner_thread, tid)) return;
+	self->owner_thread = tid;
+	__atomic_store_n(&self->owner_valid, 1, __ATOMIC_RELEASE);
+}
+
+static int swu_port_on_owner_thread(swu_port_t *self)
+{
+	if (swu_tls_loop_port == self) return 1;
+	if (!__atomic_load_n(&self->owner_valid, __ATOMIC_ACQUIRE)) return 0;
+	return pthread_equal(self->owner_thread, pthread_self()) != 0;
+}
+
 static int swu_is_ouring_port(su_port_t *port)
 {
 	swu_port_t *self = (swu_port_t *) port;
@@ -471,6 +495,7 @@ static int swu_pending_enqueue(swu_port_t *self, const struct io_uring_sqe *sqe,
 	req->next = NULL;
 	*self->pending_tail = req;
 	self->pending_tail = &req->next;
+	__atomic_add_fetch(&self->pending_items, 1, __ATOMIC_RELEASE);
 	pthread_mutex_unlock(&self->pending_mu);
 	if (self->wake_fd >= 0) {
 		ssize_t n = write(self->wake_fd, &one, sizeof(one));
@@ -560,6 +585,7 @@ static void swu_async_drop_token(swu_port_t *self, uint64_t token)
 
 static void swu_pending_drain(swu_port_t *self)
 {
+	if (__atomic_load_n(&self->pending_items, __ATOMIC_ACQUIRE) == 0) return;
 	for (;;) {
 		struct swu_async_req *req;
 		int canceled, rc = 0;
@@ -584,6 +610,7 @@ static void swu_pending_drain(swu_port_t *self)
 		}
 		self->pending_head = req->next;
 		if (!self->pending_head) self->pending_tail = &self->pending_head;
+		__atomic_sub_fetch(&self->pending_items, 1, __ATOMIC_RELEASE);
 		pthread_mutex_unlock(&self->pending_mu);
 		if (canceled) {
 			swu_async_complete_token(self, ud, -ECANCELED);
@@ -712,6 +739,7 @@ static void swu_port_drain_async(swu_port_t *self)
 	list = self->pending_head;
 	self->pending_head = NULL;
 	self->pending_tail = &self->pending_head;
+	__atomic_store_n(&self->pending_items, 0, __ATOMIC_RELEASE);
 	pthread_mutex_unlock(&self->pending_mu);
 	while (list) {
 		req = list;
@@ -790,7 +818,7 @@ int swu_port_async_submit(su_port_t *port, const struct io_uring_sqe *sqe,
 	 * thread, so callers can store it in their op/arg without racing the
 	 * completion callback. */
 	*token = tok;
-	if (swu_tls_loop_port != self || swu_ring_put_sqe(self, sqe, tok) != 0) {
+	if (!swu_port_on_owner_thread(self) || swu_ring_put_sqe(self, sqe, tok) != 0) {
 		if (swu_pending_enqueue(self, sqe, tok) != 0) {
 			*token = 0;
 			swu_async_drop_token(self, tok);
@@ -823,7 +851,7 @@ int swu_port_async_cancel(su_port_t *port, uint64_t token)
 	sqe.addr = token;
 	sqe.user_data = SWU_CANCEL_UD;
 	swu_uring_sqe_zero_off_flags(&sqe);
-	if (swu_tls_loop_port != self || swu_ring_put_sqe(self, &sqe, SWU_CANCEL_UD) != 0) {
+	if (!swu_port_on_owner_thread(self) || swu_ring_put_sqe(self, &sqe, SWU_CANCEL_UD) != 0) {
 		if (swu_pending_enqueue(self, &sqe, SWU_CANCEL_UD) != 0) {
 			swu_api_leave(self);
 			errno = ENOMEM;
@@ -1117,6 +1145,7 @@ static int swu_port_wait_events(su_port_t *base, su_duration_t tout)
 	swu_port_t *prev_tls;
 	if (!self || self->ring.fd < 0) return -1;
 	prev_tls = swu_tls_loop_port;
+	swu_port_set_owner(self);
 	swu_tls_loop_port = self;
 	swu_pending_drain(self);
 	swu_reg_retry(self);
@@ -1287,6 +1316,7 @@ static su_duration_t swu_port_step(su_port_t *base, su_duration_t tout)
 	swu_port_t *self = (swu_port_t *) base;
 	swu_port_t *prev = swu_tls_loop_port;
 	su_duration_t ret;
+	swu_port_set_owner(self);
 	swu_tls_loop_port = self;
 	ret = su_base_port_step(base, tout);
 	swu_tls_loop_port = prev;

@@ -2916,17 +2916,32 @@ static int do_primary_close_test(su_root_t *root)
 static int do_teardown_test(su_root_t *root, int expect_managed)
 {
 	tport_t *tp;
+	su_root_t *troot = root;
+	int own_root = 0;
 	tp_name_t tn[1];
 	const char *transports[] = { "udp", NULL };
 	long cp_before, cs_before, sd_before;
+	if (expect_managed) {
+		/* A fresh io_uring port has no owner thread yet, so this bind's
+		 * receive stays in the su_port pending queue until destroy exercises
+		 * the pending-cancel path even with owner-thread direct submission. */
+		troot = su_root_create(NULL);
+		if (!troot) {
+			fprintf(stderr, "teardown: root create failed\n");
+			return 1;
+		}
+		own_root = 1;
+	}
 	memset(tn, 0, sizeof(tn));
 	tn->tpn_proto = "udp";
 	tn->tpn_host = "127.0.0.1";
 	tn->tpn_canon = "127.0.0.1";
 	tn->tpn_port = "0";
-	tp = tport_tcreate(g_srv_stack, tp_class, root, TAG_END());
+	tp = tport_tcreate(g_srv_stack, tp_class, troot, TAG_END());
 	if (!tp || tport_tbind(tp, tn, transports, TPTAG_SERVER(1), TAG_END()) != 0) {
-		fprintf(stderr, "teardown: bind failed\n"); return 1;
+		fprintf(stderr, "teardown: bind failed\n");
+		if (own_root) su_root_destroy(troot);
+		return 1;
 	}
 	/* recv is still in the su_port pending queue (not yet submitted to the
 	 * kernel); destroy exercises the pending-cancel path. */
@@ -2937,8 +2952,9 @@ static int do_teardown_test(su_root_t *root, int expect_managed)
 	/* let cancellation complete if the root is still alive */
 	{
 		int i;
-		for (i = 0; i < 20; i++) su_root_step(root, 1);
+		for (i = 0; i < 20; i++) su_root_step(troot, 1);
 	}
+	if (own_root) su_root_destroy(troot);
 	if (expect_managed) {
 		if (cp_before < 0 || cs_before < 0 || sd_before < 0 ||
 			stats_value("cancel_pending=") <= cp_before ||

@@ -723,7 +723,6 @@ static void sipu_state_free(struct sipu_state *st)
 	if (st->tls) sipu_tls_state_cleanup(st);
 	for (s = st->send_head; s; s = next) {
 		next = s->next;
-		free(s->buf);
 		free(s);
 	}
 	st->send_head = st->send_tail = st->send_inflight = NULL;
@@ -866,24 +865,34 @@ static int sipu_submit_recv(struct sipu_state *st)
 			return -1;
 		}
 	}
-	memset(&st->recv_msg, 0, sizeof(st->recv_msg));
-	memset(&st->recv_from, 0, sizeof(st->recv_from));
-	st->recv_fromlen = sizeof(st->recv_from);
-	st->recv_iov.iov_base = st->recv_buf;
-	st->recv_iov.iov_len = st->recv_cap;
-	st->recv_msg.msg_name = &st->recv_from;
-	st->recv_msg.msg_namelen = sizeof(st->recv_from);
-	st->recv_msg.msg_iov = &st->recv_iov;
-	st->recv_msg.msg_iovlen = 1;
-	st->recv_msg.msg_control = NULL;
-	st->recv_msg.msg_controllen = 0;
-	st->recv_msg.msg_flags = 0;
 	memset(&sqe, 0, sizeof(sqe));
-	sqe.opcode = IORING_OP_RECVMSG;
-	sqe.fd = st->io_fd;
-	sqe.addr = (uint64_t) (uintptr_t) &st->recv_msg;
-	sqe.len = 1;
-	sqe.msg_flags = 0;
+	if (st->stream) {
+		/* Connected stream sockets do not need a sender address; use the
+		 * simpler SEND/RECV opcodes instead of msghdr-based *MSG variants. */
+		sqe.opcode = IORING_OP_RECV;
+		sqe.fd = st->io_fd;
+		sqe.addr = (uint64_t) (uintptr_t) st->recv_buf;
+		sqe.len = (uint32_t) st->recv_cap;
+		sqe.msg_flags = 0;
+	} else {
+		memset(&st->recv_msg, 0, sizeof(st->recv_msg));
+		memset(&st->recv_from, 0, sizeof(st->recv_from));
+		st->recv_fromlen = sizeof(st->recv_from);
+		st->recv_iov.iov_base = st->recv_buf;
+		st->recv_iov.iov_len = st->recv_cap;
+		st->recv_msg.msg_name = &st->recv_from;
+		st->recv_msg.msg_namelen = sizeof(st->recv_from);
+		st->recv_msg.msg_iov = &st->recv_iov;
+		st->recv_msg.msg_iovlen = 1;
+		st->recv_msg.msg_control = NULL;
+		st->recv_msg.msg_controllen = 0;
+		st->recv_msg.msg_flags = 0;
+		sqe.opcode = IORING_OP_RECVMSG;
+		sqe.fd = st->io_fd;
+		sqe.addr = (uint64_t) (uintptr_t) &st->recv_msg;
+		sqe.len = 1;
+		sqe.msg_flags = 0;
+	}
 	st->recv_op.st = st;
 	st->recv_op.kind = SIPU_OP_RECV;
 	st->recv_op.token = 0;
@@ -914,19 +923,27 @@ static int sipu_submit_send(struct sipu_state *st, struct sipu_send *s, int add_
 	struct io_uring_sqe sqe;
 	int rc;
 	if (!st || !s || (st->zombie && !st->draining) || !st->port) return -1;
-	s->iov.iov_base = s->buf + s->sent;
-	s->iov.iov_len = s->len - s->sent;
-	memset(&s->msg, 0, sizeof(s->msg));
-	s->msg.msg_name = s->have_addr ? (void *) &s->addr : NULL;
-	s->msg.msg_namelen = s->have_addr ? s->addrlen : 0;
-	s->msg.msg_iov = &s->iov;
-	s->msg.msg_iovlen = 1;
 	memset(&sqe, 0, sizeof(sqe));
-	sqe.opcode = IORING_OP_SENDMSG;
-	sqe.fd = st->io_fd;
-	sqe.addr = (uint64_t) (uintptr_t) &s->msg;
-	sqe.len = 1;
-	sqe.msg_flags = MSG_NOSIGNAL;
+	if (st->stream) {
+		sqe.opcode = IORING_OP_SEND;
+		sqe.fd = st->io_fd;
+		sqe.addr = (uint64_t) (uintptr_t) (s->buf + s->sent);
+		sqe.len = (uint32_t) (s->len - s->sent);
+		sqe.msg_flags = MSG_NOSIGNAL;
+	} else {
+		s->iov.iov_base = s->buf + s->sent;
+		s->iov.iov_len = s->len - s->sent;
+		memset(&s->msg, 0, sizeof(s->msg));
+		s->msg.msg_name = s->have_addr ? (void *) &s->addr : NULL;
+		s->msg.msg_namelen = s->have_addr ? s->addrlen : 0;
+		s->msg.msg_iov = &s->iov;
+		s->msg.msg_iovlen = 1;
+		sqe.opcode = IORING_OP_SENDMSG;
+		sqe.fd = st->io_fd;
+		sqe.addr = (uint64_t) (uintptr_t) &s->msg;
+		sqe.len = 1;
+		sqe.msg_flags = MSG_NOSIGNAL;
+	}
 	s->op.st = st;
 	s->op.kind = SIPU_OP_SEND;
 	s->op.token = 0;
@@ -988,8 +1005,10 @@ static void sipu_recv_done(void *arg, int res)
 					st->pkt_eof = (res == 0);
 					if (res == 0) no_rearm = 1;
 				}
-				st->pkt_fromlen = st->recv_msg.msg_namelen;
-				memcpy(&st->pkt_from, &st->recv_from, sizeof(st->pkt_from));
+				if (!st->stream) {
+					st->pkt_fromlen = st->recv_msg.msg_namelen;
+					memcpy(&st->pkt_from, &st->recv_from, sizeof(st->pkt_from));
+				}
 				st->in_callback++;
 				tport_recv_event(tp);
 				st->in_callback--;
@@ -1154,10 +1173,10 @@ static int sipu_queue_raw_send(struct sipu_state *st, const unsigned char *data,
 	if (!st || !data || !len || st->zombie || st->close_queued ||
 		sipu_stream_send_full(st))
 		return -1;
-	q = calloc(1, sizeof(*q));
+	q = malloc(sizeof(*q) + len);
 	if (!q) return -1;
-	q->buf = malloc(len);
-	if (!q->buf) { free(q); return -1; }
+	memset(q, 0, sizeof(*q));
+	q->buf = (unsigned char *) (q + 1);
 	memcpy(q->buf, data, len);
 	q->len = len;
 	pthread_mutex_lock(&g_lock);
@@ -1176,7 +1195,6 @@ static int sipu_queue_raw_send(struct sipu_state *st, const unsigned char *data,
 			if (st->send_bytes >= q->len) st->send_bytes -= q->len;
 			else st->send_bytes = 0;
 			pthread_mutex_unlock(&g_lock);
-			free(q->buf);
 			free(q);
 			return -1;
 		}
@@ -1286,7 +1304,6 @@ static void sipu_send_done(void *arg, int res)
 	}
 	if (send_ok && tp && tport_is_secondary(tp) && (close_after || sdwn_after))
 		shut_how = close_after ? 2 : 1;
-	free(s->buf);
 	free(s);
 	sipu_op_done(st);
 	if (was_zombie) {
@@ -1392,7 +1409,6 @@ static void sipu_drop_queued_sends(struct sipu_state *st, tport_t *tp, int errco
 		if (tp && !st->zombie && st->tp == tp)
 			tport_error_report(tp, errcode, q->have_addr ? &q->addr : NULL);
 		sipu_stat_inc(&g_stats.tx_errors);
-		free(q->buf);
 		free(q);
 		q = next;
 	}
@@ -1421,7 +1437,6 @@ static void sipu_start_next_send(struct sipu_state *st, int report_error)
 		sipu_stat_inc(&g_stats.tx_errors);
 		if (tp && report_error)
 			tport_error_report(tp, err, s->have_addr ? &s->addr : NULL);
-		free(s->buf);
 		free(s);
 		if (st->zombie) return;
 		sipu_start_next_send(st, report_error);
@@ -1605,12 +1620,14 @@ static ssize_t sipu_tport_send(tport_t const *self, msg_t *msg, msg_iovec_t iov[
 		su_seterrno(stream ? EAGAIN : ENOBUFS);
 		return -1;
 	}
-	s = calloc(1, sizeof(*s));
+	s = malloc(sizeof(*s) + total);
 	if (!s) {
 		sipu_state_unref(st);
 		su_seterrno(ENOMEM);
 		return -1;
 	}
+	memset(s, 0, sizeof(*s));
+	s->buf = (unsigned char *) (s + 1);
 	if (sipu_decode_addr(self, msg, s) < 0) {
 		free(s);
 		sipu_state_unref(st);
@@ -1622,13 +1639,6 @@ static ssize_t sipu_tport_send(tport_t const *self, msg_t *msg, msg_iovec_t iov[
 		free(s);
 		sipu_state_unref(st);
 		su_seterrno(EMSGSIZE);
-		return -1;
-	}
-	s->buf = malloc(total);
-	if (!s->buf) {
-		free(s);
-		sipu_state_unref(st);
-		su_seterrno(ENOMEM);
 		return -1;
 	}
 	for (i = 0; i < iovused; i++) {
@@ -1655,7 +1665,6 @@ static ssize_t sipu_tport_send(tport_t const *self, msg_t *msg, msg_iovec_t iov[
 			st->send_count--;
 			st->send_bytes -= s->len;
 			st->close_queued = 0;
-			free(s->buf);
 			free(s);
 			sipu_state_unref(st);
 			su_seterrno(err);
@@ -2117,7 +2126,6 @@ static int sipu_flush_queued_sends(struct sipu_state *st, tport_t *tp)
 			else
 				shut_how = 0;
 		}
-		free(s->buf);
 		free(s);
 	}
 	if (keep) {
