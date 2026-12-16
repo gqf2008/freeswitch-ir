@@ -33,6 +33,7 @@
 
 #include <switch.h>
 #include <switch_channel.h>
+#include "private/switch_channel_pvt.h"
 #define PCRE2_CODE_UNIT_WIDTH 8
 #include <pcre2.h>
 
@@ -166,6 +167,7 @@ struct switch_channel {
 	switch_channel_state_t running_state;
 	switch_channel_callstate_t callstate;
 	uint32_t flags[CF_FLAG_MAX];
+	uint32_t coord_flags; /* lock-free mirror: transfer / not-ready bits */
 	uint32_t caps[CC_FLAG_MAX];
 	uint8_t state_flags[CF_FLAG_MAX];
 	uint32_t private_flags;
@@ -191,6 +193,20 @@ struct switch_channel {
 	char *device_id;
 	switch_event_t *log_tags;
 };
+
+static inline void switch_channel_sync_coord_flags(switch_channel_t *channel)
+{
+	uint32_t v = 0;
+	if (channel->flags[CF_TRANSFER]) v |= SWITCH_CHANNEL_COORD_FLAG_TRANSFER;
+	if (channel->flags[CF_NOT_READY]) v |= SWITCH_CHANNEL_COORD_FLAG_NOT_READY;
+	__atomic_store_n(&channel->coord_flags, v, __ATOMIC_RELEASE);
+}
+
+SWITCH_DECLARE(uint32_t) switch_channel_test_coord_flags(switch_channel_t *channel)
+{
+	switch_assert(channel != NULL);
+	return __atomic_load_n(&channel->coord_flags, __ATOMIC_ACQUIRE);
+}
 
 static void process_device_hup(switch_channel_t *channel);
 static void switch_channel_check_device_state(switch_channel_t *channel, switch_channel_callstate_t callstate);
@@ -1963,6 +1979,7 @@ SWITCH_DECLARE(void) switch_channel_set_flag_value(switch_channel_t *channel, sw
 	if (channel->flags[flag] != value) {
 		just_set = 1;
 		channel->flags[flag] = value;
+		if (flag == CF_TRANSFER || flag == CF_NOT_READY) switch_channel_sync_coord_flags(channel);
 	}
 	switch_mutex_unlock(channel->flag_mutex);
 
@@ -2034,6 +2051,7 @@ SWITCH_DECLARE(void) switch_channel_set_flag_recursive(switch_channel_t *channel
 
 	switch_mutex_lock(channel->flag_mutex);
 	channel->flags[flag]++;
+	if (flag == CF_TRANSFER || flag == CF_NOT_READY) switch_channel_sync_coord_flags(channel);
 	switch_mutex_unlock(channel->flag_mutex);
 
 	if (flag == CF_OUTBOUND) {
@@ -2165,6 +2183,7 @@ SWITCH_DECLARE(void) switch_channel_clear_flag(switch_channel_t *channel, switch
 	}
 
 	channel->flags[flag] = 0;
+	if (flag == CF_TRANSFER || flag == CF_NOT_READY) switch_channel_sync_coord_flags(channel);
 	switch_mutex_unlock(channel->flag_mutex);
 
 	if (flag == CF_DIALPLAN) {
@@ -2225,6 +2244,7 @@ SWITCH_DECLARE(void) switch_channel_clear_flag_recursive(switch_channel_t *chann
 	switch_mutex_lock(channel->flag_mutex);
 	if (channel->flags[flag]) {
 		channel->flags[flag]--;
+		if (flag == CF_TRANSFER || flag == CF_NOT_READY) switch_channel_sync_coord_flags(channel);
 	}
 	switch_mutex_unlock(channel->flag_mutex);
 
@@ -2378,6 +2398,7 @@ SWITCH_DECLARE(switch_channel_state_t) switch_channel_perform_set_running_state(
 			}
 		}
 		channel->state_flags[0] = 0;
+		switch_channel_sync_coord_flags(channel);
 	}
 	switch_mutex_unlock(channel->flag_mutex);
 

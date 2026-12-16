@@ -33,6 +33,7 @@
 #include <switch.h>
 #include "private/switch_media_plane_pvt.h"
 #include "private/switch_media_plane_wake.h"
+#include "private/switch_channel_pvt.h"
 #include <pthread.h>
 #define DEFAULT_LEAD_FRAMES 10
 
@@ -418,13 +419,15 @@ static int mp_bridge_should_end(switch_channel_t *ca, switch_channel_t *cb)
  * the fast loop exit, avoiding repeated channel predicate calls and pair
  * locking in steady state. */
 static int mp_bridge_coord_should_end(switch_channel_t *ca, switch_channel_t *cb,
-									  switch_channel_state_t sa, switch_channel_state_t sb)
+									  switch_channel_state_t sa, switch_channel_state_t sb,
+									  uint32_t ca_flags)
 {
-	if (switch_channel_test_flag(ca, CF_TRANSFER) ||
-		switch_channel_test_flag(cb, CF_TRANSFER)) return 1;
+	uint32_t cb_flags = switch_channel_test_coord_flags(cb);
+	if ((ca_flags & SWITCH_CHANNEL_COORD_FLAG_TRANSFER) ||
+		(cb_flags & SWITCH_CHANNEL_COORD_FLAG_TRANSFER)) return 1;
 	if (switch_channel_get_cause(ca) ||
 		sa <= CS_ROUTING || sa >= CS_HANGUP || sa == CS_RESET) return 1;
-	if (switch_channel_test_flag(ca, CF_NOT_READY)) return 1;
+	if (ca_flags & SWITCH_CHANNEL_COORD_FLAG_NOT_READY) return 1;
 	if (sb == CS_ROUTING || sb >= CS_HANGUP) return 1;
 	return 0;
 }
@@ -444,7 +447,8 @@ static void *mp_fast_coordinator(void *arg)
 			if (!mp) continue;
 			sa = switch_channel_get_state(n->ca);
 			sb = switch_channel_get_state(n->cb);
-			need_signal = mp_bridge_coord_should_end(n->ca, n->cb, sa, sb);
+			need_signal = mp_bridge_coord_should_end(n->ca, n->cb, sa, sb,
+				switch_channel_test_coord_flags(n->ca));
 			if (!need_signal) {
 				switch_channel_state_t ra = switch_channel_get_running_state(n->ca);
 				switch_channel_state_t rb = switch_channel_get_running_state(n->cb);
