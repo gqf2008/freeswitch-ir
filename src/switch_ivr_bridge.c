@@ -412,6 +412,23 @@ static int mp_bridge_should_end(switch_channel_t *ca, switch_channel_t *cb)
 	return 0;
 }
 
+/* Coordinator-side equivalent of mp_bridge_should_end() for a caller that is
+ * never the session owner thread: switch_channel_ready()'s signal parse is a
+ * no-op and state_change_pending() is false there.  Check only what can make
+ * the fast loop exit, avoiding repeated channel predicate calls and pair
+ * locking in steady state. */
+static int mp_bridge_coord_should_end(switch_channel_t *ca, switch_channel_t *cb,
+									  switch_channel_state_t sa, switch_channel_state_t sb)
+{
+	if (switch_channel_test_flag(ca, CF_TRANSFER) ||
+		switch_channel_test_flag(cb, CF_TRANSFER)) return 1;
+	if (switch_channel_get_cause(ca) ||
+		sa <= CS_ROUTING || sa >= CS_HANGUP || sa == CS_RESET) return 1;
+	if (switch_channel_test_flag(ca, CF_NOT_READY)) return 1;
+	if (sb == CS_ROUTING || sb >= CS_HANGUP) return 1;
+	return 0;
+}
+
 static void *mp_fast_coordinator(void *arg)
 {
 	(void) arg;
@@ -422,35 +439,25 @@ static void *mp_fast_coordinator(void *arg)
 		pthread_mutex_lock(&mp_fast_mutex);
 		for (n = mp_fast_head; n; n = n->next) {
 			mp_bridge_pair_t *mp = n->mp;
-			int st;
-			int need_signal = 0;
 			switch_channel_state_t sa, sb;
+			int need_signal;
 			if (!mp) continue;
 			sa = switch_channel_get_state(n->ca);
 			sb = switch_channel_get_state(n->cb);
-			if (sa == CS_ROUTING || sa >= CS_HANGUP || sb == CS_ROUTING || sb >= CS_HANGUP)
-				need_signal = 1;
-			{
+			need_signal = mp_bridge_coord_should_end(n->ca, n->cb, sa, sb);
+			if (!need_signal) {
 				switch_channel_state_t ra = switch_channel_get_running_state(n->ca);
 				switch_channel_state_t rb = switch_channel_get_running_state(n->cb);
 				if ((ra != CS_NONE && sa != ra) || (rb != CS_NONE && sb != rb))
 					need_signal = 1;
 			}
+			if (!need_signal) continue;
+			/* Only take the pair mutex to publish a wake decision; steady-state
+			 * fast pairs never touch it from the coordinator.  Fault/downgrade
+			 * paths already signal the session wake (and poll 10ms without a
+			 * wake handle), so no per-tick downgrade scan is needed here. */
 			switch_mutex_lock(mp->mutex);
-			st = mp->state;
-			if (!need_signal && st == 2 && !mp->done && !mp->signaled) {
-				if (mp_bridge_should_end(n->ca, n->cb)) {
-					need_signal = 1;
-				} else {
-					uint32_t bits = SWITCH_RTP_MEDIA_PLANE_FAULT_SOCKET_FATAL |
-						SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_RTCP_OVERFLOW |
-						SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_PAYLOAD_LEN |
-						SWITCH_RTP_MEDIA_PLANE_DOWNGRADE_BAD_PT;
-					if (switch_media_plane_pair_downgrade_bits(mp->lane_pair, bits))
-						need_signal = 1;
-				}
-			}
-			if (need_signal && st == 2 && !mp->done && !mp->signaled) {
+			if (mp->state == 2 && !mp->done && !mp->signaled) {
 				mp->signaled = 1;
 				switch_thread_cond_broadcast(mp->cond);
 				mp_bridge_wake_session(switch_channel_get_session(n->ca), SMP_PENDING_CONTROL, 0);
